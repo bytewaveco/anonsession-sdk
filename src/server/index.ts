@@ -95,7 +95,7 @@ export interface MergeHookEvent {
 /**
  * Configuration options for {@link AnonSessionServer}.
  *
- * Requires no auth-provider adapter—plugs cleanly into WorkOS, Clerk, Better Auth, Auth.js, custom auth, or no auth at all.
+ * Requires no auth-provider adapter. Plugs cleanly into WorkOS, Clerk, Better Auth, Auth.js, custom auth, or no auth at all.
  */
 export interface AnonSessionServerOptions {
   /**
@@ -548,9 +548,9 @@ export class AnonSessionServer {
    *
    * Call this inside your existing auth callback, post-signup route, or claim handler:
    * - Pass `state` for Flow A (`redirect`).
-   * - Pass `claimCode` for Flow C (`handoff` — extensions, CLIs, mobile, agents).
-   * - Pass `deferredToken` for Flow D (`deferred` — receipt emails / SMS links).
-   * - Omit all three for Flow B (`embedded` — Clerk `<SignUp />`, modals) using the `as_refresh` cookie or `refreshToken`.
+   * - Pass `claimCode` for Flow C (`handoff`: extensions, CLIs, mobile, agents).
+   * - Pass `deferredToken` for Flow D (`deferred`: receipt emails / SMS links).
+   * - Omit all three for Flow B (`embedded`: Clerk `<SignUp />`, modals) using the `as_refresh` cookie or `refreshToken`.
    *
    * @param req - Incoming HTTP request (used to read the `as_refresh` cookie on redirect/embedded flows, or `null` for handoff/deferred).
    * @param opts - Authenticated user details from your auth system plus flow-specific claim proof.

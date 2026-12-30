@@ -58,17 +58,7 @@ jobs:
           elif [[ "$DRY_RUN" == true ]]; then
             npm publish "${package[0]}" --ignore-scripts --access public --dry-run
           fi
-      - name: Check npm authentication
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: |
-          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
-            echo "::error::Set the NPM_TOKEN Actions secret for this repository."
-            exit 1
-          fi
-          npm whoami > /dev/null
       - name: Publish the tested tarball with provenance
         if: ${{ !inputs.dry-run }}
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        # npm trusted publishing: the job's OIDC identity replaces a stored token.
         run: npm publish ./anonsession-*.tgz --ignore-scripts --access public --provenance
