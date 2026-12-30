@@ -20,7 +20,8 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/bytewaveco/anonsession-sdk.git"
+    "url": "git+https://github.com/bytewaveco/anonsession-sdk.git",
+    "directory": "sdks/typescript"
   },
   "files": [
     "dist",
