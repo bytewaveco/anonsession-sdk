@@ -2,7 +2,7 @@
 name = "anonsession"
 version = "0.3.2"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Provider-agnostic anonymous sessions and progressive account upgrades for WorkOS, Clerk, OIDC, Twitch, and more."
 license = "MIT"
 repository = "https://github.com/bytewaveco/anonsession-sdk"
@@ -20,7 +20,7 @@ hex = "0.4"
 hmac = "0.12"
 http = "1"
 p256 = { version = "0.13", features = ["ecdsa"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "cookies"] }
 rsa = { version = "0.9", features = ["sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

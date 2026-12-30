@@ -296,3 +296,55 @@ def test_sync_server_mint_and_missing_webhook_secret() -> None:
     with pytest.raises(AnonSessionError) as exc_info:
         anon.handle_webhook({}, "{}")
     assert exc_info.value.code == "missing_webhook_secret"
+
+
+async def test_server_does_not_leak_visitor_cookies_across_requests() -> None:
+    seen_cookies: list[tuple[str, str | None]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        seen_cookies.append((request.url.path, request.headers.get("cookie")))
+        if request.url.path == "/v1/sessions":
+            return httpx.Response(
+                201,
+                headers={"Set-Cookie": "as_refresh=asr_visitor_a; HttpOnly; Path=/"},
+                json={
+                    "principal_id": "prn_visitor_a",
+                    "access_token": "jwt_visitor_a",
+                    "refresh_token": None,
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                },
+            )
+        if request.url.path == "/v1/claims/complete":
+            return httpx.Response(
+                200,
+                json={
+                    "outcome": "promoted",
+                    "principal_id": "prn_visitor_b",
+                    "merged_from_principal_id": None,
+                    "provider": "workos",
+                    "provider_user_id": "user_b",
+                    "context_json": "{}",
+                    "should_write_external_id": True,
+                    "idempotent_replay": False,
+                },
+            )
+        return httpx.Response(404)
+
+    # Even with an externally created httpx.AsyncClient, visitor A's cookie must never leak to B
+    shared_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    anon = create_async_anon_session(
+        base_url="https://anon.mock",
+        project_id="prj_1",
+        secret_key="sk_test",
+        http_client=shared_http,
+    )
+
+    await anon.mint_session(transport="cookie")
+    await anon.claim(None, provider="workos", user_id="user_b")
+
+    assert seen_cookies == [("/v1/sessions", None), ("/v1/claims/complete", None)]
+    assert "as_refresh" not in shared_http.cookies

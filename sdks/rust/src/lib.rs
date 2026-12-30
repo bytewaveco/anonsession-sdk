@@ -32,7 +32,8 @@ pub use client::{
 pub use error::{AnonSessionError, Result};
 pub use http::{
     extract_bearer_from_headers, extract_cookie_from_headers, extract_refresh_cookie,
-    AnonHttpClient, HttpResponse, DEFAULT_ANONSESSION_BASE_URL,
+    AnonHttpClient, HttpResponse, DEFAULT_ANONSESSION_BASE_URL, DEFAULT_CONNECT_TIMEOUT,
+    DEFAULT_HTTP_TIMEOUT,
 };
 pub use jwks::{
     base64url_decode, base64url_encode, peek_unverified_jwt_claims, verify_signature_with_key,

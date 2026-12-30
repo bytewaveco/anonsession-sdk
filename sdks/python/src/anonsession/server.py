@@ -17,6 +17,8 @@ from .http import (
     AnonHttpClient,
     AsyncAnonHttpClient,
     HeadersLike,
+    _create_isolated_async_client,
+    _create_isolated_sync_client,
     extract_bearer_from_headers,
     extract_cookie_from_headers,
 )
@@ -272,11 +274,16 @@ class AnonSessionServer:
         """
         normalized_base = base_url.rstrip("/")
         self._owns_client = http_client is None
-        self._raw_client = http_client if http_client is not None else httpx.Client(timeout=30.0)
+        self._raw_client = (
+            http_client
+            if http_client is not None
+            else _create_isolated_sync_client(30.0, persist_cookies=False)
+        )
         self._http = AnonHttpClient(
             base_url=normalized_base,
             api_key=secret_key,
             http_client=self._raw_client,
+            persist_cookies=False,
         )
         self._jwks = JwksVerifier(
             jwks_url=f"{normalized_base}/v1/projects/{project_id}/.well-known/jwks.json",
@@ -774,12 +781,15 @@ class AsyncAnonSessionServer:
         normalized_base = base_url.rstrip("/")
         self._owns_client = http_client is None
         self._raw_client = (
-            http_client if http_client is not None else httpx.AsyncClient(timeout=30.0)
+            http_client
+            if http_client is not None
+            else _create_isolated_async_client(30.0, persist_cookies=False)
         )
         self._http = AsyncAnonHttpClient(
             base_url=normalized_base,
             api_key=secret_key,
             http_client=self._raw_client,
+            persist_cookies=False,
         )
         self._jwks = AsyncJwksVerifier(
             jwks_url=f"{normalized_base}/v1/projects/{project_id}/.well-known/jwks.json",

@@ -18,6 +18,7 @@ use sha2::Sha256;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{AnonSessionError, Result};
+use crate::http::build_default_http_client;
 use crate::policy::{
     validate_jwt_claims_policy, validate_jwt_header_policy, JwtClaimsPolicyConfig,
     JwtClaimsPolicyInput,
@@ -105,6 +106,8 @@ pub struct JwksVerifierOptions {
     pub max_stale: Duration,
     /// Minimum cooldown between forced JWKS refetches triggered by an unknown `kid` (default: 30 seconds).
     pub kid_miss_cooldown: Duration,
+    /// Minimum delay before retrying a failed upstream JWKS refresh while serving eligible stale keys (default: 30 seconds).
+    pub failure_backoff: Duration,
     /// Allowed clock-skew tolerance in seconds for `exp` / `nbf` checks (default: `30`).
     pub clock_tolerance_sec: i64,
     /// Optional custom `reqwest::Client`.
@@ -123,6 +126,7 @@ impl JwksVerifierOptions {
             cache_ttl: Duration::from_secs(5 * 60),
             max_stale: Duration::from_secs(60 * 60),
             kid_miss_cooldown: Duration::from_secs(30),
+            failure_backoff: Duration::from_secs(30),
             clock_tolerance_sec: 30,
             http_client: None,
             verify_algorithm: None,
@@ -303,6 +307,7 @@ struct CacheState {
     keys: HashMap<String, JwkKey>,
     cached_at: Option<Instant>,
     last_forced_refresh_at: Option<Instant>,
+    last_failed_refresh_at: Option<Instant>,
 }
 
 /// Zero-hop local JWKS verifier supporting `ES256`, `RS256`, `ML-DSA-44`, and `ML-DSA-65`.
@@ -316,6 +321,7 @@ pub struct JwksVerifier {
     cache_ttl: Duration,
     max_stale: Duration,
     kid_miss_cooldown: Duration,
+    failure_backoff: Duration,
     clock_tolerance_sec: i64,
     client: Client,
     custom_verify: Option<CustomVerifyFn>,
@@ -333,8 +339,11 @@ impl JwksVerifier {
             cache_ttl: opts.cache_ttl,
             max_stale: opts.max_stale,
             kid_miss_cooldown: opts.kid_miss_cooldown,
+            failure_backoff: opts.failure_backoff,
             clock_tolerance_sec: opts.clock_tolerance_sec,
-            client: opts.http_client.unwrap_or_default(),
+            client: opts
+                .http_client
+                .unwrap_or_else(|| build_default_http_client(false)),
             custom_verify: opts.verify_algorithm,
             cache: RwLock::new(CacheState::default()),
             refresh_lock: Mutex::new(()),
@@ -395,15 +404,22 @@ impl JwksVerifier {
         let mut guard = self.cache.write().await;
         guard.keys = next;
         guard.cached_at = Some(Instant::now());
+        guard.last_failed_refresh_at = None;
         Ok(())
     }
 
     async fn get_key(&self, kid: &str) -> Result<Option<JwkKey>> {
-        // Fast path: non-stale cache hit
+        // Fast path: non-stale cache hit or eligible stale hit during failure backoff
         {
             let guard = self.cache.read().await;
             if let Some(cached_at) = guard.cached_at {
-                if !guard.keys.is_empty() && cached_at.elapsed() <= self.cache_ttl {
+                let elapsed = cached_at.elapsed();
+                let fresh = elapsed <= self.cache_ttl;
+                let in_backoff = elapsed <= self.max_stale
+                    && guard
+                        .last_failed_refresh_at
+                        .is_some_and(|t| t.elapsed() < self.failure_backoff);
+                if !guard.keys.is_empty() && (fresh || in_backoff) {
                     if let Some(key) = guard.keys.get(kid) {
                         return Ok(Some(key.clone()));
                     }
@@ -414,14 +430,24 @@ impl JwksVerifier {
         // Single-flight refresh / miss handling
         let _refresh_guard = self.refresh_lock.lock().await;
 
-        let (is_empty, age) = {
+        let (is_empty, age, in_backoff) = {
             let guard = self.cache.read().await;
-            (guard.keys.is_empty(), guard.cached_at.map(|t| t.elapsed()))
+            let age = guard.cached_at.map(|t| t.elapsed());
+            let in_backoff = !guard.keys.is_empty()
+                && age.is_some_and(|elapsed| elapsed <= self.max_stale)
+                && guard
+                    .last_failed_refresh_at
+                    .is_some_and(|t| t.elapsed() < self.failure_backoff);
+            (guard.keys.is_empty(), age, in_backoff)
         };
         let is_stale = age.is_none_or(|elapsed| elapsed > self.cache_ttl);
 
-        if is_empty || is_stale {
+        if (is_empty || is_stale) && !in_backoff {
             if let Err(err) = self.fetch_and_store_keys().await {
+                {
+                    let mut guard = self.cache.write().await;
+                    guard.last_failed_refresh_at = Some(Instant::now());
+                }
                 if is_empty || age.is_none_or(|elapsed| elapsed > self.max_stale) {
                     return Err(err);
                 }
@@ -447,9 +473,15 @@ impl JwksVerifier {
                 let mut guard = self.cache.write().await;
                 guard.last_forced_refresh_at = Some(Instant::now());
             }
-            if self.fetch_and_store_keys().await.is_ok() {
-                let guard = self.cache.read().await;
-                return Ok(guard.keys.get(kid).cloned());
+            match self.fetch_and_store_keys().await {
+                Ok(()) => {
+                    let guard = self.cache.read().await;
+                    return Ok(guard.keys.get(kid).cloned());
+                }
+                Err(_) => {
+                    let mut guard = self.cache.write().await;
+                    guard.last_failed_refresh_at = Some(Instant::now());
+                }
             }
         }
 

@@ -14,7 +14,13 @@ from typing import Any, Protocol
 
 import httpx
 
-from .http import DEFAULT_ANONSESSION_BASE_URL, AnonHttpClient, AsyncAnonHttpClient
+from .http import (
+    DEFAULT_ANONSESSION_BASE_URL,
+    AnonHttpClient,
+    AsyncAnonHttpClient,
+    _create_isolated_async_client,
+    _create_isolated_sync_client,
+)
 from .policy import (
     AutoPowRetryContext,
     is_definitive_refresh_auth_error,
@@ -223,11 +229,16 @@ class AnonSessionClient:
             http_client: Optional custom :class:`httpx.Client` instance.
         """
         self._owns_client = http_client is None
-        self._raw_client = http_client if http_client is not None else httpx.Client(timeout=30.0)
+        self._raw_client = (
+            http_client
+            if http_client is not None
+            else _create_isolated_sync_client(30.0, persist_cookies=(transport == "cookie"))
+        )
         self._http = AnonHttpClient(
             base_url=base_url,
             api_key=publishable_key,
             http_client=self._raw_client,
+            persist_cookies=(transport == "cookie"),
         )
         self._transport: SessionTransport = transport
         self._storage: TokenStorage = storage if storage is not None else MemoryStorage()
@@ -243,6 +254,8 @@ class AnonSessionClient:
         self._expires_at: int = 0
         self._claimed: bool = False
         self._claim_outcome: ClaimOutcome | None = None
+        self._session_generation: int = 0
+        self._handoff_generations: dict[str, int] = {}
 
     def close(self) -> None:
         """Close the underlying HTTP client if owned by this instance."""
@@ -284,6 +297,8 @@ class AnonSessionClient:
     def reset(self) -> None:
         """Clear all local and persisted credentials (including terminal claimed state)."""
         with self._lock:
+            self._session_generation += 1
+            self._handoff_generations.clear()
             self._principal_id = None
             self._access_token = None
             self._expires_at = 0
@@ -330,13 +345,20 @@ class AnonSessionClient:
         refresh_token: str | None,
         expires_at: int,
     ) -> None:
+        principal_changed = self._principal_id is not None and self._principal_id != principal_id
+        if principal_changed or self._claimed:
+            self._session_generation += 1
+            self._handoff_generations.clear()
         self._principal_id = principal_id
         self._access_token = access_token
         self._expires_at = expires_at
         self._claimed = False
         self._claim_outcome = None
-        if self._transport == "bearer" and refresh_token:
-            self._storage.set_item(self._storage_key, refresh_token)
+        if self._transport == "bearer":
+            if refresh_token:
+                self._storage.set_item(self._storage_key, refresh_token)
+            elif principal_changed:
+                self._storage.remove_item(self._storage_key)
 
     def _mint_fresh_session(self) -> MintSessionResponse:
         if self._mint_endpoint:
@@ -506,6 +528,8 @@ class AnonSessionClient:
             try:
                 self._http.request("POST", "/v1/sessions/revoke", body=body)
             finally:
+                self._session_generation += 1
+                self._handoff_generations.clear()
                 self._principal_id = None
                 self._access_token = None
                 self._expires_at = 0
@@ -542,6 +566,8 @@ class AnonSessionClient:
                 fails.
         """
         self.ensure_session()
+        with self._lock:
+            gen = self._session_generation
         secret, challenge_hex = _generate_pkce_pair()
         refresh_token = (
             self._storage.get_item(self._storage_key) if self._transport == "bearer" else None
@@ -553,6 +579,9 @@ class AnonSessionClient:
         )
         resp = self._http.request("POST", "/v1/claims/handoff", body=body)
         started = HandoffClaimStarted.from_dict(resp.data)
+        with self._lock:
+            if self._session_generation == gen:
+                self._handoff_generations[started.handoff_id] = gen
         return ActiveHandoff(
             handoff_id=started.handoff_id,
             claim_code=started.claim_code,
@@ -563,8 +592,9 @@ class AnonSessionClient:
     def poll_handoff(self, handoff: ActiveHandoff) -> HandoffPollResponse:
         """Poll a PKCE cross-context handoff using the locally retained ``handoff_secret``.
 
-        When ``status == "redeemed"``, transitions this client into its terminal claimed state and
-        clears anonymous credentials.
+        When ``status == "redeemed"`` and the handoff still belongs to the active session
+        generation, transitions this client into its terminal claimed state and clears anonymous
+        credentials.
 
         Args:
             handoff: :class:`ActiveHandoff` returned by :meth:`start_handoff`.
@@ -575,6 +605,8 @@ class AnonSessionClient:
         Raises:
             AnonSessionError: When PKCE verification fails or the handoff does not exist.
         """
+        with self._lock:
+            expected_gen = self._handoff_generations.get(handoff.handoff_id)
         resp = self._http.request(
             "POST",
             "/v1/claims/handoff/poll",
@@ -586,13 +618,16 @@ class AnonSessionClient:
         data = HandoffPollResponse.from_dict(resp.data)
         if data.status == "redeemed" and data.claim is not None:
             with self._lock:
-                self._principal_id = data.claim.principal_id
-                self._access_token = None
-                self._expires_at = 0
-                self._claimed = True
-                self._claim_outcome = data.claim
-                if self._transport == "bearer":
-                    self._storage.remove_item(self._storage_key)
+                if expected_gen is not None and self._session_generation == expected_gen:
+                    self._session_generation += 1
+                    self._handoff_generations.clear()
+                    self._principal_id = data.claim.principal_id
+                    self._access_token = None
+                    self._expires_at = 0
+                    self._claimed = True
+                    self._claim_outcome = data.claim
+                    if self._transport == "bearer":
+                        self._storage.remove_item(self._storage_key)
         return data
 
     def wait_for_handoff(
@@ -664,12 +699,15 @@ class AsyncAnonSessionClient:
         """
         self._owns_client = http_client is None
         self._raw_client = (
-            http_client if http_client is not None else httpx.AsyncClient(timeout=30.0)
+            http_client
+            if http_client is not None
+            else _create_isolated_async_client(30.0, persist_cookies=(transport == "cookie"))
         )
         self._http = AsyncAnonHttpClient(
             base_url=base_url,
             api_key=publishable_key,
             http_client=self._raw_client,
+            persist_cookies=(transport == "cookie"),
         )
         self._transport: SessionTransport = transport
         self._storage: AsyncTokenStorage | TokenStorage = (
@@ -687,6 +725,8 @@ class AsyncAnonSessionClient:
         self._claimed: bool = False
         self._claim_outcome: ClaimOutcome | None = None
         self._inflight_session: asyncio.Task[ActiveAnonSession] | None = None
+        self._session_generation: int = 0
+        self._handoff_generations: dict[str, int] = {}
 
     async def aclose(self) -> None:
         """Close the underlying async HTTP client if owned by this instance."""
@@ -727,6 +767,8 @@ class AsyncAnonSessionClient:
 
     async def reset(self) -> None:
         """Clear all local and persisted credentials (including terminal claimed state)."""
+        self._session_generation += 1
+        self._handoff_generations.clear()
         self._principal_id = None
         self._access_token = None
         self._expires_at = 0
@@ -758,13 +800,22 @@ class AsyncAnonSessionClient:
             session: Session payload containing ``principal_id``, ``access_token``,
                 ``refresh_token``, and ``expires_at``.
         """
+        principal_changed = (
+            self._principal_id is not None and self._principal_id != session.principal_id
+        )
+        if principal_changed or self._claimed:
+            self._session_generation += 1
+            self._handoff_generations.clear()
         self._principal_id = session.principal_id
         self._access_token = session.access_token
         self._expires_at = session.expires_at
         self._claimed = False
         self._claim_outcome = None
-        if self._transport == "bearer" and session.refresh_token:
-            await _maybe_await(self._storage.set_item(self._storage_key, session.refresh_token))
+        if self._transport == "bearer":
+            if session.refresh_token:
+                await _maybe_await(self._storage.set_item(self._storage_key, session.refresh_token))
+            elif principal_changed:
+                await _maybe_await(self._storage.remove_item(self._storage_key))
 
     async def _mint_fresh_session(self) -> MintSessionResponse:
         if self._mint_endpoint:
@@ -859,15 +910,18 @@ class AsyncAnonSessionClient:
             )
 
         if self._inflight_session is None:
-            self._inflight_session = asyncio.create_task(self._acquire_session())
+            start_gen = self._session_generation
+            task = asyncio.create_task(self._acquire_session(start_gen))
+            self._inflight_session = task
             try:
-                return await self._inflight_session
+                return await task
             finally:
-                self._inflight_session = None
+                if self._inflight_session is task:
+                    self._inflight_session = None
 
         return await self._inflight_session
 
-    async def _acquire_session(self) -> ActiveAnonSession:
+    async def _acquire_session(self, start_gen: int) -> ActiveAnonSession:
         stored_refresh = (
             await _maybe_await(self._storage.get_item(self._storage_key))
             if self._transport == "bearer"
@@ -875,7 +929,7 @@ class AsyncAnonSessionClient:
         )
         if self._transport == "cookie" or stored_refresh:
             try:
-                refreshed = await self.refresh()
+                refreshed = await self._refresh_for_generation(start_gen)
                 return ActiveAnonSession(
                     principal_id=refreshed.principal_id,
                     access_token=refreshed.access_token,
@@ -884,11 +938,14 @@ class AsyncAnonSessionClient:
             except AnonSessionError as err:
                 if not is_definitive_refresh_auth_error(err.status, err.code):
                     raise
+                if self._session_generation != start_gen or self._claimed:
+                    raise
                 if self._transport == "bearer":
                     await _maybe_await(self._storage.remove_item(self._storage_key))
 
         minted = await self._mint_fresh_session()
-        await self.hydrate(minted)
+        if self._session_generation == start_gen and not self._claimed:
+            await self.hydrate(minted)
         return ActiveAnonSession(
             principal_id=minted.principal_id,
             access_token=minted.access_token,
@@ -916,6 +973,9 @@ class AsyncAnonSessionClient:
             AnonSessionError: When the refresh token is missing, expired, revoked, or reused
                 outside the grace window.
         """
+        return await self._refresh_for_generation(self._session_generation)
+
+    async def _refresh_for_generation(self, start_gen: int) -> RefreshSessionResponse:
         refresh_token = (
             await _maybe_await(self._storage.get_item(self._storage_key))
             if self._transport == "bearer"
@@ -928,7 +988,8 @@ class AsyncAnonSessionClient:
         )
         resp = await self._http.request("POST", "/v1/sessions/refresh", body=body)
         data = RefreshSessionResponse.from_dict(resp.data)
-        await self.hydrate(data)
+        if self._session_generation == start_gen and not self._claimed:
+            await self.hydrate(data)
         return data
 
     async def revoke(self) -> None:
@@ -942,6 +1003,8 @@ class AsyncAnonSessionClient:
         try:
             await self._http.request("POST", "/v1/sessions/revoke", body=body)
         finally:
+            self._session_generation += 1
+            self._handoff_generations.clear()
             self._principal_id = None
             self._access_token = None
             self._expires_at = 0
@@ -980,6 +1043,7 @@ class AsyncAnonSessionClient:
                 fails.
         """
         await self.ensure_session()
+        gen = self._session_generation
         secret, challenge_hex = _generate_pkce_pair()
         refresh_token = (
             await _maybe_await(self._storage.get_item(self._storage_key))
@@ -993,6 +1057,8 @@ class AsyncAnonSessionClient:
         )
         resp = await self._http.request("POST", "/v1/claims/handoff", body=body)
         started = HandoffClaimStarted.from_dict(resp.data)
+        if self._session_generation == gen:
+            self._handoff_generations[started.handoff_id] = gen
         return ActiveHandoff(
             handoff_id=started.handoff_id,
             claim_code=started.claim_code,
@@ -1003,8 +1069,9 @@ class AsyncAnonSessionClient:
     async def poll_handoff(self, handoff: ActiveHandoff) -> HandoffPollResponse:
         """Poll a PKCE cross-context handoff using the locally retained ``handoff_secret``.
 
-        When ``status == "redeemed"``, transitions this client into its terminal claimed state and
-        clears anonymous credentials.
+        When ``status == "redeemed"`` and the handoff still belongs to the active session
+        generation, transitions this client into its terminal claimed state and clears anonymous
+        credentials.
 
         Args:
             handoff: :class:`ActiveHandoff` returned by :meth:`start_handoff`.
@@ -1015,6 +1082,7 @@ class AsyncAnonSessionClient:
         Raises:
             AnonSessionError: When PKCE verification fails or the handoff does not exist.
         """
+        expected_gen = self._handoff_generations.get(handoff.handoff_id)
         resp = await self._http.request(
             "POST",
             "/v1/claims/handoff/poll",
@@ -1024,7 +1092,14 @@ class AsyncAnonSessionClient:
             },
         )
         data = HandoffPollResponse.from_dict(resp.data)
-        if data.status == "redeemed" and data.claim is not None:
+        if (
+            data.status == "redeemed"
+            and data.claim is not None
+            and expected_gen is not None
+            and self._session_generation == expected_gen
+        ):
+            self._session_generation += 1
+            self._handoff_generations.clear()
             self._principal_id = data.claim.principal_id
             self._access_token = None
             self._expires_at = 0

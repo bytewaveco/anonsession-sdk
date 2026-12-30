@@ -1,5 +1,7 @@
 //! Internal HTTP client and framework-agnostic `http::HeaderMap` helpers.
 
+use std::time::Duration;
+
 use http::{HeaderMap, Method};
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -10,6 +12,21 @@ use crate::error::{AnonSessionError, Result};
 
 /// Default hosted AnonSession API base URL (`https://api.anonsession.com`).
 pub const DEFAULT_ANONSESSION_BASE_URL: &str = "https://api.anonsession.com";
+
+/// Default request timeout applied to SDK-created `reqwest::Client` instances.
+pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default connection timeout applied to SDK-created `reqwest::Client` instances.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) fn build_default_http_client(cookie_store: bool) -> Client {
+    Client::builder()
+        .timeout(DEFAULT_HTTP_TIMEOUT)
+        .connect_timeout(DEFAULT_CONNECT_TIMEOUT)
+        .cookie_store(cookie_store)
+        .build()
+        .unwrap_or_default()
+}
 
 /// Parsed JSON response payload paired with raw HTTP response headers.
 #[derive(Debug, Clone)]
@@ -40,7 +57,7 @@ impl AnonHttpClient {
         Self {
             base_url,
             api_key: api_key.into(),
-            client: client.unwrap_or_default(),
+            client: client.unwrap_or_else(|| build_default_http_client(false)),
         }
     }
 

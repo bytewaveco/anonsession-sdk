@@ -6,7 +6,7 @@ Verifies anonymous JWTs locally with zero network hops across `ES256`, `RS256`, 
 
 ## Install
 
-Requires Rust 1.85+.
+Requires Rust 1.88+.
 
 ```toml
 [dependencies]

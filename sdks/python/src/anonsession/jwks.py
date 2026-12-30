@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import inspect
 import json
 import threading
@@ -415,6 +416,7 @@ class JwksVerifier:
         cache_ttl_ms: int = 300_000,
         max_stale_ms: int = 3_600_000,
         kid_miss_cooldown_ms: int = 30_000,
+        failure_backoff_ms: int = 30_000,
         clock_tolerance_sec: int = 30,
         http_client: httpx.Client | None = None,
         verify_algorithm: SyncVerifyFn | None = None,
@@ -431,6 +433,8 @@ class JwksVerifier:
                 outages (default: ``3_600_000``).
             kid_miss_cooldown_ms: Minimum cooldown in milliseconds between forced refetches on
                 unknown ``kid`` values (default: ``30_000``).
+            failure_backoff_ms: Minimum delay in milliseconds before retrying a failed upstream
+                JWKS refresh while serving eligible stale keys (default: ``30_000``).
             clock_tolerance_sec: Allowed clock-skew tolerance in seconds for ``exp`` / ``nbf``
                 checks (default: ``30``).
             http_client: Optional custom :class:`httpx.Client` instance.
@@ -442,6 +446,7 @@ class JwksVerifier:
         self._cache_ttl_ms = cache_ttl_ms
         self._max_stale_ms = max_stale_ms
         self._kid_miss_cooldown_ms = kid_miss_cooldown_ms
+        self._failure_backoff_ms = failure_backoff_ms
         self._clock_tolerance_sec = clock_tolerance_sec
         self._owns_client = http_client is None
         self._client = http_client if http_client is not None else httpx.Client(timeout=15.0)
@@ -451,6 +456,7 @@ class JwksVerifier:
         self._cached_keys: dict[str, JwkKey] = {}
         self._cached_at_ms: float = 0.0
         self._last_forced_refresh_ms: float = 0.0
+        self._last_failed_refresh_ms: float = 0.0
 
     def close(self) -> None:
         """Close the underlying HTTP client if owned by this verifier."""
@@ -480,17 +486,25 @@ class JwksVerifier:
         doc = JwksDocument.from_dict(res.json())
         self._cached_keys = {k.kid: k for k in doc.keys if k.kid}
         self._cached_at_ms = time.monotonic() * 1000.0
+        self._last_failed_refresh_ms = 0.0
 
     def _get_key(self, kid: str) -> JwkKey | None:
         with self._lock:
             now_ms = time.monotonic() * 1000.0
             age_ms = now_ms - self._cached_at_ms
             stale = self._cached_at_ms == 0.0 or age_ms > self._cache_ttl_ms
+            in_failure_backoff = (
+                self._last_failed_refresh_ms > 0.0
+                and now_ms - self._last_failed_refresh_ms < self._failure_backoff_ms
+                and bool(self._cached_keys)
+                and age_ms <= self._max_stale_ms
+            )
 
-            if not self._cached_keys or stale:
+            if (not self._cached_keys or stale) and not in_failure_backoff:
                 try:
                     self._refresh_keys_locked()
                 except Exception:
+                    self._last_failed_refresh_ms = time.monotonic() * 1000.0
                     if not self._cached_keys or age_ms > self._max_stale_ms:
                         raise
 
@@ -506,6 +520,7 @@ class JwksVerifier:
                         self._refresh_keys_locked()
                         key = self._cached_keys.get(kid)
                     except Exception:
+                        self._last_failed_refresh_ms = time.monotonic() * 1000.0
                         return None
             return key
 
@@ -591,6 +606,7 @@ class AsyncJwksVerifier:
         cache_ttl_ms: int = 300_000,
         max_stale_ms: int = 3_600_000,
         kid_miss_cooldown_ms: int = 30_000,
+        failure_backoff_ms: int = 30_000,
         clock_tolerance_sec: int = 30,
         http_client: httpx.AsyncClient | None = None,
         verify_algorithm: AsyncVerifyFn | None = None,
@@ -607,6 +623,8 @@ class AsyncJwksVerifier:
                 outages (default: ``3_600_000``).
             kid_miss_cooldown_ms: Minimum cooldown in milliseconds between forced refetches on
                 unknown ``kid`` values (default: ``30_000``).
+            failure_backoff_ms: Minimum delay in milliseconds before retrying a failed upstream
+                JWKS refresh while serving eligible stale keys (default: ``30_000``).
             clock_tolerance_sec: Allowed clock-skew tolerance in seconds for ``exp`` / ``nbf``
                 checks (default: ``30``).
             http_client: Optional custom :class:`httpx.AsyncClient` instance.
@@ -618,6 +636,7 @@ class AsyncJwksVerifier:
         self._cache_ttl_ms = cache_ttl_ms
         self._max_stale_ms = max_stale_ms
         self._kid_miss_cooldown_ms = kid_miss_cooldown_ms
+        self._failure_backoff_ms = failure_backoff_ms
         self._clock_tolerance_sec = clock_tolerance_sec
         self._owns_client = http_client is None
         self._client = http_client if http_client is not None else httpx.AsyncClient(timeout=15.0)
@@ -626,6 +645,7 @@ class AsyncJwksVerifier:
         self._cached_keys: dict[str, JwkKey] = {}
         self._cached_at_ms: float = 0.0
         self._last_forced_refresh_ms: float = 0.0
+        self._last_failed_refresh_ms: float = 0.0
         self._inflight_refresh: asyncio.Task[None] | None = None
 
     async def aclose(self) -> None:
@@ -657,20 +677,31 @@ class AsyncJwksVerifier:
             doc = JwksDocument.from_dict(res.json())
             self._cached_keys = {k.kid: k for k in doc.keys if k.kid}
             self._cached_at_ms = time.monotonic() * 1000.0
+            self._last_failed_refresh_ms = 0.0
 
         task = asyncio.create_task(_do_refresh())
         self._inflight_refresh = task
         try:
             await task
+        except Exception:
+            self._last_failed_refresh_ms = time.monotonic() * 1000.0
+            raise
         finally:
-            self._inflight_refresh = None
+            if self._inflight_refresh is task:
+                self._inflight_refresh = None
 
     async def _get_key(self, kid: str) -> JwkKey | None:
         now_ms = time.monotonic() * 1000.0
         age_ms = now_ms - self._cached_at_ms
         stale = self._cached_at_ms == 0.0 or age_ms > self._cache_ttl_ms
+        in_failure_backoff = (
+            self._last_failed_refresh_ms > 0.0
+            and now_ms - self._last_failed_refresh_ms < self._failure_backoff_ms
+            and bool(self._cached_keys)
+            and age_ms <= self._max_stale_ms
+        )
 
-        if not self._cached_keys or stale:
+        if (not self._cached_keys or stale) and not in_failure_backoff:
             try:
                 await self.refresh_keys()
             except Exception:
@@ -678,6 +709,11 @@ class AsyncJwksVerifier:
                     raise
 
         key = self._cached_keys.get(kid)
+        if key is None and self._inflight_refresh is not None:
+            with contextlib.suppress(Exception):
+                await self._inflight_refresh
+            key = self._cached_keys.get(kid)
+
         if key is None:
             now_ms = time.monotonic() * 1000.0
             if (

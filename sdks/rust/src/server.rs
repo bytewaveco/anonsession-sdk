@@ -11,7 +11,7 @@ use tokio::sync::RwLock;
 
 use crate::error::{AnonSessionError, Result};
 use crate::http::{
-    extract_bearer_from_headers, extract_refresh_cookie, AnonHttpClient,
+    build_default_http_client, extract_bearer_from_headers, extract_refresh_cookie, AnonHttpClient,
     DEFAULT_ANONSESSION_BASE_URL,
 };
 use crate::jwks::{CustomVerifyFn, JwksVerifier, JwksVerifierOptions, VerifyJwtOptions};
@@ -222,7 +222,9 @@ impl AnonSessionServer {
     /// Creates a provider-agnostic [`AnonSessionServer`] bound to your project.
     pub fn new(opts: AnonSessionServerOptions) -> Self {
         let base_url = opts.base_url.trim_end_matches('/').to_string();
-        let client = opts.http_client.unwrap_or_default();
+        let client = opts
+            .http_client
+            .unwrap_or_else(|| build_default_http_client(false));
 
         let http = AnonHttpClient::new(&base_url, opts.secret_key, Some(client.clone()));
         let mut jwks_opts = JwksVerifierOptions::new(format!(

@@ -1,6 +1,8 @@
 //! Lightweight local HTTP/1.1 mock server for testing real `reqwest` boundaries.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -38,9 +40,26 @@ impl MockResponse {
     }
 }
 
+#[allow(dead_code)]
 pub async fn start_mock_server<F>(handler: F) -> String
 where
     F: Fn(CapturedRequest) -> MockResponse + Send + Sync + 'static,
+{
+    let handler = Arc::new(handler);
+    start_mock_server_async(move |req| {
+        let handler = Arc::clone(&handler);
+        Box::pin(async move { handler(req) })
+    })
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn start_mock_server_async<F>(handler: F) -> String
+where
+    F: Fn(CapturedRequest) -> Pin<Box<dyn Future<Output = MockResponse> + Send>>
+        + Send
+        + Sync
+        + 'static,
 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -101,7 +120,8 @@ where
                     path,
                     headers,
                     body,
-                });
+                })
+                .await;
 
                 let mut wire = format!(
                     "HTTP/1.1 {} OK\r\nContent-Length: {}\r\nConnection: close\r\n",

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from http.cookiejar import Cookie, DefaultCookiePolicy
 from typing import Any
+from urllib.request import Request as UrllibRequest
 
 import httpx
 
@@ -109,6 +112,30 @@ def _read_error_details(
     return f"http_{status}", fallback_text or f"Request failed with status {status}"
 
 
+class _RejectAllCookiesPolicy(DefaultCookiePolicy):
+    """Cookie policy that prevents httpx from storing or replaying shared jar cookies."""
+
+    def set_ok(self, cookie: Cookie, request: UrllibRequest) -> bool:
+        return False
+
+    def return_ok(self, cookie: Cookie, request: UrllibRequest) -> bool:
+        return False
+
+
+def _create_isolated_sync_client(timeout: float, *, persist_cookies: bool) -> httpx.Client:
+    client = httpx.Client(timeout=timeout)
+    if not persist_cookies:
+        client.cookies.jar.set_policy(_RejectAllCookiesPolicy())
+    return client
+
+
+def _create_isolated_async_client(timeout: float, *, persist_cookies: bool) -> httpx.AsyncClient:
+    client = httpx.AsyncClient(timeout=timeout)
+    if not persist_cookies:
+        client.cookies.jar.set_policy(_RejectAllCookiesPolicy())
+    return client
+
+
 @dataclass(frozen=True)
 class HttpResponse:
     """Parsed JSON payload paired with raw HTTP response headers.
@@ -138,6 +165,7 @@ class AnonHttpClient:
         base_url: str = DEFAULT_ANONSESSION_BASE_URL,
         http_client: httpx.Client | None = None,
         timeout: float = 30.0,
+        persist_cookies: bool = False,
     ) -> None:
         """Create an authenticated synchronous AnonSession HTTP client.
 
@@ -147,11 +175,19 @@ class AnonHttpClient:
             base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
             http_client: Optional externally managed :class:`httpx.Client` instance.
             timeout: Request timeout in seconds for an internal client (default: ``30.0``).
+            persist_cookies: Whether to retain and replay ``Set-Cookie`` headers on the underlying
+                ``httpx`` client (default: ``False`` so server and bearer requests never leak
+                cookies across visitors).
         """
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
+        self._persist_cookies = persist_cookies
         self._owns_client = http_client is None
-        self._client = http_client if http_client is not None else httpx.Client(timeout=timeout)
+        self._client = (
+            http_client
+            if http_client is not None
+            else _create_isolated_sync_client(timeout, persist_cookies=persist_cookies)
+        )
 
     def close(self) -> None:
         """Close the underlying HTTP connection pool if owned by this client."""
@@ -197,12 +233,16 @@ class AnonHttpClient:
         if cookie_header:
             headers["Cookie"] = cookie_header
 
-        res = self._client.request(
-            method,
-            f"{self.base_url}{path}",
-            headers=headers,
-            content=json.dumps(body).encode("utf-8") if body is not None else None,
-        )
+        content = json.dumps(body).encode("utf-8") if body is not None else None
+        url = f"{self.base_url}{path}"
+        if self._persist_cookies:
+            res = self._client.request(method, url, headers=headers, content=content)
+        else:
+            req = httpx.Request(method, url, headers=headers, content=content)
+            res = self._client.send(req)
+            if "set-cookie" in res.headers:
+                with contextlib.suppress(Exception):
+                    self._client.cookies.delete("as_refresh")
         text = res.text
         parsed = _parse_json_body(text)
 
@@ -229,6 +269,7 @@ class AsyncAnonHttpClient:
         base_url: str = DEFAULT_ANONSESSION_BASE_URL,
         http_client: httpx.AsyncClient | None = None,
         timeout: float = 30.0,
+        persist_cookies: bool = False,
     ) -> None:
         """Create an authenticated asynchronous AnonSession HTTP client.
 
@@ -238,12 +279,18 @@ class AsyncAnonHttpClient:
             base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
             http_client: Optional externally managed :class:`httpx.AsyncClient` instance.
             timeout: Request timeout in seconds for an internal client (default: ``30.0``).
+            persist_cookies: Whether to retain and replay ``Set-Cookie`` headers on the underlying
+                ``httpx`` client (default: ``False`` so server and bearer requests never leak
+                cookies across visitors).
         """
         self.base_url = base_url.rstrip("/")
         self._api_key = api_key
+        self._persist_cookies = persist_cookies
         self._owns_client = http_client is None
         self._client = (
-            http_client if http_client is not None else httpx.AsyncClient(timeout=timeout)
+            http_client
+            if http_client is not None
+            else _create_isolated_async_client(timeout, persist_cookies=persist_cookies)
         )
 
     async def aclose(self) -> None:
@@ -290,12 +337,16 @@ class AsyncAnonHttpClient:
         if cookie_header:
             headers["Cookie"] = cookie_header
 
-        res = await self._client.request(
-            method,
-            f"{self.base_url}{path}",
-            headers=headers,
-            content=json.dumps(body).encode("utf-8") if body is not None else None,
-        )
+        content = json.dumps(body).encode("utf-8") if body is not None else None
+        url = f"{self.base_url}{path}"
+        if self._persist_cookies:
+            res = await self._client.request(method, url, headers=headers, content=content)
+        else:
+            req = httpx.Request(method, url, headers=headers, content=content)
+            res = await self._client.send(req)
+            if "set-cookie" in res.headers:
+                with contextlib.suppress(Exception):
+                    self._client.cookies.delete("as_refresh")
         text = res.text
         parsed = _parse_json_body(text)
 

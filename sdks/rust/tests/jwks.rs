@@ -276,12 +276,18 @@ async fn jwks_key_rotation_stale_fallback_and_coalescing() {
     assert_eq!(r3.sub, "prn_1");
     assert_eq!(fetches.load(Ordering::SeqCst), 2);
 
-    // Upstream 503 outage after TTL expiry serves bounded stale keys
+    // Upstream 503 outage after TTL expiry serves bounded stale keys AND backs off repeated failures
     *mode.lock().unwrap() = "down".into();
     tokio::time::sleep(Duration::from_millis(80)).await;
     let r4: AnonJwtClaims = verifier
         .verify(&tok2, VerifyJwtOptions::default())
         .await
         .unwrap();
+    let r5: AnonJwtClaims = verifier
+        .verify(&tok2, VerifyJwtOptions::default())
+        .await
+        .unwrap();
     assert_eq!(r4.sub, "prn_1");
+    assert_eq!(r5.sub, "prn_1");
+    assert_eq!(fetches.load(Ordering::SeqCst), 3);
 }

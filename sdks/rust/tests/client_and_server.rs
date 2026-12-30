@@ -10,7 +10,7 @@ use anonsession::{
     ClaimOutcomeKind, HandoffStatus, MemoryStorage, ServerMintSessionOptions, SessionTransport,
     StartRedirectClaimOptions, TokenStorage,
 };
-use common::{start_mock_server, CapturedRequest, MockResponse};
+use common::{start_mock_server, start_mock_server_async, CapturedRequest, MockResponse};
 use http::{HeaderMap, HeaderValue};
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::SigningKey as P256SigningKey;
@@ -207,6 +207,145 @@ async fn client_coalescing_transient_503_pow_handoff_and_terminal_claimed_state(
     client.reset().await;
     let fresh = client.ensure_session().await.unwrap();
     assert_eq!(fresh.principal_id, "prn_guest_2");
+
+    // Polling the previous session's handoff must NOT overwrite session 2 or delete its refresh token
+    client.poll_handoff(&handoff).await.unwrap();
+    assert!(!client.is_claimed().await);
+    assert_eq!(client.principal_id().await.as_deref(), Some("prn_guest_2"));
+    assert_eq!(
+        storage.get_item("anonsession.refresh_token").as_deref(),
+        Some("asr_guest_2")
+    );
+
+    // Hydrating a different principal without a refresh token removes the prior principal's token
+    client
+        .hydrate("prn_other", "jwt_other", None, now_sec() + 600)
+        .await;
+    assert_eq!(storage.get_item("anonsession.refresh_token"), None);
+}
+
+#[tokio::test]
+async fn client_cookie_transport_persists_cookie_and_refresh_respects_concurrent_claim() {
+    let seen_refresh_cookies = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_refresh_srv = Arc::clone(&seen_refresh_cookies);
+    let gate_refresh = Arc::new(AtomicBool::new(false));
+    let gate_refresh_srv = Arc::clone(&gate_refresh);
+    let refresh_entered = Arc::new(tokio::sync::Notify::new());
+    let refresh_entered_srv = Arc::clone(&refresh_entered);
+    let release_refresh = Arc::new(tokio::sync::Notify::new());
+    let release_refresh_srv = Arc::clone(&release_refresh);
+
+    let base_url = start_mock_server_async(move |req| {
+        let seen_refresh_srv = Arc::clone(&seen_refresh_srv);
+        let gate_refresh_srv = Arc::clone(&gate_refresh_srv);
+        let refresh_entered_srv = Arc::clone(&refresh_entered_srv);
+        let release_refresh_srv = Arc::clone(&release_refresh_srv);
+        Box::pin(async move {
+            let now = now_sec();
+            match req.path.as_str() {
+                "/v1/sessions" => MockResponse::json(
+                    201,
+                    json!({
+                        "principal_id": "prn_cookie_1",
+                        "access_token": "jwt_cookie_1",
+                        "refresh_token": null,
+                        "token_type": "Bearer",
+                        "expires_in": 600,
+                        "expires_at": now + 600,
+                        "alg": "ES256",
+                        "deduped": false
+                    }),
+                )
+                .with_header("Set-Cookie", "as_refresh=asr_cookie_1; HttpOnly; Path=/"),
+                "/v1/sessions/refresh" => {
+                    seen_refresh_srv
+                        .lock()
+                        .unwrap()
+                        .push(req.headers.get("cookie").cloned());
+                    if gate_refresh_srv.load(Ordering::SeqCst) {
+                        refresh_entered_srv.notify_one();
+                        release_refresh_srv.notified().await;
+                    }
+                    if !req.headers.contains_key("cookie") {
+                        return MockResponse::json(
+                            401,
+                            json!({"code": "missing_refresh_token", "message": "missing cookie"}),
+                        );
+                    }
+                    MockResponse::json(
+                        200,
+                        json!({
+                            "principal_id": "prn_cookie_1",
+                            "access_token": "jwt_cookie_2",
+                            "refresh_token": null,
+                            "token_type": "Bearer",
+                            "expires_in": 600,
+                            "expires_at": now + 600,
+                            "alg": "ES256"
+                        }),
+                    )
+                }
+                "/v1/claims/handoff" => MockResponse::json(
+                    201,
+                    json!({
+                        "handoff_id": "clm_cookie_1",
+                        "claim_code": "WXYZ-1234",
+                        "expires_at": now + 600
+                    }),
+                ),
+                "/v1/claims/handoff/poll" => MockResponse::json(
+                    200,
+                    json!({
+                        "status": "redeemed",
+                        "claim": {
+                            "outcome": "promoted",
+                            "principal_id": "prn_cookie_1",
+                            "merged_from_principal_id": null,
+                            "provider": "workos",
+                            "provider_user_id": "user_cookie",
+                            "context_json": "{}",
+                            "should_write_external_id": true,
+                            "idempotent_replay": false
+                        }
+                    }),
+                ),
+                _ => MockResponse::json(404, json!({"code": "not_found"})),
+            }
+        })
+    })
+    .await;
+
+    let mut opts = AnonSessionClientOptions::new("pk_test");
+    opts.base_url = base_url;
+    opts.transport = SessionTransport::Cookie;
+    let client = Arc::new(AnonSessionClient::new(opts));
+
+    // Default cookie-mode client persists Set-Cookie and sends it on refresh
+    let s1 = client.ensure_session().await.unwrap();
+    assert_eq!(s1.principal_id, "prn_cookie_1");
+    let refreshed = client.refresh().await.unwrap();
+    assert_eq!(refreshed.access_token, "jwt_cookie_2");
+    let cookies = seen_refresh_cookies.lock().unwrap().clone();
+    assert!(cookies[1]
+        .as_deref()
+        .unwrap_or("")
+        .contains("as_refresh=asr_cookie_1"));
+
+    // Concurrent poll_handoff redeeming during an in-flight refresh keeps claimed state terminal
+    let handoff = client.start_handoff().await.unwrap();
+    gate_refresh.store(true, Ordering::SeqCst);
+    let c_refresh = Arc::clone(&client);
+    let refresh_task = tokio::spawn(async move { c_refresh.refresh().await });
+    refresh_entered.notified().await;
+
+    let poll_res = client.poll_handoff(&handoff).await.unwrap();
+    assert_eq!(poll_res.status, HandoffStatus::Redeemed);
+    assert!(client.is_claimed().await);
+
+    release_refresh.notify_one();
+    let err = refresh_task.await.unwrap().unwrap_err();
+    assert_eq!(err.code, "session_already_claimed");
+    assert!(client.is_claimed().await);
 }
 
 #[tokio::test]

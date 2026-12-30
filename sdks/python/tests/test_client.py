@@ -272,3 +272,104 @@ def test_sync_client_auto_pow_and_definitive_401_fallback_and_mint_endpoint() ->
         http_client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     assert proxied.ensure_session().principal_id == "prn_proxied"
+
+
+async def test_async_client_reset_during_inflight_and_stale_handoff_isolation() -> None:
+    mint_started = asyncio.Event()
+    allow_first_mint = asyncio.Event()
+    mint_count = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal mint_count
+        if request.url.path == "/v1/sessions":
+            mint_count += 1
+            n = mint_count
+            if n == 1:
+                mint_started.set()
+                await allow_first_mint.wait()
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": f"prn_{n}",
+                    "access_token": f"jwt_{n}",
+                    "refresh_token": f"asr_{n}",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                },
+            )
+        if request.url.path == "/v1/claims/handoff":
+            return httpx.Response(
+                201,
+                json={
+                    "handoff_id": "clm_old",
+                    "claim_code": "AAAA-BBBB",
+                    "expires_at": int(time.time()) + 600,
+                },
+            )
+        if request.url.path == "/v1/claims/handoff/poll":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "redeemed",
+                    "claim": {
+                        "outcome": "promoted",
+                        "principal_id": "prn_2",
+                        "merged_from_principal_id": None,
+                        "provider": "workos",
+                        "provider_user_id": "u_old",
+                        "context_json": "{}",
+                        "should_write_external_id": True,
+                        "idempotent_replay": False,
+                    },
+                },
+            )
+        return httpx.Response(404)
+
+    storage = MemoryStorage()
+    client = create_async_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        storage=storage,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    # Start mint 1, reset while in flight, then release mint 1: must NOT restore credentials
+    inflight_task = asyncio.create_task(client.ensure_session())
+    await mint_started.wait()
+    await client.reset()
+    allow_first_mint.set()
+    await inflight_task
+    assert client.get_principal_id() is None
+    assert storage.get_item("anonsession.refresh_token") is None
+
+    # Acquire session 2, start handoff, reset + acquire session 3, then poll old handoff
+    s2 = await client.ensure_session()
+    assert s2.principal_id == "prn_2"
+    old_handoff = await client.start_handoff()
+    await client.reset()
+    s3 = await client.ensure_session()
+    assert s3.principal_id == "prn_3"
+
+    # Polling old_handoff must NOT mark session 3 claimed or delete session 3's refresh token
+    await client.poll_handoff(old_handoff)
+    assert client.is_claimed() is False
+    assert client.get_principal_id() == "prn_3"
+    assert storage.get_item("anonsession.refresh_token") == "asr_3"
+
+    # Hydrating a different principal with refresh_token=None clears the previous refresh token
+    await client.hydrate(
+        MintSessionResponse(
+            principal_id="prn_other",
+            access_token="jwt_other",
+            refresh_token=None,
+            token_type="Bearer",
+            expires_in=600,
+            expires_at=int(time.time()) + 600,
+            alg="ES256",
+            deduped=False,
+        )
+    )
+    assert storage.get_item("anonsession.refresh_token") is None

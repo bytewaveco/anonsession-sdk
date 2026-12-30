@@ -16,7 +16,7 @@ and atomically promotes or merges it when they sign in.
 | :------- | :------ | :------ | :-------- | :--------- |
 | **TypeScript / JavaScript** | [`anonsession`](https://www.npmjs.com/package/anonsession) | `npm install anonsession` | [`sdks/typescript`](sdks/typescript/README.md) | Zero runtime deps, browser/extension/agent client + server, Node 24.7+ native ML-DSA, Pudding formal proofs |
 | **Python** | `anonsession` | `pip install anonsession` | [`sdks/python`](sdks/python/README.md) | Sync & async client/server (FastAPI, Django, Flask, AI agents), PEP 561 typed, native ML-DSA via `cryptography` |
-| **Rust** | `anonsession` | `cargo add anonsession` | [`sdks/rust`](sdks/rust/README.md) | Async Tokio/`http::HeaderMap` server & client (Axum, Actix, CLIs), pure-Rust FIPS 204 ML-DSA (no OpenSSL build dep) |
+| **Rust** | `anonsession` | `cargo add anonsession` | [`sdks/rust`](sdks/rust/README.md) | Async Tokio/`http::HeaderMap` server & client (Axum, Actix, CLIs), pure-Rust FIPS 204 ML-DSA (no OpenSSL build dep), Rust 1.88+ |
 
 Every SDK implements the same wire protocol, local zero-hop JWKS verifier (`ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`),
 automatic SHA-256 Proof-of-Work solver, PKCE human claim handoffs, all four claim ceremonies, and constant-time HMAC-SHA256 webhook verification.

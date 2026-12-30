@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{AnonSessionError, Result};
-use crate::http::{AnonHttpClient, DEFAULT_ANONSESSION_BASE_URL};
+use crate::http::{build_default_http_client, AnonHttpClient, DEFAULT_ANONSESSION_BASE_URL};
 use crate::jwks::current_unix_sec;
 use crate::policy::{
     is_definitive_refresh_auth_error, should_refresh_access_token, should_retry_with_pow,
@@ -161,6 +161,8 @@ struct ClientState {
     expires_at: i64,
     claimed: bool,
     claim_outcome: Option<ClaimOutcome>,
+    generation: u64,
+    handoff_generations: HashMap<String, u64>,
 }
 
 fn generate_pkce_pair() -> Result<(String, String)> {
@@ -201,7 +203,10 @@ impl AnonSessionClient {
         let storage = opts
             .storage
             .unwrap_or_else(|| Arc::new(MemoryStorage::new()));
-        let http = AnonHttpClient::new(opts.base_url, opts.publishable_key, opts.http_client);
+        let http_client = opts.http_client.unwrap_or_else(|| {
+            build_default_http_client(opts.transport == SessionTransport::Cookie)
+        });
+        let http = AnonHttpClient::new(opts.base_url, opts.publishable_key, Some(http_client));
         Self {
             http,
             transport: opts.transport,
@@ -233,9 +238,12 @@ impl AnonSessionClient {
 
     /// Clears all local in-memory and persisted credentials (including terminal claimed state).
     pub async fn reset(&self) {
-        let _guard = self.acquire_lock.lock().await;
         let mut st = self.state.write().await;
-        *st = ClientState::default();
+        let next_gen = st.generation.wrapping_add(1);
+        *st = ClientState {
+            generation: next_gen,
+            ..ClientState::default()
+        };
         if self.transport == SessionTransport::Bearer {
             self.storage.remove_item(&self.storage_key);
         }
@@ -254,6 +262,10 @@ impl AnonSessionClient {
     }
 
     /// Hydrates the client with an externally minted or refreshed session.
+    ///
+    /// When switching to a different `principal_id` without a replacement `refresh_token` in
+    /// `bearer` mode, clears any previously stored refresh token so the old session cannot
+    /// overwrite the new principal on the next refresh.
     pub async fn hydrate(
         &self,
         principal_id: impl Into<String>,
@@ -261,8 +273,17 @@ impl AnonSessionClient {
         refresh_token: Option<&str>,
         expires_at: i64,
     ) {
+        let principal_id = principal_id.into();
         let mut st = self.state.write().await;
-        st.principal_id = Some(principal_id.into());
+        let principal_changed = st
+            .principal_id
+            .as_deref()
+            .is_some_and(|prev| prev != principal_id.as_str());
+        if principal_changed || st.claimed {
+            st.generation = st.generation.wrapping_add(1);
+            st.handoff_generations.clear();
+        }
+        st.principal_id = Some(principal_id);
         st.access_token = Some(access_token.into());
         st.expires_at = expires_at;
         st.claimed = false;
@@ -270,8 +291,46 @@ impl AnonSessionClient {
         if self.transport == SessionTransport::Bearer {
             if let Some(rt) = refresh_token {
                 self.storage.set_item(&self.storage_key, rt);
+            } else if principal_changed {
+                self.storage.remove_item(&self.storage_key);
             }
         }
+    }
+
+    async fn commit_session_if_current(
+        &self,
+        start_gen: u64,
+        principal_id: &str,
+        access_token: &str,
+        refresh_token: Option<&str>,
+        expires_at: i64,
+    ) -> Result<bool> {
+        let mut st = self.state.write().await;
+        if st.claimed {
+            return Err(AnonSessionError::new(
+                409,
+                "session_already_claimed",
+                "Anonymous session has already been claimed; authenticate with your full account provider or call reset()",
+            ));
+        }
+        if st.generation != start_gen {
+            return Ok(false);
+        }
+        let principal_changed = st
+            .principal_id
+            .as_deref()
+            .is_some_and(|prev| prev != principal_id);
+        st.principal_id = Some(principal_id.to_string());
+        st.access_token = Some(access_token.to_string());
+        st.expires_at = expires_at;
+        if self.transport == SessionTransport::Bearer {
+            if let Some(rt) = refresh_token {
+                self.storage.set_item(&self.storage_key, rt);
+            } else if principal_changed {
+                self.storage.remove_item(&self.storage_key);
+            }
+        }
+        Ok(true)
     }
 
     async fn mint_fresh_session(&self) -> Result<MintSessionResponse> {
@@ -407,7 +466,7 @@ impl AnonSessionClient {
 
         // Single-flight acquisition with double-checked state
         let _guard = self.acquire_lock.lock().await;
-        {
+        let start_gen = {
             let st = self.state.read().await;
             if st.claimed {
                 return Err(AnonSessionError::new(
@@ -429,7 +488,8 @@ impl AnonSessionClient {
                     expires_at: st.expires_at,
                 });
             }
-        }
+            st.generation
+        };
 
         let stored_refresh = if self.transport == SessionTransport::Bearer {
             self.storage.get_item(&self.storage_key)
@@ -438,7 +498,7 @@ impl AnonSessionClient {
         };
 
         if self.transport == SessionTransport::Cookie || stored_refresh.is_some() {
-            match self.refresh_inner().await {
+            match self.refresh_inner(start_gen).await {
                 Ok(refreshed) => {
                     return Ok(ActiveAnonSession {
                         principal_id: refreshed.principal_id,
@@ -447,6 +507,18 @@ impl AnonSessionClient {
                     });
                 }
                 Err(err) if is_definitive_refresh_auth_error(err.status, &err.code) => {
+                    let st = self.state.read().await;
+                    if st.claimed {
+                        return Err(AnonSessionError::new(
+                            409,
+                            "session_already_claimed",
+                            "Anonymous session has already been claimed; authenticate with your full account provider or call reset()",
+                        ));
+                    }
+                    if st.generation != start_gen {
+                        return Err(err);
+                    }
+                    drop(st);
                     if self.transport == SessionTransport::Bearer {
                         self.storage.remove_item(&self.storage_key);
                     }
@@ -456,13 +528,14 @@ impl AnonSessionClient {
         }
 
         let minted = self.mint_fresh_session().await?;
-        self.hydrate(
+        self.commit_session_if_current(
+            start_gen,
             &minted.principal_id,
             &minted.access_token,
             minted.refresh_token.as_deref(),
             minted.expires_at,
         )
-        .await;
+        .await?;
 
         Ok(ActiveAnonSession {
             principal_id: minted.principal_id,
@@ -482,14 +555,25 @@ impl AnonSessionClient {
     /// Rotates the opaque refresh token and updates the cached Bearer JWT.
     ///
     /// # Errors
-    /// Returns [`AnonSessionError`] when the refresh token is missing, expired, revoked, or reused
-    /// outside the grace window.
+    /// Returns [`AnonSessionError`] when the session is already claimed or the refresh token is
+    /// missing, expired, revoked, or reused outside the grace window.
     pub async fn refresh(&self) -> Result<RefreshSessionResponse> {
         let _guard = self.acquire_lock.lock().await;
-        self.refresh_inner().await
+        let start_gen = {
+            let st = self.state.read().await;
+            if st.claimed {
+                return Err(AnonSessionError::new(
+                    409,
+                    "session_already_claimed",
+                    "Anonymous session has already been claimed; authenticate with your full account provider or call reset()",
+                ));
+            }
+            st.generation
+        };
+        self.refresh_inner(start_gen).await
     }
 
-    async fn refresh_inner(&self) -> Result<RefreshSessionResponse> {
+    async fn refresh_inner(&self, start_gen: u64) -> Result<RefreshSessionResponse> {
         let refresh_token = if self.transport == SessionTransport::Bearer {
             self.storage.get_item(&self.storage_key)
         } else {
@@ -515,13 +599,14 @@ impl AnonSessionClient {
             )
             .await?;
 
-        self.hydrate(
+        self.commit_session_if_current(
+            start_gen,
             &resp.data.principal_id,
             &resp.data.access_token,
             resp.data.refresh_token.as_deref(),
             resp.data.expires_at,
         )
-        .await;
+        .await?;
 
         Ok(resp.data)
     }
@@ -551,6 +636,8 @@ impl AnonSessionClient {
 
         {
             let mut st = self.state.write().await;
+            st.generation = st.generation.wrapping_add(1);
+            st.handoff_generations.clear();
             st.principal_id = None;
             st.access_token = None;
             st.expires_at = 0;
@@ -598,6 +685,7 @@ impl AnonSessionClient {
     /// Returns [`AnonSessionError`] if the anonymous session cannot be established or handoff creation fails.
     pub async fn start_handoff(&self) -> Result<ActiveHandoff> {
         self.ensure_session().await?;
+        let start_gen = self.state.read().await.generation;
         let (secret, challenge_hex) = generate_pkce_pair()?;
         let refresh_token = if self.transport == SessionTransport::Bearer {
             self.storage.get_item(&self.storage_key)
@@ -624,6 +712,14 @@ impl AnonSessionClient {
             )
             .await?;
 
+        {
+            let mut st = self.state.write().await;
+            if st.generation == start_gen {
+                st.handoff_generations
+                    .insert(resp.data.handoff_id.clone(), start_gen);
+            }
+        }
+
         Ok(ActiveHandoff {
             handoff_id: resp.data.handoff_id,
             claim_code: resp.data.claim_code,
@@ -635,11 +731,20 @@ impl AnonSessionClient {
     /// Polls a PKCE cross-context handoff using the locally retained `handoff_secret`.
     ///
     /// Transitions this client into its terminal claimed state and clears anonymous credentials
-    /// once `status == HandoffStatus::Redeemed`.
+    /// once `status == HandoffStatus::Redeemed` and the handoff still belongs to the active
+    /// session generation.
     ///
     /// # Errors
     /// Returns [`AnonSessionError`] when PKCE verification fails or the handoff does not exist.
     pub async fn poll_handoff(&self, handoff: &ActiveHandoff) -> Result<HandoffPollResponse> {
+        let expected_gen = self
+            .state
+            .read()
+            .await
+            .handoff_generations
+            .get(&handoff.handoff_id)
+            .copied();
+
         let body = json!({
             "handoff_id": handoff.handoff_id,
             "handoff_secret": handoff.handoff_secret,
@@ -657,13 +762,17 @@ impl AnonSessionClient {
         if resp.data.status == HandoffStatus::Redeemed {
             if let Some(claim) = &resp.data.claim {
                 let mut st = self.state.write().await;
-                st.principal_id = Some(claim.principal_id.clone());
-                st.access_token = None;
-                st.expires_at = 0;
-                st.claimed = true;
-                st.claim_outcome = Some(claim.clone());
-                if self.transport == SessionTransport::Bearer {
-                    self.storage.remove_item(&self.storage_key);
+                if expected_gen.is_some_and(|gen_id| st.generation == gen_id) {
+                    st.generation = st.generation.wrapping_add(1);
+                    st.handoff_generations.clear();
+                    st.principal_id = Some(claim.principal_id.clone());
+                    st.access_token = None;
+                    st.expires_at = 0;
+                    st.claimed = true;
+                    st.claim_outcome = Some(claim.clone());
+                    if self.transport == SessionTransport::Bearer {
+                        self.storage.remove_item(&self.storage_key);
+                    }
                 }
             }
         }

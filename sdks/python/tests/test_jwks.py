@@ -10,8 +10,13 @@ from typing import Any
 import httpx
 import pytest
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric import ec, mldsa, padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+try:
+    from cryptography.hazmat.primitives.asymmetric import mldsa as _mldsa
+except ImportError:
+    _mldsa = None  # type: ignore[assignment]
 
 from anonsession import (
     AnonSessionError,
@@ -74,7 +79,8 @@ def _make_rs256_pair(kid: str) -> tuple[dict[str, Any], Any]:
 
 
 def _make_mldsa44_pair(kid: str) -> tuple[dict[str, Any], Any]:
-    priv = mldsa.MLDSA44PrivateKey.generate()
+    assert _mldsa is not None
+    priv = _mldsa.MLDSA44PrivateKey.generate()
     jwk = {
         "kty": "AKP",
         "kid": kid,
@@ -86,7 +92,8 @@ def _make_mldsa44_pair(kid: str) -> tuple[dict[str, Any], Any]:
 
 
 def _make_mldsa65_pair(kid: str) -> tuple[dict[str, Any], Any]:
-    priv = mldsa.MLDSA65PrivateKey.generate()
+    assert _mldsa is not None
+    priv = _mldsa.MLDSA65PrivateKey.generate()
     jwk = {
         "kty": "AKP",
         "kid": kid,
@@ -100,10 +107,23 @@ def _make_mldsa65_pair(kid: str) -> tuple[dict[str, Any], Any]:
 def test_jwks_verifies_es256_rs256_mldsa44_mldsa65_and_rejects_tampering() -> None:
     es_jwk, es_sign = _make_es256_pair("kid_es")
     rs_jwk, rs_sign = _make_rs256_pair("kid_rs")
-    pq44_jwk, pq44_sign = _make_mldsa44_pair("kid_pq44")
-    pq65_jwk, pq65_sign = _make_mldsa65_pair("kid_pq65")
+    keys = [es_jwk, rs_jwk]
+    alg_cases: list[tuple[str, str, Any]] = [
+        ("ES256", "kid_es", es_sign),
+        ("RS256", "kid_rs", rs_sign),
+    ]
+    if _mldsa is not None:
+        pq44_jwk, pq44_sign = _make_mldsa44_pair("kid_pq44")
+        pq65_jwk, pq65_sign = _make_mldsa65_pair("kid_pq65")
+        keys.extend([pq44_jwk, pq65_jwk])
+        alg_cases.extend(
+            [
+                ("ML-DSA-44", "kid_pq44", pq44_sign),
+                ("ML-DSA-65", "kid_pq65", pq65_sign),
+            ]
+        )
 
-    jwks_doc = {"keys": [es_jwk, rs_jwk, pq44_jwk, pq65_jwk]}
+    jwks_doc = {"keys": keys}
     transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=jwks_doc))
 
     now = int(time.time())
@@ -126,12 +146,7 @@ def test_jwks_verifies_es256_rs256_mldsa44_mldsa65_and_rejects_tampering() -> No
         "ctx": {"role": "guest"},
     }
 
-    for alg, kid, signer in [
-        ("ES256", "kid_es", es_sign),
-        ("RS256", "kid_rs", rs_sign),
-        ("ML-DSA-44", "kid_pq44", pq44_sign),
-        ("ML-DSA-65", "kid_pq65", pq65_sign),
-    ]:
+    for alg, kid, signer in alg_cases:
         token = _make_jwt({"alg": alg, "kid": kid, "typ": "JWT"}, base_claims, signer)
         peek = peek_unverified_jwt_claims(token)
         assert peek is not None
@@ -166,17 +181,21 @@ def test_jwks_verifies_es256_rs256_mldsa44_mldsa65_and_rejects_tampering() -> No
 
 async def test_async_jwks_stale_fallback_key_rotation_and_coalescing() -> None:
     es_jwk_1, es_sign_1 = _make_es256_pair("kid_1")
-    pq_jwk_2, pq_sign_2 = _make_mldsa44_pair("kid_2")
+    rot_alg, rot_jwk_2, rot_sign_2 = (
+        ("ML-DSA-44", *_make_mldsa44_pair("kid_2"))
+        if _mldsa is not None
+        else ("ES256", *_make_es256_pair("kid_2"))
+    )
 
     state: dict[str, Any] = {"mode": "v1", "fetches": 0}
 
     async def handler(_req: httpx.Request) -> httpx.Response:
         state["fetches"] += 1
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
         if state["mode"] == "down":
             return httpx.Response(503, text="upstream down")
         if state["mode"] == "v2":
-            return httpx.Response(200, json={"keys": [es_jwk_1, pq_jwk_2]})
+            return httpx.Response(200, json={"keys": [es_jwk_1, rot_jwk_2]})
         return httpx.Response(200, json={"keys": [es_jwk_1]})
 
     verifier = AsyncJwksVerifier(
@@ -184,14 +203,15 @@ async def test_async_jwks_stale_fallback_key_rotation_and_coalescing() -> None:
         expected_audience="prj_1",
         cache_ttl_ms=50,
         max_stale_ms=60_000,
-        kid_miss_cooldown_ms=0,
+        kid_miss_cooldown_ms=30_000,
+        failure_backoff_ms=30_000,
         http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
     )
 
     now = int(time.time())
     claims_payload = {"sub": "prn_1", "aud": "prj_1", "exp": now + 600, "anon": True}
     tok1 = _make_jwt({"alg": "ES256", "kid": "kid_1"}, claims_payload, es_sign_1)
-    tok2 = _make_jwt({"alg": "ML-DSA-44", "kid": "kid_2"}, claims_payload, pq_sign_2)
+    tok2 = _make_jwt({"alg": rot_alg, "kid": "kid_2"}, claims_payload, rot_sign_2)
 
     # Concurrent verifies on cold cache coalesce into a single JWKS fetch
     c1, c2 = await asyncio.gather(verifier.verify(tok1), verifier.verify(tok1))
@@ -199,14 +219,20 @@ async def test_async_jwks_stale_fallback_key_rotation_and_coalescing() -> None:
     assert c2["sub"] == "prn_1"
     assert state["fetches"] == 1
 
-    # Rotating to ML-DSA-44 triggers forced refetch on unknown kid_2
+    # Concurrent verifies on unknown kid_2 join the active refresh instead of failing on cooldown
     state["mode"] = "v2"
-    c3 = await verifier.verify(tok2)
-    assert c3["sub"] == "prn_1"
+    c3a, c3b = await asyncio.gather(verifier.verify(tok2), verifier.verify(tok2))
+    assert c3a["sub"] == "prn_1"
+    assert c3b["sub"] == "prn_1"
     assert state["fetches"] == 2
 
-    # Upstream 503 after TTL expiry serves bounded stale keys instead of logging everyone out
+    # Upstream 503 after TTL expiry serves bounded stale keys AND backs off repeated failures
     state["mode"] = "down"
     await asyncio.sleep(0.06)
     c4 = await verifier.verify(tok2)
+    c5 = await verifier.verify(tok2)
+    c6 = await verifier.verify(tok2)
     assert c4["sub"] == "prn_1"
+    assert c5["sub"] == "prn_1"
+    assert c6["sub"] == "prn_1"
+    assert state["fetches"] == 3
