@@ -1,6 +1,6 @@
 {
   "name": "anonsession",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Provider-agnostic anonymous sessions and progressive account upgrades for WorkOS, Clerk, OIDC, Twitch, and more.",
   "keywords": [
     "anonymous-auth",
