@@ -1,0 +1,70 @@
+{
+  "name": "anonsession",
+  "version": "0.3.0",
+  "description": "Provider-agnostic anonymous sessions and progressive account upgrades for WorkOS, Clerk, OIDC, Twitch, and more.",
+  "keywords": [
+    "anonymous-auth",
+    "auth",
+    "clerk",
+    "guest-session",
+    "jwt",
+    "ml-dsa",
+    "oidc",
+    "post-quantum",
+    "workos"
+  ],
+  "homepage": "https://anonsession.com/docs/",
+  "bugs": {
+    "url": "https://github.com/bytewaveco/anonsession-sdk/issues"
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bytewaveco/anonsession-sdk.git"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
+    },
+    "./server": {
+      "types": "./dist/server/index.d.ts",
+      "import": "./dist/server/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsrs -p tsconfig.json",
+    "typecheck": "tsrs --noEmit -p tsconfig.json",
+    "prove": "PUDDING_COMPILER=tsrs pudding --strict --reporter verbose",
+    "test": "npm run build && node --test test/*.test.ts",
+    "lint": "oxlint --deny-warnings .",
+    "lint:fix": "oxlint --fix .",
+    "fmt": "oxfmt --write .",
+    "fmt:check": "oxfmt --check .",
+    "check": "npm run lint && npm run fmt:check && npm run typecheck",
+    "check:rwx": "rwx lint --dir .rwx",
+    "test:e2e": "npm run build && node --test integration/sdk.e2e.test.ts",
+    "prepack": "npm run build"
+  },
+  "devDependencies": {
+    "@bytewaveco/pudding": "^0.1.0-beta.12",
+    "@types/node": "^22.0.0",
+    "oxfmt": "0.85.0",
+    "oxlint": "1.100.0",
+    "tsrs": "^7.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

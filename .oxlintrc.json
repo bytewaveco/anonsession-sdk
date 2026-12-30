@@ -1,0 +1,16 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "jsdoc"],
+  "ignorePatterns": ["dist/**", ".pudding/**", "node_modules/**"],
+  "overrides": [
+    {
+      "files": ["src/**/*.ts"],
+      "rules": {
+        "jsdoc/no-bad-blocks": "error",
+        "jsdoc/require-asterisk-prefix": "error",
+        "jsdoc/require-hyphen-before-param-description": "error",
+        "jsdoc/require-template-description": "error"
+      }
+    }
+  ]
+}
