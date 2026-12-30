@@ -222,6 +222,12 @@ Maintainers with a local AnonSession server build can also run the integration s
 ANONSESSION_ROOT=/path/to/anonsession bun run test:e2e
 ```
 
+## CI and releases
+
+GitHub Actions checks pull requests and pushes to `main`. CI builds and tests the SDK, proves the policy laws, and installs the npm tarball in an empty project to check all three entry points.
+
+Maintainers can run [Release](https://github.com/bytewaveco/anonsession-sdk/actions/workflows/release.yml) from `main`. The default dry run checks the tarball and npm authentication without publishing. For a release, merge a new version in `package.json` and run Release with the dry-run box unchecked. The publish job sends the tested tarball to npm with provenance. Only the release job uses the `NPM_TOKEN` Actions secret.
+
 ## License
 
 The TypeScript SDK is available under the [MIT License](LICENSE).

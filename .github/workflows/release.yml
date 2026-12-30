@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Validate the package without publishing to npm
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-anonsession
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && github.repository == 'bytewaveco/anonsession-sdk'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: ${{ inputs.dry-run && 'Dry run' || 'Publish to npm' }}
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-package
+      - name: Check the package and version
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          package=(./anonsession-*.tgz)
+          test "${#package[@]}" = 1
+          manifest=$(tar -xOzf "${package[0]}" package/package.json)
+          version=$(jq -er 'select(.name == "anonsession") | .version' <<< "$manifest")
+          test "${package[0]}" = "./anonsession-$version.tgz"
+          versions=$(npm view anonsession versions --json)
+          if jq -e --arg v "$version" 'index($v) != null' <<< "$versions" > /dev/null; then
+            if [[ "$DRY_RUN" != true ]]; then
+              echo "::error::anonsession@$version is already published. Bump the version before releasing."
+              exit 1
+            fi
+            echo "::notice::anonsession@$version is already published. Checking the tarball only."
+            npm pack "${package[0]}" --ignore-scripts --dry-run
+          elif [[ "$DRY_RUN" == true ]]; then
+            npm publish "${package[0]}" --ignore-scripts --access public --dry-run
+          fi
+      - name: Check npm authentication
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "::error::Set the NPM_TOKEN Actions secret for this repository."
+            exit 1
+          fi
+          npm whoami > /dev/null
+      - name: Publish the tested tarball with provenance
+        if: ${{ !inputs.dry-run }}
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish ./anonsession-*.tgz --ignore-scripts --access public --provenance
