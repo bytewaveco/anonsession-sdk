@@ -1,6 +1,6 @@
 # AnonSession
 
-**Non-invasive anonymous sessions and progressive account upgrades for any auth stack—or no auth at all.**
+**Non-invasive anonymous sessions and progressive account upgrades for any auth stack, or no auth at all.**
 Keep `@clerk/nextjs`, `@workos-inc/authkit-*`, Better Auth, Auth.js, custom OAuth,
 or zero auth. AnonSession gives human visitors and autonomous AI agents a stable
 `prn_...` identity in one request, verifies it locally with zero network hops,
@@ -12,7 +12,7 @@ extension across streams. When they sign up later, AnonSession promotes their
 into an existing account, it deterministically merges the guest principal into
 their canonical ID and fires your `onMerge` hook or webhook.
 
-[Get started](#get-started) · [Plug into your auth](#plug-into-your-auth) · [Client & agents](#client-and-agents) · [Webhooks](#webhooks) · [Subpath exports](#subpath-exports)
+[Docs](https://anonsession.com/docs/) · [Get started](#get-started) · [Plug into your auth](#plug-into-your-auth) · [Client & agents](#client-and-agents) · [Webhooks](#webhooks) · [Subpath exports](#subpath-exports)
 
 ---
 
@@ -26,7 +26,7 @@ for `ES256` / `RS256`.
 npm install anonsession
 ```
 
-Create a single server helper—no auth provider configuration required.
+Create a single server helper. No auth provider configuration is required.
 `baseUrl` defaults to `https://api.anonsession.com`.
 
 ```ts
@@ -63,11 +63,11 @@ import { auth, clerkClient } from '@clerk/nextjs/server'
 
 import { anon } from './anon'
 
-// 1. On any API route — resolve one canonical principalId
+// 1. On any API route, resolve one canonical principalId
 const { userId } = await auth()
 const actor = await anon.resolve(req, userId ? { provider: 'clerk', userId } : null)
 
-// 2. After <SignUp /> or <SignIn /> completes — claim the guest session
+// 2. After <SignUp /> or <SignIn /> completes, claim the guest session
 const claim = await anon.claim(req, { provider: 'clerk', userId: userId! })
 if (claim.outcome === 'merged') {
   await db.migrateOwner(claim.mergedFromPrincipalId!, claim.principalId)
@@ -83,7 +83,7 @@ import { withAuth } from '@workos-inc/authkit-nextjs'
 
 import { anon } from './anon'
 
-// 1. On any API route — pass externalId if synced to skip /resolve completely
+// 1. On any API route, pass externalId if synced to skip /resolve completely
 const { user } = await withAuth()
 const actor = await anon.resolve(
   req,
@@ -92,7 +92,7 @@ const actor = await anon.resolve(
     : null,
 )
 
-// 2. Inside your AuthKit callback — claim via redirect state, handoff code, or receipt token
+// 2. Inside your AuthKit callback, claim via redirect state, handoff code, or receipt token
 const claim = await anon.claim(req, {
   provider: 'workos',
   userId: user.id,
