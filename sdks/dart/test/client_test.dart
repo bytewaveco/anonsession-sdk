@@ -1,0 +1,510 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:anonsession/client.dart';
+import 'package:crypto/crypto.dart' as crypto;
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:test/test.dart';
+
+void main() {
+  group('AnonSessionClient', () {
+    const baseUrl = 'https://api.example.com';
+
+    Map<String, Object?> sessionJson({
+      String principalId = 'prn_1',
+      String accessToken = 'jwt_1',
+      String? refreshToken = 'asr_1',
+      int expiresAt = 2000,
+    }) =>
+        <String, Object?>{
+          'principal_id': principalId,
+          'access_token': accessToken,
+          'refresh_token': refreshToken,
+          'token_type': 'Bearer',
+          'expires_in': 900,
+          'expires_at': expiresAt,
+          'alg': 'ES256',
+          'deduped': false,
+        };
+
+    test('single-flight ensureSession coalesces concurrent callers', () async {
+      var mintCalls = 0;
+      final gate = Completer<void>();
+
+      final mock = MockClient((request) async {
+        expect(request.url.path, '/v1/sessions');
+        expect(request.headers['authorization'], 'Bearer pk_test');
+        mintCalls++;
+        await gate.future;
+        return http.Response(jsonEncode(sessionJson()), 200);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final f1 = client.ensureSession();
+      final f2 = client.ensureSession();
+      final f3 = client.getAccessToken();
+
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      gate.complete();
+
+      final s1 = await f1;
+      final s2 = await f2;
+      final tok = await f3;
+
+      expect(mintCalls, 1);
+      expect(s1.principalId, 'prn_1');
+      expect(s2.principalId, 'prn_1');
+      expect(tok, 'jwt_1');
+    });
+
+    test(
+        'refresh falls back to mint ONLY on definitive 401, never on 5xx or 429',
+        () async {
+      final storage = MemorySessionStorage()
+        ..setItem('anonsession.refresh_token', 'asr_existing');
+
+      var mintCalls = 0;
+      var refreshStatus = 503;
+      var refreshCode = 'service_unavailable';
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/refresh') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'error': <String, Object?>{
+                'code': refreshCode,
+                'message': 'failed',
+              },
+            }),
+            refreshStatus,
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          mintCalls++;
+          return http.Response(
+            jsonEncode(
+              sessionJson(principalId: 'prn_new', refreshToken: 'asr_new'),
+            ),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      // 503 must NOT mint replacement identity or wipe stored refresh token
+      await expectLater(
+        () => client.ensureSession(),
+        throwsA(
+          isA<AnonSessionException>().having((e) => e.status, 'status', 503),
+        ),
+      );
+      expect(mintCalls, 0);
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_existing');
+
+      // 429 must NOT mint replacement identity
+      refreshStatus = 429;
+      refreshCode = 'rate_limited';
+      await expectLater(
+        () => client.ensureSession(),
+        throwsA(
+          isA<AnonSessionException>().having((e) => e.status, 'status', 429),
+        ),
+      );
+      expect(mintCalls, 0);
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_existing');
+
+      // Definitive 401 refresh_token_expired clears storage and mints fresh
+      refreshStatus = 401;
+      refreshCode = 'refresh_token_expired';
+      final minted = await client.ensureSession();
+      expect(mintCalls, 1);
+      expect(minted.principalId, 'prn_new');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_new');
+    });
+
+    test('autoPow solves challenge on 403 pow_required and submits nonce',
+        () async {
+      var attempt = 0;
+      String? submittedChallenge;
+      String? submittedNonce;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/challenges/pow') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'challenge': 'ch_dart_auto',
+              'difficulty': 8,
+              'algorithm': 'sha256-leading-zero-bits',
+              'expires_at': 2000,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          attempt++;
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          if (attempt == 1) {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'code': 'pow_required',
+                'message': 'Solve PoW',
+              }),
+              403,
+            );
+          }
+          submittedChallenge = body['pow_challenge'] as String?;
+          submittedNonce = body['pow_nonce'] as String?;
+          return http.Response(jsonEncode(sessionJson()), 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final session = await client.ensureSession();
+      expect(session.principalId, 'prn_1');
+      expect(attempt, 2);
+      expect(submittedChallenge, 'ch_dart_auto');
+      expect(submittedNonce, isNotNull);
+      final digest = crypto.sha256
+          .convert(utf8.encode('$submittedChallenge:$submittedNonce'))
+          .bytes;
+      expect(countLeadingZeroBits(digest), greaterThanOrEqualTo(8));
+    });
+
+    test('supports getTurnstileToken and mintEndpoint', () async {
+      String? seenTurnstile;
+      final turnstileMock = MockClient((request) async {
+        final body = jsonDecode(request.body) as Map<String, Object?>;
+        seenTurnstile = body['turnstile_token'] as String?;
+        return http.Response(jsonEncode(sessionJson()), 200);
+      });
+
+      final turnstileClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        getTurnstileToken: () async => 'cf_turnstile_tok',
+        httpClient: turnstileMock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      await turnstileClient.ensureSession();
+      expect(seenTurnstile, 'cf_turnstile_tok');
+
+      Uri? seenEndpointUri;
+      String? seenAuth;
+      final proxyMock = MockClient((request) async {
+        seenEndpointUri = request.url;
+        seenAuth = request.headers['authorization'];
+        return http.Response(
+          jsonEncode(sessionJson(principalId: 'prn_proxy')),
+          200,
+        );
+      });
+
+      final proxyClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        mintEndpoint: 'https://app.example.com/api/anon/mint',
+        httpClient: proxyMock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      final proxySession = await proxyClient.ensureSession();
+      expect(proxySession.principalId, 'prn_proxy');
+      expect(
+          seenEndpointUri.toString(), 'https://app.example.com/api/anon/mint');
+      expect(seenAuth, isNull);
+    });
+
+    test(
+        'cookie transport persists as_refresh across mint, refresh, and revoke',
+        () async {
+      final seenCookies = <String, String?>{};
+      var minted = false;
+
+      final mock = MockClient((request) async {
+        seenCookies['${request.url.path}#${minted ? 2 : 1}'] =
+            request.headers['cookie'];
+        if (request.url.path == '/v1/sessions/refresh') {
+          if (request.headers['cookie'] == null) {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'code': 'missing_refresh_token',
+                'message': 'missing cookie',
+              }),
+              401,
+            );
+          }
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_cookie',
+                accessToken: 'jwt_2',
+                refreshToken: null,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie': 'as_refresh=cookie_rot_2; HttpOnly; Path=/',
+            },
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          minted = true;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_cookie',
+                accessToken: 'jwt_1',
+                refreshToken: null,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie': 'as_refresh=cookie_init_1; HttpOnly; Path=/',
+            },
+          );
+        }
+        if (request.url.path == '/v1/sessions/revoke') {
+          return http.Response('{}', 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        transport: SessionTransport.cookie,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final s1 = await client.ensureSession();
+      expect(s1.principalId, 'prn_cookie');
+
+      final refreshed = await client.refresh();
+      expect(refreshed.accessToken, 'jwt_2');
+      expect(seenCookies['/v1/sessions/refresh#2'], 'as_refresh=cookie_init_1');
+
+      await client.revoke();
+      expect(seenCookies['/v1/sessions/revoke#2'], 'as_refresh=cookie_rot_2');
+      expect(client.principalId, isNull);
+    });
+
+    test('generation counter guards reset, revoke, and hydrate races',
+        () async {
+      final storage = MemorySessionStorage();
+      final mintGate = Completer<void>();
+
+      final mock = MockClient((request) async {
+        await mintGate.future;
+        return http.Response(
+          jsonEncode(
+            sessionJson(
+              principalId: 'prn_stale',
+              accessToken: 'jwt_stale',
+              refreshToken: 'asr_stale',
+            ),
+          ),
+          200,
+        );
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final staleFlight = client.ensureSession();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // Hydrate a newer principal while mint is in-flight
+      await client.hydrate(
+        principalId: 'prn_fresh',
+        accessToken: 'jwt_fresh',
+        refreshToken: 'asr_fresh',
+        expiresAt: 3000,
+      );
+
+      mintGate.complete();
+      await staleFlight;
+
+      // Newer hydrated principal and storage must NOT be overwritten
+      expect(client.principalId, 'prn_fresh');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_fresh');
+
+      // Hydrating a different principal without refreshToken clears old token
+      await client.hydrate(
+        principalId: 'prn_third',
+        accessToken: 'jwt_third',
+        expiresAt: 4000,
+      );
+      expect(client.principalId, 'prn_third');
+      expect(storage.getItem('anonsession.refresh_token'), isNull);
+
+      // reset() racing with an in-flight ensureSession() must not let stale
+      // mint repopulate state or storage.
+      final resetGate = Completer<void>();
+      final resetMock = MockClient((_) async {
+        await resetGate.future;
+        return http.Response(
+          jsonEncode(
+            sessionJson(
+              principalId: 'prn_after_reset',
+              refreshToken: 'asr_after_reset',
+            ),
+          ),
+          200,
+        );
+      });
+      final resetStorage = MemorySessionStorage();
+      final resetClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: resetStorage,
+        httpClient: resetMock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final racingFlight = resetClient.ensureSession();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await resetClient.reset();
+      resetGate.complete();
+      await racingFlight;
+
+      expect(resetClient.principalId, isNull);
+      expect(resetStorage.getItem('anonsession.refresh_token'), isNull);
+    });
+
+    test(
+        'PKCE handoff transitions to terminal claimed state and guards stale polls',
+        () async {
+      final storage = MemorySessionStorage();
+      String? seenChallenge;
+      var pollCount = 0;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions') {
+          return http.Response(
+            jsonEncode(sessionJson(principalId: 'prn_guest')),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/claims/handoff') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          seenChallenge = body['code_challenge'] as String?;
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'handoff_id': 'clm_h1',
+              'claim_code': 'ABCD-1234',
+              'expires_at': 3000,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/claims/handoff/poll') {
+          pollCount++;
+          if (pollCount == 1) {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'status': 'pending',
+                'claim': null,
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'status': 'redeemed',
+              'claim': <String, Object?>{
+                'outcome': 'promoted',
+                'principal_id': 'prn_guest',
+                'merged_from_principal_id': null,
+                'provider': 'workos',
+                'provider_user_id': 'usr_42',
+                'context_json': '{}',
+                'should_write_external_id': true,
+                'idempotent_replay': false,
+              },
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final handoff = await client.startHandoff();
+      final expectedChallenge =
+          crypto.sha256.convert(utf8.encode(handoff.handoffSecret)).toString();
+      expect(seenChallenge, expectedChallenge);
+      expect(handoff.claimCode, 'ABCD-1234');
+
+      final outcome = await client.waitForHandoff(
+        handoff,
+        interval: const Duration(milliseconds: 5),
+      );
+      expect(outcome, isNotNull);
+      expect(outcome!.outcome, ClaimOutcomeKind.promoted);
+      expect(client.isClaimed, isTrue);
+      expect(client.claimOutcome?.principalId, 'prn_guest');
+      expect(storage.getItem('anonsession.refresh_token'), isNull);
+
+      // Terminal claimed state rejects ensureSession and refresh until reset()
+      await expectLater(
+        () => client.ensureSession(),
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 409)
+              .having((e) => e.code, 'code', 'session_already_claimed'),
+        ),
+      );
+      await expectLater(
+        () => client.refresh(),
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 409)
+              .having((e) => e.code, 'code', 'session_already_claimed'),
+        ),
+      );
+
+      // Explicit reset clears terminal state
+      await client.reset();
+      expect(client.isClaimed, isFalse);
+      expect(client.principalId, isNull);
+
+      // Polling an old handoff after reset must NOT claim the fresh client
+      await client.pollHandoff(handoff);
+      expect(client.isClaimed, isFalse);
+    });
+  });
+}

@@ -1,0 +1,743 @@
+package com.anonsession
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.security.MessageDigest
+import java.security.SecureRandom
+import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.coroutines.coroutineContext
+
+/**
+ * Persistence adapter for opaque refresh tokens when [SessionTransport.BEARER] is active.
+ */
+public interface TokenStorage {
+    /**
+     * Reads a stored value by [key].
+     *
+     * @param key Storage key name.
+     * @return Stored value, or `null` when absent.
+     */
+    public suspend fun getItem(key: String): String?
+
+    /**
+     * Persists [value] under [key].
+     *
+     * @param key Storage key name.
+     * @param value Value to store.
+     */
+    public suspend fun setItem(key: String, value: String)
+
+    /**
+     * Deletes any stored value under [key].
+     *
+     * @param key Storage key name.
+     */
+    public suspend fun removeItem(key: String)
+}
+
+/**
+ * Thread-safe in-memory [TokenStorage] implementation backed by [ConcurrentHashMap].
+ */
+public class MemoryStorage : TokenStorage {
+    private val map = ConcurrentHashMap<String, String>()
+
+    override suspend fun getItem(key: String): String? = map[key]
+
+    override suspend fun setItem(key: String, value: String) {
+        map[key] = value
+    }
+
+    override suspend fun removeItem(key: String) {
+        map.remove(key)
+    }
+}
+
+/**
+ * Configuration options for [AnonSessionClient].
+ *
+ * @property publishableKey Project publishable key (`pk_...`).
+ * @property baseUrl Base URL of the AnonSession API (default: [DEFAULT_ANONSESSION_BASE_URL]).
+ * @property transport Refresh-token transport mode (default: [SessionTransport.BEARER]).
+ * @property storage Persistence backend for opaque refresh tokens in bearer mode (defaults to [MemoryStorage]).
+ * @property storageKey Storage key name used for the opaque refresh token (default: `"anonsession.refresh_token"`).
+ * @property refreshLeewaySec Refresh access tokens this many seconds before expiry (default: `45`).
+ * @property getTurnstileToken Optional suspending Cloudflare Turnstile token provider callback.
+ * @property autoPow Automatically request and solve `POST /v1/challenges/pow` on `403 pow_required` / `403 challenge_required` (default: `true`).
+ * @property mintEndpoint Optional host-backend proxy URL that mints sessions server-side with `sk_...` and returns a [MintSessionResponse] JSON body.
+ * @property httpClient Optional custom JDK [HttpClient]. For [SessionTransport.BEARER], must not attach a `CookieHandler`; for [SessionTransport.COOKIE], defaults to a dedicated per-client `CookieManager`.
+ * @property requestTimeout Per-request HTTP timeout (default: `30` seconds).
+ */
+public data class ClientOptions(
+    val publishableKey: String,
+    val baseUrl: String = DEFAULT_ANONSESSION_BASE_URL,
+    val transport: SessionTransport = SessionTransport.BEARER,
+    val storage: TokenStorage = MemoryStorage(),
+    val storageKey: String = "anonsession.refresh_token",
+    val refreshLeewaySec: Long = 45L,
+    val getTurnstileToken: (suspend () -> String?)? = null,
+    val autoPow: Boolean = true,
+    val mintEndpoint: String? = null,
+    val httpClient: HttpClient? = null,
+    val requestTimeout: Duration = DEFAULT_REQUEST_TIMEOUT,
+)
+
+/**
+ * Active PKCE cross-context handoff returned by [AnonSessionClient.startHandoff].
+ *
+ * @property handoffId Handoff ticket identifier (`clm_...`).
+ * @property claimCode Human-enterable claim code (`XXXX-YYYY`) for browser confirmation.
+ * @property handoffSecret High-entropy client-side PKCE secret retained locally for polling `/v1/claims/handoff/poll`.
+ * @property expiresAt Handoff expiry Unix timestamp in seconds.
+ */
+public data class ActiveHandoff(
+    val handoffId: String,
+    val claimCode: String,
+    val handoffSecret: String,
+    val expiresAt: Long,
+)
+
+/**
+ * Active anonymous session credentials returned by [AnonSessionClient.ensureSession].
+ *
+ * @property principalId Stable canonical principal identifier (`prn_...`).
+ * @property accessToken Short-lived signed Bearer JWT.
+ * @property expiresAt Access token expiry Unix timestamp in seconds.
+ */
+public data class ActiveAnonSession(
+    val principalId: String,
+    val accessToken: String,
+    val expiresAt: Long,
+)
+
+/**
+ * Polling options for [AnonSessionClient.waitForHandoff].
+ *
+ * @property intervalMs Delay between poll requests in milliseconds (default: `1500`).
+ */
+public data class WaitForHandoffOptions(
+    val intervalMs: Long = 1_500L,
+)
+
+/**
+ * Coroutine-safe Kotlin client for AnonSession (Android, JVM desktop, CLIs, workers, and autonomous agents).
+ *
+ * Coalesces concurrent refreshes into a single network request, guards state transitions with a
+ * monotonic generation counter across `reset`, `revoke`, `hydrate`, and `pollHandoff`, preserves
+ * existing visitor identities across transient `5xx`/`429`/network failures, automatically solves
+ * SHA-256 Proof-of-Work challenges, and supports PKCE human claim handoffs.
+ *
+ * @param options Client configuration options.
+ */
+public class AnonSessionClient(
+    options: ClientOptions,
+) {
+    private val http = AnonHttpClient(
+        baseUrl = options.baseUrl,
+        apiKey = options.publishableKey,
+        httpClient = options.httpClient,
+        persistCookies = options.transport == SessionTransport.COOKIE,
+        requestTimeout = options.requestTimeout,
+    )
+    private val transport: SessionTransport = options.transport
+    private val storage: TokenStorage = options.storage
+    private val storageKey: String = options.storageKey.ifEmpty { "anonsession.refresh_token" }
+    private val refreshLeewaySec: Long = options.refreshLeewaySec
+    private val getTurnstileToken: (suspend () -> String?)? = options.getTurnstileToken
+    private val autoPow: Boolean = options.autoPow
+    private val mintEndpoint: String? = options.mintEndpoint
+    private val requestTimeout: Duration = options.requestTimeout
+    private val secureRandom = SecureRandom()
+
+    private val mutex = Mutex()
+
+    @Volatile
+    private var _principalId: String? = null
+    private var accessToken: String? = null
+    private var expiresAt: Long = 0L
+
+    @Volatile
+    private var _claimed: Boolean = false
+
+    @Volatile
+    private var _claimOutcome: ClaimOutcome? = null
+
+    private var generation: Long = 0L
+    private val handoffGenerations: MutableMap<String, Long> = mutableMapOf()
+    private var inflightSession: CompletableDeferred<ActiveAnonSession>? = null
+
+    /**
+     * Currently active or claimed canonical principal identifier (`prn_...`), or `null` when unloaded.
+     */
+    public val principalId: String?
+        get() = _principalId
+
+    /**
+     * `true` once this client's anonymous session has transitioned into its terminal claimed state.
+     */
+    public val isClaimed: Boolean
+        get() = _claimed
+
+    /**
+     * Completed [ClaimOutcome] if redeemed via handoff, otherwise `null`.
+     */
+    public val claimOutcome: ClaimOutcome?
+        get() = _claimOutcome
+
+    /**
+     * Clears all local in-memory and persisted credentials (including terminal claimed state)
+     * so a fresh anonymous session may be started explicitly.
+     */
+    public suspend fun reset() {
+        mutex.withLock {
+            generation++
+            handoffGenerations.clear()
+            _principalId = null
+            accessToken = null
+            expiresAt = 0L
+            _claimed = false
+            _claimOutcome = null
+            inflightSession = null
+        }
+        if (transport == SessionTransport.BEARER) {
+            storage.removeItem(storageKey)
+        }
+    }
+
+    /**
+     * Requests a stateless SHA-256 Proof-of-Work challenge (`POST /v1/challenges/pow`).
+     *
+     * @return Signed [PowChallengeResponse] containing challenge string, difficulty, algorithm, and expiry.
+     * @throws AnonSessionException When the API rejects the publishable key or request.
+     */
+    public suspend fun requestPowChallenge(): PowChallengeResponse {
+        val res = http.request("POST", "/v1/challenges/pow")
+        return decodeBody(res.body, PowChallengeResponse.serializer())
+    }
+
+    /**
+     * Loads an externally minted or refreshed session into the client.
+     *
+     * When switching to a different [principalId] with a `null`/blank [refreshToken] in bearer mode,
+     * any previously stored refresh token is removed so the old principal cannot overwrite the new one.
+     *
+     * @param principalId Canonical principal identifier (`prn_...`).
+     * @param accessToken Short-lived signed Bearer JWT.
+     * @param refreshToken Optional opaque refresh token (`asr_...`) to store in bearer mode.
+     * @param expiresAt Access token expiry Unix timestamp in seconds.
+     */
+    public suspend fun hydrate(
+        principalId: String,
+        accessToken: String,
+        refreshToken: String? = null,
+        expiresAt: Long,
+    ) {
+        val principalChanged = mutex.withLock {
+            val changed = _principalId != null && _principalId != principalId
+            if (changed || _claimed) {
+                generation++
+                handoffGenerations.clear()
+            }
+            _principalId = principalId
+            this.accessToken = accessToken
+            this.expiresAt = expiresAt
+            _claimed = false
+            _claimOutcome = null
+            changed
+        }
+
+        if (transport == SessionTransport.BEARER) {
+            if (!refreshToken.isNullOrEmpty()) {
+                storage.setItem(storageKey, refreshToken)
+            } else if (principalChanged) {
+                storage.removeItem(storageKey)
+            }
+        }
+    }
+
+    private suspend fun commitIfCurrent(
+        startGen: Long,
+        principalId: String,
+        accessToken: String,
+        refreshToken: String?,
+        expiresAt: Long,
+    ) {
+        val (committed, principalChanged) = mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            if (generation != startGen) {
+                return@withLock false to false
+            }
+            val changed = _principalId != null && _principalId != principalId
+            _principalId = principalId
+            this.accessToken = accessToken
+            this.expiresAt = expiresAt
+            true to changed
+        }
+
+        if (committed && transport == SessionTransport.BEARER) {
+            if (!refreshToken.isNullOrEmpty()) {
+                storage.setItem(storageKey, refreshToken)
+            } else if (principalChanged) {
+                storage.removeItem(storageKey)
+            }
+        }
+    }
+
+    private suspend fun mintFreshSession(): MintSessionResponse {
+        val endpoint = mintEndpoint
+        if (!endpoint.isNullOrEmpty()) {
+            val uri = try {
+                URI.create(endpoint)
+            } catch (e: Exception) {
+                throw AnonSessionException(400, "invalid_request", "Invalid mintEndpoint: ${e.message}", cause = e)
+            }
+            val payload = AnonJson.encodeToString(
+                JsonElement.serializer(),
+                buildJsonObject { put("transport", transport.wireName) },
+            )
+            val request = HttpRequest.newBuilder(uri)
+                .timeout(requestTimeout)
+                .POST(HttpRequest.BodyPublishers.ofString(payload, Charsets.UTF_8))
+                .header("Content-Type", "application/json")
+                .header("User-Agent", "anonsession-kotlin/$ANONSESSION_VERSION")
+                .build()
+
+            val response = try {
+                http.rawClient.sendAsync(request, HttpResponse.BodyHandlers.ofString(Charsets.UTF_8))
+                    .awaitCancellable()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                throw AnonSessionException(
+                    status = 503,
+                    code = "network_error",
+                    message = "mintEndpoint failed: ${e.message ?: e::class.simpleName}",
+                    cause = e,
+                )
+            }
+
+            val status = response.statusCode()
+            val body = response.body() ?: ""
+            if (status !in 200..299) {
+                val headersMap = response.headers().map()
+                val requestId = firstHeaderIgnoreCase(headersMap, "x-request-id")
+                    ?: firstHeaderIgnoreCase(headersMap, "request-id")
+                val retryAfter = firstHeaderIgnoreCase(headersMap, "retry-after")?.trim()?.toLongOrNull()
+                throw AnonSessionException(
+                    status = status,
+                    code = "mint_endpoint_$status",
+                    message = body.ifEmpty { "mintEndpoint failed ($status)" },
+                    requestId = requestId,
+                    retryAfter = retryAfter,
+                )
+            }
+            return decodeBody(body, MintSessionResponse.serializer())
+        }
+
+        val turnstileToken = getTurnstileToken?.invoke()?.takeIf { it.isNotEmpty() }
+        val body = buildJsonObject {
+            put("transport", transport.wireName)
+            if (turnstileToken != null) {
+                put("turnstile_token", turnstileToken)
+            }
+        }
+
+        return try {
+            val res = http.request("POST", "/v1/sessions", body = body)
+            decodeBody(res.body, MintSessionResponse.serializer())
+        } catch (err: AnonSessionException) {
+            if (
+                AnonSessionPolicy.shouldRetryWithPow(
+                    AutoPowRetryContext(
+                        autoPow = autoPow,
+                        hasTurnstileToken = turnstileToken != null,
+                        status = err.status,
+                        errorCode = err.code,
+                    ),
+                )
+            ) {
+                val pow = requestPowChallenge()
+                val nonce = ProofOfWork.solveChallenge(pow.challenge, pow.difficulty)
+                val retryBody = buildJsonObject {
+                    put("transport", transport.wireName)
+                    put("pow_challenge", pow.challenge)
+                    put("pow_nonce", nonce)
+                }
+                val retryRes = http.request("POST", "/v1/sessions", body = retryBody)
+                decodeBody(retryRes.body, MintSessionResponse.serializer())
+            } else {
+                throw err
+            }
+        }
+    }
+
+    /**
+     * Ensures an active anonymous session exists, coalescing concurrent calls and refreshing or minting as needed.
+     *
+     * Only falls through from refresh to mint on definitive `401` refresh-token authentication errors;
+     * transient `5xx`, `429`, and network failures are rethrown without replacing existing visitor identities.
+     *
+     * @return Active [ActiveAnonSession] credentials.
+     * @throws AnonSessionException When the session is already claimed, refresh encounters a transient error, or minting fails.
+     * @throws CancellationException When the calling coroutine is cancelled.
+     */
+    public suspend fun ensureSession(): ActiveAnonSession {
+        var cachedHit: ActiveAnonSession? = null
+        var existingFlight: CompletableDeferred<ActiveAnonSession>? = null
+        var ownedFlight: CompletableDeferred<ActiveAnonSession>? = null
+        var startGen = 0L
+
+        mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            val nowSec = System.currentTimeMillis() / 1000L
+            val currentPrincipal = _principalId
+            val currentToken = accessToken
+            if (
+                !AnonSessionPolicy.shouldRefreshAccessToken(
+                    hasToken = currentToken != null && currentPrincipal != null,
+                    expiresAt = expiresAt,
+                    nowSec = nowSec,
+                    leewaySec = refreshLeewaySec,
+                )
+            ) {
+                cachedHit = ActiveAnonSession(
+                    principalId = currentPrincipal!!,
+                    accessToken = currentToken!!,
+                    expiresAt = expiresAt,
+                )
+            } else if (inflightSession != null) {
+                existingFlight = inflightSession
+            } else {
+                val created = CompletableDeferred<ActiveAnonSession>()
+                inflightSession = created
+                ownedFlight = created
+                startGen = generation
+            }
+        }
+
+        if (cachedHit != null) return cachedHit!!
+        if (existingFlight != null) return existingFlight!!.await()
+
+        val flight = ownedFlight!!
+        return try {
+            val session = acquireSession(startGen)
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (inflightSession === flight) {
+                        inflightSession = null
+                    }
+                }
+            }
+            flight.complete(session)
+            session
+        } catch (e: Throwable) {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    if (inflightSession === flight) {
+                        inflightSession = null
+                    }
+                }
+            }
+            flight.completeExceptionally(e)
+            throw e
+        }
+    }
+
+    private suspend fun acquireSession(startGen: Long): ActiveAnonSession {
+        val storedRefresh = if (transport == SessionTransport.BEARER) {
+            storage.getItem(storageKey)
+        } else {
+            null
+        }
+
+        if (transport == SessionTransport.COOKIE || !storedRefresh.isNullOrEmpty()) {
+            try {
+                val refreshed = refreshForGeneration(startGen)
+                return ActiveAnonSession(
+                    principalId = refreshed.principalId,
+                    accessToken = refreshed.accessToken,
+                    expiresAt = refreshed.expiresAt,
+                )
+            } catch (err: AnonSessionException) {
+                if (!AnonSessionPolicy.isDefinitiveRefreshAuthError(err.status, err.code)) {
+                    throw err
+                }
+                val (claimedNow, genMatches) = mutex.withLock { _claimed to (generation == startGen) }
+                if (claimedNow) {
+                    throw sessionAlreadyClaimedError()
+                }
+                if (!genMatches) {
+                    throw err
+                }
+                if (transport == SessionTransport.BEARER) {
+                    storage.removeItem(storageKey)
+                }
+            }
+        }
+
+        val minted = mintFreshSession()
+        commitIfCurrent(
+            startGen = startGen,
+            principalId = minted.principalId,
+            accessToken = minted.accessToken,
+            refreshToken = minted.refreshToken,
+            expiresAt = minted.expiresAt,
+        )
+        return ActiveAnonSession(
+            principalId = minted.principalId,
+            accessToken = minted.accessToken,
+            expiresAt = minted.expiresAt,
+        )
+    }
+
+    /**
+     * Returns a valid short-lived Bearer JWT, coalescing concurrent refresh calls into a single network request.
+     *
+     * @return Signed Bearer access JWT string.
+     * @throws AnonSessionException When the session is already claimed or refreshing/minting fails.
+     */
+    public suspend fun getAccessToken(): String = ensureSession().accessToken
+
+    /**
+     * Rotates the opaque refresh token and updates the cached Bearer JWT.
+     *
+     * @return Freshly rotated [RefreshSessionResponse] from `POST /v1/sessions/refresh`.
+     * @throws AnonSessionException When the session is already claimed or the refresh token is rejected.
+     */
+    public suspend fun refresh(): RefreshSessionResponse {
+        val startGen = mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            generation
+        }
+        return refreshForGeneration(startGen)
+    }
+
+    private suspend fun refreshForGeneration(startGen: Long): RefreshSessionResponse {
+        val storedRefresh = if (transport == SessionTransport.BEARER) {
+            storage.getItem(storageKey)
+        } else {
+            null
+        }
+        val body = buildJsonObject {
+            put("transport", transport.wireName)
+            if (!storedRefresh.isNullOrEmpty()) {
+                put("refresh_token", storedRefresh)
+            }
+        }
+        val res = http.request("POST", "/v1/sessions/refresh", body = body)
+        val out = decodeBody(res.body, RefreshSessionResponse.serializer())
+        commitIfCurrent(
+            startGen = startGen,
+            principalId = out.principalId,
+            accessToken = out.accessToken,
+            refreshToken = out.refreshToken,
+            expiresAt = out.expiresAt,
+        )
+        return out
+    }
+
+    /**
+     * Revokes the active anonymous refresh-token family on the server and clears local credentials.
+     *
+     * Local state and storage are always cleared even if the upstream revoke call fails.
+     *
+     * @throws AnonSessionException When the upstream revoke request fails.
+     */
+    public suspend fun revoke() {
+        val storedRefresh = if (transport == SessionTransport.BEARER) {
+            storage.getItem(storageKey)
+        } else {
+            null
+        }
+        val body = buildJsonObject {
+            if (!storedRefresh.isNullOrEmpty()) {
+                put("refresh_token", storedRefresh)
+            }
+        }
+        try {
+            http.request("POST", "/v1/sessions/revoke", body = body)
+        } finally {
+            withContext(NonCancellable) {
+                mutex.withLock {
+                    generation++
+                    handoffGenerations.clear()
+                    _principalId = null
+                    accessToken = null
+                    expiresAt = 0L
+                }
+                if (transport == SessionTransport.BEARER) {
+                    storage.removeItem(storageKey)
+                }
+            }
+        }
+    }
+
+    /**
+     * Starts a same-browser OAuth redirect upgrade intent bound to the current anonymous session.
+     *
+     * @return [RedirectClaimStarted] containing ticket ID, opaque OAuth `state`, and expiry.
+     * @throws AnonSessionException When the session cannot be established or the API rejects the request.
+     */
+    public suspend fun startRedirectUpgrade(): RedirectClaimStarted {
+        ensureSession()
+        val storedRefresh = if (transport == SessionTransport.BEARER) {
+            storage.getItem(storageKey)
+        } else {
+            null
+        }
+        val body = buildJsonObject {
+            if (!storedRefresh.isNullOrEmpty()) {
+                put("refresh_token", storedRefresh)
+            }
+        }
+        val res = http.request("POST", "/v1/claims/redirect", body = body)
+        return decodeBody(res.body, RedirectClaimStarted.serializer())
+    }
+
+    private fun generatePkcePair(): Pair<String, String> {
+        val raw = ByteArray(32)
+        secureRandom.nextBytes(raw)
+        val secret = bytesToHex(raw)
+        val challenge = bytesToHex(MessageDigest.getInstance("SHA-256").digest(secret.toByteArray(Charsets.UTF_8)))
+        return secret to challenge
+    }
+
+    /**
+     * Starts a PKCE cross-context handoff for CLIs, extensions, desktop/mobile apps, and AI agents.
+     *
+     * @return [ActiveHandoff] containing handoff ID, human claim code (`XXXX-YYYY`), local PKCE secret, and expiry.
+     * @throws AnonSessionException When the anonymous session cannot be established or handoff creation fails.
+     */
+    public suspend fun startHandoff(): ActiveHandoff {
+        ensureSession()
+        val startGen = mutex.withLock { generation }
+        val (secret, challengeHex) = generatePkcePair()
+        val storedRefresh = if (transport == SessionTransport.BEARER) {
+            storage.getItem(storageKey)
+        } else {
+            null
+        }
+        val body = buildJsonObject {
+            put("code_challenge", challengeHex)
+            if (!storedRefresh.isNullOrEmpty()) {
+                put("refresh_token", storedRefresh)
+            }
+        }
+        val res = http.request("POST", "/v1/claims/handoff", body = body)
+        val started = decodeBody(res.body, HandoffClaimStarted.serializer())
+
+        mutex.withLock {
+            if (generation == startGen) {
+                handoffGenerations[started.handoffId] = startGen
+            }
+        }
+
+        return ActiveHandoff(
+            handoffId = started.handoffId,
+            claimCode = started.claimCode,
+            handoffSecret = secret,
+            expiresAt = started.expiresAt,
+        )
+    }
+
+    /**
+     * Polls a PKCE cross-context handoff using the locally retained [ActiveHandoff.handoffSecret].
+     *
+     * When [HandoffPollResponse.status] is [HandoffStatus.REDEEMED] and the handoff still belongs to the
+     * active session generation, transitions this client into its terminal claimed state and clears
+     * anonymous credentials.
+     *
+     * @param handoff Active handoff returned by [startHandoff].
+     * @return Current [HandoffPollResponse] status and completed [ClaimOutcome] once redeemed.
+     * @throws AnonSessionException When the PKCE secret fails verification or the handoff does not exist.
+     */
+    public suspend fun pollHandoff(handoff: ActiveHandoff): HandoffPollResponse {
+        val expectedGen = mutex.withLock { handoffGenerations[handoff.handoffId] }
+        val body = buildJsonObject {
+            put("handoff_id", handoff.handoffId)
+            put("handoff_secret", handoff.handoffSecret)
+        }
+        val res = http.request("POST", "/v1/claims/handoff/poll", body = body)
+        val out = decodeBody(res.body, HandoffPollResponse.serializer())
+
+        val claim = out.claim
+        if (out.status == HandoffStatus.REDEEMED && claim != null) {
+            val clearStorage = mutex.withLock {
+                if (expectedGen != null && generation == expectedGen) {
+                    generation++
+                    handoffGenerations.clear()
+                    _principalId = claim.principalId
+                    accessToken = null
+                    expiresAt = 0L
+                    _claimed = true
+                    _claimOutcome = claim
+                    transport == SessionTransport.BEARER
+                } else {
+                    false
+                }
+            }
+            if (clearStorage) {
+                storage.removeItem(storageKey)
+            }
+        }
+
+        return out
+    }
+
+    /**
+     * Polls a PKCE handoff until a human claims the session, the ticket expires, or the coroutine is cancelled.
+     *
+     * @param handoff Active handoff returned by [startHandoff].
+     * @param options Polling interval configuration.
+     * @return The completed [ClaimOutcome] once redeemed, or `null` when expired.
+     * @throws AnonSessionException When polling fails with an API or network error.
+     * @throws CancellationException When the calling coroutine is cancelled.
+     */
+    public suspend fun waitForHandoff(
+        handoff: ActiveHandoff,
+        options: WaitForHandoffOptions = WaitForHandoffOptions(),
+    ): ClaimOutcome? {
+        val intervalMs = if (options.intervalMs > 0L) options.intervalMs else 1_500L
+        while (coroutineContext.isActive) {
+            val res = pollHandoff(handoff)
+            when (res.status) {
+                HandoffStatus.REDEEMED -> return res.claim
+                HandoffStatus.EXPIRED -> return null
+                HandoffStatus.PENDING -> delay(intervalMs)
+            }
+        }
+        return null
+    }
+
+    private fun <T> decodeBody(raw: String, serializer: kotlinx.serialization.DeserializationStrategy<T>): T =
+        try {
+            AnonJson.decodeFromString(serializer, raw)
+        } catch (e: Exception) {
+            throw AnonSessionException(502, "invalid_response", "Failed to decode JSON response: ${e.message}", cause = e)
+        }
+
+    private fun sessionAlreadyClaimedError(): AnonSessionException = AnonSessionException(
+        status = 409,
+        code = "session_already_claimed",
+        message = "Anonymous session has already been claimed; authenticate with your full account provider or call reset()",
+    )
+}

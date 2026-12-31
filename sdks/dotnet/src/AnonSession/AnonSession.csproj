@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+
+    <PackageId>AnonSession</PackageId>
+    <Version>0.3.2</Version>
+    <Authors>Bytewave</Authors>
+    <Company>Bytewave</Company>
+    <Description>Provider-agnostic anonymous sessions and progressive account upgrades for .NET backends, CLIs, and AI agents with zero-hop ES256, RS256, and Post-Quantum FIPS 204 ML-DSA-44 / ML-DSA-65 JWKS verification.</Description>
+    <PackageTags>anonsession;anonymous-auth;auth;guest-session;jwt;jwks;ml-dsa;post-quantum;oidc;workos;clerk</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageProjectUrl>https://anonsession.com/docs/</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/bytewaveco/anonsession-sdk</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="..\..\README.md" Pack="true" PackagePath="\" />
+    <None Include="..\..\LICENSE" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.6.2" />
+  </ItemGroup>
+
+</Project>

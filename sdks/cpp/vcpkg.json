@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "anonsession",
+  "version-semver": "0.3.2",
+  "description": "Official AnonSession C++20 SDK for anonymous sessions, zero-hop JWKS verification (ES256, RS256, ML-DSA-44, ML-DSA-65), Proof-of-Work, webhooks, and atomic account claims.",
+  "homepage": "https://anonsession.com",
+  "license": "MIT",
+  "dependencies": [
+    "openssl",
+    "curl",
+    "nlohmann-json"
+  ]
+}
