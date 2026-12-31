@@ -362,20 +362,20 @@ defmodule AnonSession.Client do
 
   def handle_call({:hydrate, input}, _from, state) do
     new_prn = input.principal_id
-    principal_changed = not is_nil(state.principal_id) and state.principal_id != new_prn
-    bump_gen = principal_changed or state.claimed
 
-    state = if bump_gen, do: detach_inflight_as_stale(state), else: state
-    next_gen = if bump_gen, do: state.generation + 1, else: state.generation
-    next_handoffs = if bump_gen, do: %{}, else: state.handoff_generations
+    same_principal =
+      is_binary(state.principal_id) and state.principal_id != "" and
+        state.principal_id == new_prn
+
+    state = detach_inflight_as_stale(state)
 
     {next_refresh, next_cookie} =
-      update_credentials_on_hydrate(state, input.refresh_token, principal_changed)
+      update_credentials_on_hydrate(state, input.refresh_token, same_principal)
 
     next = %{
       state
-      | generation: next_gen,
-        handoff_generations: next_handoffs,
+      | generation: state.generation + 1,
+        handoff_generations: %{},
         principal_id: new_prn,
         access_token: input.access_token,
         expires_at: input.expires_at || 0,
@@ -610,7 +610,11 @@ defmodule AnonSession.Client do
 
   defp apply_commit(state, _start_gen, %SessionResult{} = session, cookie_update) do
     principal_changed =
-      not is_nil(state.principal_id) and state.principal_id != session.principal_id
+      is_binary(state.principal_id) and state.principal_id != "" and
+        state.principal_id != session.principal_id
+
+    next_generation = if principal_changed, do: state.generation + 1, else: state.generation
+    next_handoffs = if principal_changed, do: %{}, else: state.handoff_generations
 
     next_refresh =
       case state.transport do
@@ -636,13 +640,15 @@ defmodule AnonSession.Client do
       case {state.transport, cookie_update} do
         {:cookie, {:set, val}} -> val
         {:cookie, :delete} -> nil
-        {:cookie, :unchanged} -> state.cookie_refresh_token
+        {:cookie, :unchanged} -> if(principal_changed, do: nil, else: state.cookie_refresh_token)
         {:bearer, _} -> nil
       end
 
     next = %{
       state
-      | principal_id: session.principal_id,
+      | generation: next_generation,
+        handoff_generations: next_handoffs,
+        principal_id: session.principal_id,
         access_token: session.access_token,
         expires_at: session.expires_at || 0,
         refresh_token: next_refresh,
@@ -943,26 +949,26 @@ defmodule AnonSession.Client do
     }
   end
 
-  defp update_credentials_on_hydrate(%{transport: :bearer} = state, rt, prn_changed) do
+  defp update_credentials_on_hydrate(%{transport: :bearer} = state, rt, same_principal) do
     next_refresh =
       cond do
         is_binary(rt) and rt != "" ->
           write_storage_token(:bearer, state.storage, rt)
           rt
 
-        prn_changed ->
-          delete_storage_token(:bearer, state.storage)
-          nil
+        same_principal ->
+          state.refresh_token
 
         true ->
-          state.refresh_token
+          delete_storage_token(:bearer, state.storage)
+          nil
       end
 
     {next_refresh, nil}
   end
 
-  defp update_credentials_on_hydrate(%{transport: :cookie} = state, _rt, prn_changed) do
-    next_cookie = if prn_changed, do: nil, else: state.cookie_refresh_token
+  defp update_credentials_on_hydrate(%{transport: :cookie} = state, _rt, same_principal) do
+    next_cookie = if same_principal, do: state.cookie_refresh_token, else: nil
     {nil, next_cookie}
   end
 

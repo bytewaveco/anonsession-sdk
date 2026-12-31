@@ -303,7 +303,7 @@ class AnonSessionClientTest {
         var clock = new TestFixtures.MutableClock(nowSec * 1000L);
         AtomicInteger cookieMintSeq = new AtomicInteger();
 
-        // Bearer client must reject HttpClient with a CookieHandler
+        // Both bearer and cookie clients must reject HttpClient with a CookieHandler
         HttpClient withCookies = HttpClient.newBuilder().cookieHandler(new CookieManager()).build();
         assertThrows(
                 IllegalArgumentException.class,
@@ -311,10 +311,18 @@ class AnonSessionClientTest {
                         .transport(SessionTransport.BEARER)
                         .httpClient(withCookies)
                         .build());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> AnonSessionClient.builder("pk_1")
+                        .transport(SessionTransport.COOKIE)
+                        .httpClient(withCookies)
+                        .build());
 
+        AtomicReference<String> lastRefreshCookieHeader = new AtomicReference<>();
         try (var server = new TestFixtures.MockServer()) {
             server.handle("/v1/sessions/refresh", ex -> {
                 String cookie = ex.getRequestHeaders().getFirst("Cookie");
+                lastRefreshCookieHeader.set(cookie);
                 if (cookie == null || !cookie.contains("as_refresh=")) {
                     TestFixtures.sendJson(ex, 401,
                             Map.of("error", Map.of("code", "missing_refresh_token", "message", "Missing")));
@@ -333,6 +341,8 @@ class AnonSessionClientTest {
 
             server.handle("/v1/sessions", ex -> {
                 int id = cookieMintSeq.incrementAndGet();
+                ex.getResponseHeaders().add("Set-Cookie", "unrelated=evil_value; Path=/");
+                ex.getResponseHeaders().add("Set-Cookie", "as_refresh=asr_c" + id + "; Path=/; HttpOnly");
                 TestFixtures.sendJson(ex, 200, Map.of(
                         "principal_id", "prn_c" + id,
                         "access_token", "jwt_c" + id,
@@ -340,19 +350,22 @@ class AnonSessionClientTest {
                         "expires_in", 600,
                         "expires_at", nowSec + 600,
                         "alg", "ES256",
-                        "deduped", false),
-                        Map.of("Set-Cookie", "as_refresh=asr_c" + id + "; Path=/; HttpOnly"));
+                        "deduped", false));
             });
 
-            server.handle("/api/proxy/mint", ex -> TestFixtures.sendJson(ex, 200, Map.of(
-                    "principal_id", "prn_proxy",
-                    "access_token", "jwt_proxy",
-                    "refresh_token", "asr_proxy",
-                    "token_type", "Bearer",
-                    "expires_in", 600,
-                    "expires_at", nowSec + 600,
-                    "alg", "ES256",
-                    "deduped", true)));
+            server.handle("/api/proxy/mint", ex -> {
+                ex.getResponseHeaders().add("Set-Cookie", "proxy_other=ignore_me; Path=/");
+                ex.getResponseHeaders().add("Set-Cookie", "as_refresh=asr_proxy_cookie; Path=/; HttpOnly");
+                TestFixtures.sendJson(ex, 200, Map.of(
+                        "principal_id", "prn_proxy",
+                        "access_token", "jwt_proxy",
+                        "refresh_token", "asr_proxy",
+                        "token_type", "Bearer",
+                        "expires_in", 600,
+                        "expires_at", nowSec + 600,
+                        "alg", "ES256",
+                        "deduped", true));
+            });
 
             AnonSessionClient cookieClient1 = AnonSessionClient.builder("pk_test")
                     .baseUrl(server.baseUrl())
@@ -368,7 +381,17 @@ class AnonSessionClientTest {
             assertEquals("prn_c1", cookieClient1.ensureSession().principalId());
             assertEquals("prn_c2", cookieClient2.ensureSession().principalId());
             assertEquals("prn_c1", cookieClient1.refresh().principalId());
+            assertEquals("as_refresh=asr_c1", lastRefreshCookieHeader.get(),
+                    "Cookie mode must send only as_refresh and ignore unrelated cookies");
             assertEquals("prn_c2", cookieClient2.refresh().principalId());
+            assertEquals("as_refresh=asr_c2", lastRefreshCookieHeader.get());
+
+            // reset() in cookie mode must clear as_refresh so refresh() sends no cookie and ensureSession() mints fresh
+            cookieClient1.reset();
+            lastRefreshCookieHeader.set("sentinel");
+            assertThrows(AnonSessionException.class, cookieClient1::refresh);
+            assertNull(lastRefreshCookieHeader.get(), "reset() must clear cookie-mode as_refresh");
+            assertEquals("prn_c3", cookieClient1.ensureSession().principalId());
 
             AnonSessionClient proxyClient = AnonSessionClient.builder("pk_test")
                     .baseUrl(server.baseUrl())
@@ -376,6 +399,239 @@ class AnonSessionClientTest {
                     .clock(clock)
                     .build();
             assertEquals("prn_proxy", proxyClient.ensureSession().principalId());
+
+            // Cookie-mode mintEndpoint must capture only as_refresh and ignore unrelated cookies
+            AnonSessionClient cookieProxyClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .transport(SessionTransport.COOKIE)
+                    .mintEndpoint(server.baseUrl() + "/api/proxy/mint")
+                    .clock(clock)
+                    .build();
+            assertEquals("prn_proxy", cookieProxyClient.ensureSession().principalId());
+            assertEquals("prn_proxy_cookie", cookieProxyClient.refresh().principalId());
+            assertEquals("as_refresh=asr_proxy_cookie", lastRefreshCookieHeader.get());
+        }
+    }
+
+    @Test
+    void coldHydrateClearsStaleTokenAndInitialHydrateInvalidatesInflightAndRevokeDetachesInflightAndPrincipalChangeInvalidatesHandoff() throws Exception {
+        long nowSec = 1_750_000_000L;
+        var clock = new TestFixtures.MutableClock(nowSec * 1000L);
+
+        // 1. Cold hydration without refresh token clears prior persisted bearer refresh token
+        MemoryStorage coldStorage = new MemoryStorage();
+        coldStorage.setItem(AnonSessionClient.DEFAULT_STORAGE_KEY, "asr_prior_principal");
+        AnonSessionClient coldClient = AnonSessionClient.builder("pk_test")
+                .storage(coldStorage)
+                .clock(clock)
+                .build();
+        coldClient.hydrate("prn_cold_new", "jwt_cold_new", null, nowSec + 600);
+        assertEquals("prn_cold_new", coldClient.getPrincipalId());
+        assertNull(coldStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY),
+                "Cold hydration without refreshToken must remove prior stored refresh token");
+
+        // Warm hydration for the exact same principal without refreshToken preserves stored refresh token
+        coldClient.hydrate("prn_cold_new", "jwt_cold_new", "asr_cold_new", nowSec + 600);
+        coldClient.hydrate("prn_cold_new", "jwt_cold_refreshed", null, nowSec + 600);
+        assertEquals("asr_cold_new", coldStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+
+        // 2. Initial hydrate invalidates in-flight mint AND cookie-mode reset prevents stale cookie capture
+        CountDownLatch enteredMint1 = new CountDownLatch(1);
+        CountDownLatch releaseMint1 = new CountDownLatch(1);
+        AtomicInteger mintSeq = new AtomicInteger();
+        AtomicReference<String> refreshCookieSeen = new AtomicReference<>();
+
+        try (var server = new TestFixtures.MockServer()) {
+            server.handle("/v1/sessions", ex -> {
+                int seq = mintSeq.incrementAndGet();
+                if (seq == 1 || seq == 2 || seq == 3) {
+                    if (seq == 1 || seq == 3) {
+                        enteredMint1.countDown();
+                        try {
+                            releaseMint1.await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException ignored) {
+                            Thread.currentThread().interrupt();
+                        }
+                    }
+                }
+                ex.getResponseHeaders().add("Set-Cookie", "as_refresh=asr_m" + seq + "; Path=/; HttpOnly");
+                TestFixtures.sendJson(ex, 200, Map.of(
+                        "principal_id", "prn_m" + seq,
+                        "access_token", "jwt_m" + seq,
+                        "refresh_token", "asr_m" + seq,
+                        "token_type", "Bearer",
+                        "expires_in", 600,
+                        "expires_at", nowSec + 600,
+                        "alg", "ES256",
+                        "deduped", false));
+            });
+            server.handle("/v1/sessions/revoke", ex -> TestFixtures.sendJson(ex, 204, null));
+            server.handle("/v1/sessions/refresh", ex -> {
+                refreshCookieSeen.set(ex.getRequestHeaders().getFirst("Cookie"));
+                TestFixtures.sendJson(ex, 401,
+                        Map.of("error", Map.of("code", "refresh_token_expired", "message", "Expired")));
+            });
+            server.handle("/v1/claims/handoff", ex -> TestFixtures.sendJson(ex, 200, Map.of(
+                    "handoff_id", "clm_h_old",
+                    "claim_code", "AAAA-BBBB",
+                    "expires_at", nowSec + 300)));
+            server.handle("/v1/claims/handoff/poll", ex -> {
+                Map<String, Object> claim = new LinkedHashMap<>();
+                claim.put("outcome", "promoted");
+                claim.put("principal_id", "prn_old_claimed");
+                claim.put("merged_from_principal_id", null);
+                claim.put("provider", "workos");
+                claim.put("provider_user_id", "usr_1");
+                claim.put("context_json", "{}");
+                claim.put("should_write_external_id", true);
+                claim.put("idempotent_replay", false);
+                TestFixtures.sendJson(ex, 200, Map.of("status", "redeemed", "claim", claim));
+            });
+
+            // 2a. Initial hydrate on cold client invalidates pending mint
+            MemoryStorage raceStorage = new MemoryStorage();
+            AnonSessionClient hydrateClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .storage(raceStorage)
+                    .clock(clock)
+                    .build();
+
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                Future<ActiveAnonSession> staleMint = pool.submit(hydrateClient::ensureSession);
+                assertTrue(enteredMint1.await(5, TimeUnit.SECONDS));
+                hydrateClient.hydrate("prn_hydrated", "jwt_hydrated", "asr_hydrated", nowSec + 600);
+                releaseMint1.countDown();
+                staleMint.get(5, TimeUnit.SECONDS);
+
+                assertEquals("prn_hydrated", hydrateClient.getPrincipalId());
+                assertEquals("asr_hydrated", raceStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+
+                // 3. Post-revoke ensureSession must NOT join the revoked in-flight flight
+                CountDownLatch revokeEntered = new CountDownLatch(1);
+                CountDownLatch revokeRelease = new CountDownLatch(1);
+                AtomicInteger revSeq = new AtomicInteger();
+                try (var revServer = new TestFixtures.MockServer()) {
+                    revServer.handle("/v1/sessions", ex -> {
+                        int n = revSeq.incrementAndGet();
+                        if (n == 1) {
+                            revokeEntered.countDown();
+                            try {
+                                revokeRelease.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                        ex.getResponseHeaders().add("Set-Cookie", "as_refresh=asr_rev_" + n + "; Path=/; HttpOnly");
+                        TestFixtures.sendJson(ex, 200, Map.of(
+                                "principal_id", "prn_rev_" + n,
+                                "access_token", "jwt_rev_" + n,
+                                "refresh_token", "asr_rev_" + n,
+                                "token_type", "Bearer",
+                                "expires_in", 600,
+                                "expires_at", nowSec + 600,
+                                "alg", "ES256",
+                                "deduped", false));
+                    });
+                    revServer.handle("/v1/sessions/revoke", ex -> TestFixtures.sendJson(ex, 204, null));
+                    revServer.handle("/v1/sessions/refresh", ex -> {
+                        refreshCookieSeen.set(ex.getRequestHeaders().getFirst("Cookie"));
+                        TestFixtures.sendJson(ex, 401,
+                                Map.of("error", Map.of("code", "missing_refresh_token", "message", "Missing")));
+                    });
+
+                    MemoryStorage revStorage = new MemoryStorage();
+                    AnonSessionClient revClient = AnonSessionClient.builder("pk_test")
+                            .baseUrl(revServer.baseUrl())
+                            .storage(revStorage)
+                            .clock(clock)
+                            .build();
+
+                    Future<ActiveAnonSession> revokedFlight = pool.submit(revClient::ensureSession);
+                    assertTrue(revokeEntered.await(5, TimeUnit.SECONDS));
+                    revClient.revoke();
+
+                    // Must NOT join revokedFlight (which is still blocked on revokeRelease)
+                    Future<ActiveAnonSession> freshFlight = pool.submit(revClient::ensureSession);
+                    ActiveAnonSession freshSess = freshFlight.get(5, TimeUnit.SECONDS);
+                    assertEquals("prn_rev_2", freshSess.principalId());
+
+                    revokeRelease.countDown();
+                    revokedFlight.get(5, TimeUnit.SECONDS);
+                    assertEquals("prn_rev_2", revClient.getPrincipalId());
+                    assertEquals("asr_rev_2", revStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+
+                    // Cookie-mode stale mint interrupted by reset() must not store Set-Cookie
+                    CountDownLatch cookieEntered = new CountDownLatch(1);
+                    CountDownLatch cookieRelease = new CountDownLatch(1);
+                    try (var cookieServer = new TestFixtures.MockServer()) {
+                        cookieServer.handle("/v1/sessions", ex -> {
+                            cookieEntered.countDown();
+                            try {
+                                cookieRelease.await(5, TimeUnit.SECONDS);
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            }
+                            ex.getResponseHeaders().add("Set-Cookie", "as_refresh=asr_stale_cookie; Path=/; HttpOnly");
+                            TestFixtures.sendJson(ex, 200, Map.of(
+                                    "principal_id", "prn_stale_cookie",
+                                    "access_token", "jwt_stale_cookie",
+                                    "token_type", "Bearer",
+                                    "expires_in", 600,
+                                    "expires_at", nowSec + 600,
+                                    "alg", "ES256",
+                                    "deduped", false));
+                        });
+                        cookieServer.handle("/v1/sessions/refresh", ex -> {
+                            refreshCookieSeen.set(ex.getRequestHeaders().getFirst("Cookie"));
+                            TestFixtures.sendJson(ex, 401,
+                                    Map.of("error", Map.of("code", "missing_refresh_token", "message", "Missing")));
+                        });
+
+                        AnonSessionClient cookieClient = AnonSessionClient.builder("pk_test")
+                                .baseUrl(cookieServer.baseUrl())
+                                .transport(SessionTransport.COOKIE)
+                                .clock(clock)
+                                .build();
+                        Future<ActiveAnonSession> staleCookieFlight = pool.submit(cookieClient::ensureSession);
+                        assertTrue(cookieEntered.await(5, TimeUnit.SECONDS));
+                        cookieClient.reset();
+                        cookieRelease.countDown();
+                        staleCookieFlight.get(5, TimeUnit.SECONDS);
+
+                        refreshCookieSeen.set("sentinel");
+                        assertThrows(AnonSessionException.class, cookieClient::refresh);
+                        assertNull(refreshCookieSeen.get(),
+                                "Stale cookie-mode mint must NOT capture Set-Cookie after reset()");
+                    }
+                }
+            } finally {
+                pool.shutdown();
+            }
+
+            // 4. Internal commit changing principal (401 refresh -> fresh mint) invalidates old handoffGenerations
+            MemoryStorage handoffStorage = new MemoryStorage();
+            AnonSessionClient handoffClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .storage(handoffStorage)
+                    .clock(clock)
+                    .build();
+            handoffClient.hydrate("prn_A", "jwt_A", "asr_A", nowSec + 600);
+            ActiveHandoff handoffForA = handoffClient.startHandoff();
+
+            // Expire prn_A -> refresh returns 401 -> mints prn_m2 (different principal)
+            clock.advanceMillis(700_000L);
+            ActiveAnonSession newSession = handoffClient.ensureSession();
+            assertEquals("prn_m2", newSession.principalId());
+            assertEquals("asr_m2", handoffStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+
+            // Redeemed poll for prn_A's old handoff MUST NOT claim or clobber newly minted prn_m2
+            HandoffPollResponse pollRes = handoffClient.pollHandoff(handoffForA);
+            assertEquals(HandoffStatus.REDEEMED, pollRes.status());
+            assertFalse(handoffClient.isClaimed(),
+                    "Old handoff started for principal A must NOT claim newly minted principal B");
+            assertEquals("prn_m2", handoffClient.getPrincipalId());
+            assertEquals("asr_m2", handoffStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
         }
     }
 }

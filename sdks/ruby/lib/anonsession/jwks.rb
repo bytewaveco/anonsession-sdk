@@ -362,36 +362,10 @@ module AnonSession
         end
       end
 
-      unless is_leader
-        @mutex.synchronize do
-          @cv.wait(@mutex) until flight.done
-        end
-        raise flight.error if flight.error
+      return run_reserved_refresh(flight) if is_leader
 
-        return nil
-      end
-
-      begin
-        keys = fetch_keys
-        @mutex.synchronize do
-          @cached_keys = keys
-          @cached_at_ms = monotonic_ms
-          @last_failed_refresh_ms = nil
-          flight.done = true
-          @inflight = nil if @inflight.equal?(flight)
-          @cv.broadcast
-        end
-        nil
-      rescue StandardError => e
-        @mutex.synchronize do
-          @last_failed_refresh_ms = monotonic_ms
-          flight.error = e
-          flight.done = true
-          @inflight = nil if @inflight.equal?(flight)
-          @cv.broadcast
-        end
-        raise
-      end
+      wait_for_flight!(flight)
+      nil
     end
 
     # Verifies a compact JWS/JWT signature and validates header, expiry, not-before, issuer,
@@ -545,34 +519,84 @@ module AnonSession
       next_keys
     end
 
+    def run_reserved_refresh(flight)
+      keys = fetch_keys
+      @mutex.synchronize do
+        @cached_keys = keys
+        @cached_at_ms = monotonic_ms
+        @last_failed_refresh_ms = nil
+        flight.done = true
+        @inflight = nil if @inflight.equal?(flight)
+        @cv.broadcast
+      end
+      nil
+    rescue StandardError => e
+      @mutex.synchronize do
+        @last_failed_refresh_ms = monotonic_ms
+        flight.error = e
+        flight.done = true
+        @inflight = nil if @inflight.equal?(flight)
+        @cv.broadcast
+      end
+      raise
+    end
+
+    def wait_for_flight!(flight)
+      @mutex.synchronize do
+        @cv.wait(@mutex) until flight.done
+      end
+      raise flight.error if flight.error
+
+      nil
+    end
+
+    def in_failure_backoff_locked?(now)
+      has_keys = !@cached_keys.empty?
+      return false unless has_keys && !@cached_at_ms.nil?
+
+      age_ms = now - @cached_at_ms
+      stale_eligible = Policy.stale_cache_eligible?(
+        has_keys: has_keys,
+        age_ms: age_ms,
+        max_stale_ms: @max_stale_ms
+      )
+      stale_eligible &&
+        !@last_failed_refresh_ms.nil? &&
+        @failure_backoff_ms.positive? &&
+        (now - @last_failed_refresh_ms) < @failure_backoff_ms
+    end
+
     def get_key(kid)
-      has_keys = false
-      stale = true
-      in_failure_backoff = false
-      flight = nil
+      ttl_flight = nil
+      is_ttl_leader = false
 
       @mutex.synchronize do
         now = monotonic_ms
         has_keys = !@cached_keys.empty?
         age_ms = @cached_at_ms ? (now - @cached_at_ms) : Float::INFINITY
         stale = @cached_at_ms.nil? || age_ms > @cache_ttl_ms
-        stale_eligible = Policy.stale_cache_eligible?(
-          has_keys: has_keys,
-          age_ms: age_ms,
-          max_stale_ms: @max_stale_ms
-        )
-        in_failure_backoff = stale_eligible &&
-                             !@last_failed_refresh_ms.nil? &&
-                             @failure_backoff_ms.positive? &&
-                             (now - @last_failed_refresh_ms) < @failure_backoff_ms
-        flight = @inflight
+        in_failure_backoff = in_failure_backoff_locked?(now)
 
         return @cached_keys[kid] if has_keys && (!stale || in_failure_backoff) && @cached_keys.key?(kid)
+
+        if (!has_keys || stale) && !in_failure_backoff
+          if @inflight
+            ttl_flight = @inflight
+          else
+            ttl_flight = InflightRefresh.new
+            @inflight = ttl_flight
+            is_ttl_leader = true
+          end
+        end
       end
 
-      if (!has_keys || stale) && !in_failure_backoff
+      if ttl_flight
         begin
-          refresh_keys
+          if is_ttl_leader
+            run_reserved_refresh(ttl_flight)
+          else
+            wait_for_flight!(ttl_flight)
+          end
         rescue StandardError => e
           eligible = @mutex.synchronize do
             age = @cached_at_ms ? (monotonic_ms - @cached_at_ms) : Float::INFINITY
@@ -586,49 +610,42 @@ module AnonSession
         end
       end
 
-      active_flight = nil
-      @mutex.synchronize do
-        return @cached_keys[kid] if @cached_keys.key?(kid)
-
-        active_flight = @inflight || flight
-      end
-
-      # Join any active in-flight refresh BEFORE checking kid-miss cooldown so concurrent
-      # callers verifying a newly rotated key do not falsely fail with unknown_kid.
-      if active_flight
-        @mutex.synchronize do
-          @cv.wait(@mutex) until active_flight.done
-          return @cached_keys[kid] if @cached_keys.key?(kid)
-        end
-      end
-
-      can_force = false
+      # Atomically join any active refresh OR reserve a new forced refresh together with
+      # @last_forced_refresh_ms under the same mutex acquisition so concurrent callers verifying
+      # a newly rotated kid never hit cooldown without an in-flight refresh to join.
       join_flight = nil
+      forced_flight = nil
       @mutex.synchronize do
         return @cached_keys[kid] if @cached_keys.key?(kid)
 
         if @inflight
           join_flight = @inflight
-        elsif Policy.kid_miss_cooldown_elapsed?(
-          last_forced_refresh_ms: @last_forced_refresh_ms,
-          now_ms: monotonic_ms,
-          cooldown_ms: @kid_miss_cooldown_ms
-        )
-          @last_forced_refresh_ms = monotonic_ms
-          can_force = true
+        else
+          now = monotonic_ms
+          return nil if in_failure_backoff_locked?(now)
+
+          if Policy.kid_miss_cooldown_elapsed?(
+            last_forced_refresh_ms: @last_forced_refresh_ms,
+            now_ms: now,
+            cooldown_ms: @kid_miss_cooldown_ms
+          )
+            @last_forced_refresh_ms = now
+            forced_flight = InflightRefresh.new
+            @inflight = forced_flight
+          end
         end
       end
 
       if join_flight
         @mutex.synchronize do
           @cv.wait(@mutex) until join_flight.done
-          return @cached_keys[kid] if @cached_keys.key?(kid)
+          return @cached_keys[kid]
         end
       end
 
-      if can_force
+      if forced_flight
         begin
-          refresh_keys
+          run_reserved_refresh(forced_flight)
         rescue StandardError
           return nil
         end

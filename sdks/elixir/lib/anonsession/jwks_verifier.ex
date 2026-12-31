@@ -91,7 +91,7 @@ defmodule AnonSession.JwksVerifier do
   @spec verify_anon_token(verifier(), String.t(), keyword()) ::
           {:ok, map()} | {:error, Error.t()}
   def verify_anon_token(verifier, token, opts \\ []) when is_binary(token) do
-    merged = Keyword.merge([require_anon: true, require_exp: true], opts)
+    merged = Keyword.merge(opts, require_anon: true, require_exp: true)
     verify(verifier, token, merged)
   end
 
@@ -276,7 +276,7 @@ defmodule AnonSession.JwksVerifier do
         next = enqueue_waiter(state, {from, {:get_key, kid, :join_inflight}})
         {:noreply, next}
 
-      can_force_refresh?(state, now) ->
+      not in_failure_backoff and can_force_refresh?(state, now) ->
         next =
           state
           |> Map.put(:last_forced_refresh_ms, now)

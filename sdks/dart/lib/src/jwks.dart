@@ -441,16 +441,23 @@ final class JwksVerifier {
     }
   }
 
+  bool _isInFailureBackoff(DateTime now) {
+    if (failureBackoff <= Duration.zero ||
+        _cachedKeys.isEmpty ||
+        _cachedAt == null ||
+        _lastFailedRefresh == null) {
+      return false;
+    }
+    return now.difference(_cachedAt!) <= maxStale &&
+        now.difference(_lastFailedRefresh!) < failureBackoff;
+  }
+
   Future<JwkKey?> _getKey(String kid) async {
     final now = _now();
     final hasKeys = _cachedKeys.isNotEmpty;
     final age = _cachedAt == null ? null : now.difference(_cachedAt!);
     final stale = age == null || age > cacheTtl;
-    final inFailureBackoff = hasKeys &&
-        age != null &&
-        age <= maxStale &&
-        _lastFailedRefresh != null &&
-        now.difference(_lastFailedRefresh!) < failureBackoff;
+    final inFailureBackoff = _isInFailureBackoff(now);
 
     if (hasKeys && (!stale || inFailureBackoff)) {
       final hit = _cachedKeys[kid];
@@ -459,11 +466,10 @@ final class JwksVerifier {
       }
     }
 
-    final existingFlight = _inflightRefresh;
-
     if ((!hasKeys || stale) && !inFailureBackoff) {
+      final flight = refreshKeys();
       try {
-        await refreshKeys();
+        await flight;
       } catch (err) {
         final stillHasKeys = _cachedKeys.isNotEmpty;
         final cachedAt = _cachedAt;
@@ -473,17 +479,16 @@ final class JwksVerifier {
           rethrow;
         }
       }
+      final afterInitial = _cachedKeys[kid];
+      if (afterInitial != null) {
+        return afterInitial;
+      }
     }
 
-    final afterInitial = _cachedKeys[kid];
-    if (afterInitial != null) {
-      return afterInitial;
-    }
-
-    // Join an active refresh before applying kid-miss cooldown so concurrent
-    // callers verifying a newly rotated key do not falsely fail with
-    // unknown_kid.
-    final activeFlight = _inflightRefresh ?? existingFlight;
+    // Missing kid path: first join any active inflightRefresh before checking
+    // cooldown or backoff so concurrent callers verifying a newly rotated key
+    // do not falsely fail with unknown_kid.
+    final activeFlight = _inflightRefresh;
     if (activeFlight != null) {
       try {
         await activeFlight;
@@ -496,20 +501,29 @@ final class JwksVerifier {
       }
     }
 
-    final forcedAt = _lastForcedRefresh;
-    final canForce =
-        forcedAt == null || _now().difference(forcedAt) >= kidMissCooldown;
-    if (canForce) {
-      _lastForcedRefresh = _now();
-      try {
-        await refreshKeys();
-      } catch (_) {
-        return null;
-      }
-      return _cachedKeys[kid];
+    final nowAfter = _now();
+    if (_isInFailureBackoff(nowAfter)) {
+      return null;
     }
 
-    return null;
+    final forcedAt = _lastForcedRefresh;
+    final canForce = kidMissCooldown <= Duration.zero ||
+        forcedAt == null ||
+        nowAfter.difference(forcedAt) >= kidMissCooldown;
+    if (!canForce) {
+      return null;
+    }
+
+    // Atomically update _lastForcedRefresh and reserve _inflightRefresh before
+    // suspending on the network request.
+    _lastForcedRefresh = nowAfter;
+    final forcedFlight = refreshKeys();
+    try {
+      await forcedFlight;
+    } catch (_) {
+      return null;
+    }
+    return _cachedKeys[kid];
   }
 
   /// Verifies a compact JWS/JWT [token] signature and validates header,

@@ -85,9 +85,9 @@ public final class JwksVerifier {
 
     private final Object lock = new Object();
     private Map<String, JwkKey> cachedKeys = Collections.emptyMap();
-    private long cachedAtMs = 0L;
-    private long lastForcedRefreshMs = 0L;
-    private long lastFailedRefreshMs = 0L;
+    private Long cachedAtMs = null;
+    private Long lastForcedRefreshMs = null;
+    private Long lastFailedRefreshMs = null;
     private CompletableFuture<Void> inflightRefresh = null;
 
     private JwksVerifier(Builder builder) {
@@ -585,7 +585,7 @@ public final class JwksVerifier {
             if (failure == null) {
                 cachedKeys = fetched;
                 cachedAtMs = nowMs;
-                lastFailedRefreshMs = 0L;
+                lastFailedRefreshMs = null;
             } else {
                 lastFailedRefreshMs = nowMs;
             }
@@ -658,38 +658,51 @@ public final class JwksVerifier {
         return Collections.unmodifiableMap(next);
     }
 
+    private boolean isInFailureBackoffLocked(long nowMs) {
+        if (cachedKeys.isEmpty() || cachedAtMs == null || lastFailedRefreshMs == null) {
+            return false;
+        }
+        long ageMs = nowMs - cachedAtMs;
+        return ageMs <= maxStaleMs && (nowMs - lastFailedRefreshMs) < failureBackoffMs;
+    }
+
     private JwkKey getKey(String kid) {
-        boolean hasKeys;
-        boolean stale;
-        boolean inFailureBackoff;
-        CompletableFuture<Void> flight;
+        CompletableFuture<Void> normalExisting = null;
+        CompletableFuture<Void> normalOwned = null;
 
         synchronized (lock) {
             long nowMs = clock.millis();
-            hasKeys = !cachedKeys.isEmpty();
-            long ageMs = cachedAtMs == 0L ? Long.MAX_VALUE : (nowMs - cachedAtMs);
-            stale = cachedAtMs == 0L || ageMs > cacheTtlMs;
-            inFailureBackoff = hasKeys
-                    && ageMs <= maxStaleMs
-                    && lastFailedRefreshMs > 0L
-                    && (nowMs - lastFailedRefreshMs) < failureBackoffMs;
-            flight = inflightRefresh;
+            boolean hasKeys = !cachedKeys.isEmpty();
+            boolean stale = cachedAtMs == null || (nowMs - cachedAtMs) > cacheTtlMs;
+            boolean inFailureBackoff = isInFailureBackoffLocked(nowMs);
             if (hasKeys && (!stale || inFailureBackoff)) {
                 JwkKey hit = cachedKeys.get(kid);
                 if (hit != null) {
                     return hit;
                 }
             }
+            if ((!hasKeys || stale) && !inFailureBackoff) {
+                if (inflightRefresh != null) {
+                    normalExisting = inflightRefresh;
+                } else {
+                    normalOwned = new CompletableFuture<>();
+                    inflightRefresh = normalOwned;
+                }
+            }
         }
 
-        if ((!hasKeys || stale) && !inFailureBackoff) {
+        if (normalExisting != null || normalOwned != null) {
             try {
-                refreshKeys();
+                if (normalExisting != null) {
+                    awaitFlight(normalExisting);
+                } else {
+                    executeRefresh(normalOwned);
+                }
             } catch (RuntimeException err) {
                 synchronized (lock) {
                     long nowMs = clock.millis();
                     boolean stillHasKeys = !cachedKeys.isEmpty();
-                    boolean stillWithinMaxStale = cachedAtMs > 0L && (nowMs - cachedAtMs) <= maxStaleMs;
+                    boolean stillWithinMaxStale = cachedAtMs != null && (nowMs - cachedAtMs) <= maxStaleMs;
                     if (!stillHasKeys || !stillWithinMaxStale) {
                         throw err;
                     }
@@ -706,12 +719,12 @@ public final class JwksVerifier {
             }
             if (inflightRefresh != null) {
                 activeFlight = inflightRefresh;
-            } else if (flight != null) {
-                activeFlight = flight;
             } else {
                 long nowMs = clock.millis();
-                boolean canForce = lastForcedRefreshMs == 0L || (nowMs - lastForcedRefreshMs) >= kidMissCooldownMs;
-                if (canForce) {
+                boolean inFailureBackoff = isInFailureBackoffLocked(nowMs);
+                boolean cooldownElapsed = lastForcedRefreshMs == null
+                        || (nowMs - lastForcedRefreshMs) >= kidMissCooldownMs;
+                if (!inFailureBackoff && cooldownElapsed) {
                     lastForcedRefreshMs = nowMs;
                     ownedForced = new CompletableFuture<>();
                     inflightRefresh = ownedForced;
@@ -727,27 +740,31 @@ public final class JwksVerifier {
             } catch (RuntimeException ignored) {
                 // Fall through and inspect cache
             }
+            CompletableFuture<Void> secondFlight = null;
             synchronized (lock) {
                 JwkKey hit = cachedKeys.get(kid);
                 if (hit != null) {
                     return hit;
                 }
-                long nowMs = clock.millis();
-                boolean canForce = inflightRefresh == null
-                        && (lastForcedRefreshMs == 0L || (nowMs - lastForcedRefreshMs) >= kidMissCooldownMs);
-                if (canForce) {
-                    lastForcedRefreshMs = nowMs;
-                    ownedForced = new CompletableFuture<>();
-                    inflightRefresh = ownedForced;
-                } else if (inflightRefresh != null) {
-                    activeFlight = inflightRefresh;
+                if (inflightRefresh != null) {
+                    secondFlight = inflightRefresh;
                 } else {
-                    return null;
+                    long nowMs = clock.millis();
+                    boolean inFailureBackoff = isInFailureBackoffLocked(nowMs);
+                    boolean cooldownElapsed = lastForcedRefreshMs == null
+                            || (nowMs - lastForcedRefreshMs) >= kidMissCooldownMs;
+                    if (!inFailureBackoff && cooldownElapsed) {
+                        lastForcedRefreshMs = nowMs;
+                        ownedForced = new CompletableFuture<>();
+                        inflightRefresh = ownedForced;
+                    } else {
+                        return null;
+                    }
                 }
             }
-            if (ownedForced == null) {
+            if (secondFlight != null) {
                 try {
-                    awaitFlight(activeFlight);
+                    awaitFlight(secondFlight);
                 } catch (RuntimeException ignored) {
                     return null;
                 }

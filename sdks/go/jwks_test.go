@@ -330,3 +330,142 @@ func TestJwksVerifierConcurrentKidMissAndFailureBackoff(t *testing.T) {
 		t.Fatalf("expected exactly 1 upstream fetch during failure backoff, got %d", afterFailFetches-beforeFailFetches)
 	}
 }
+
+func TestJwksVerifierConcurrent24KidMissFailureBackoffUnknownKidAndAudArray(t *testing.T) {
+	es1, es1Sign := newES256Key(t, "kid-1")
+	es2, es2Sign := newES256Key(t, "kid-2")
+
+	var mu sync.Mutex
+	keys := []anonsession.JwkKey{es1}
+	failUpstream := false
+	var fetches atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fetches.Add(1)
+		mu.Lock()
+		shouldFail := failUpstream
+		cur := append([]anonsession.JwkKey(nil), keys...)
+		mu.Unlock()
+		if shouldFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(anonsession.JwksDocument{Keys: cur})
+	}))
+	defer srv.Close()
+
+	verifier := anonsession.NewJwksVerifier(anonsession.JwksVerifierOptions{
+		JwksURL:          srv.URL,
+		ExpectedAudience: "prj_1",
+		CacheTTL:         40 * time.Millisecond,
+		MaxStale:         time.Hour,
+		KidMissCooldown:  30 * time.Second,
+		FailureBackoff:   5 * time.Second,
+	})
+
+	now := time.Now().Unix()
+	tok1 := makeJWT(t, map[string]any{"alg": "ES256", "kid": "kid-1"}, map[string]any{
+		"sub": "prn_1", "aud": "prj_1", "exp": now + 300, "anon": true,
+	}, es1Sign)
+	// Test RFC 7519 aud array decoding in VerifyAnonToken
+	tok2AudArray := makeJWT(t, map[string]any{"alg": "ES256", "kid": "kid-2"}, map[string]any{
+		"sub": "prn_2", "aud": []string{"prj_1", "extra"}, "exp": now + 300, "anon": true,
+	}, es2Sign)
+	tokUnknown := makeJWT(t, map[string]any{"alg": "ES256", "kid": "kid-missing"}, map[string]any{
+		"sub": "prn_3", "aud": "prj_1", "exp": now + 300, "anon": true,
+	}, es2Sign)
+
+	// Prime cache with kid-1
+	claims1, err := verifier.VerifyAnonToken(context.Background(), tok1)
+	if err != nil || !claims1.Aud.Contains("prj_1") || claims1.Aud.String() != "prj_1" {
+		t.Fatalf("prime verify failed: claims=%+v err=%v", claims1, err)
+	}
+
+	// Rotate to include kid-2 and fire 24 simultaneous goroutines with a barrier
+	mu.Lock()
+	keys = []anonsession.JwkKey{es1, es2}
+	mu.Unlock()
+	beforeRotateFetches := fetches.Load()
+
+	const workers = 24
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startGate
+			claims, err := verifier.VerifyAnonToken(context.Background(), tok2AudArray)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !claims.Aud.Contains("prj_1") || !claims.Aud.Contains("extra") || len(claims.Aud) != 2 {
+				errs <- errors.New("unexpected aud array decoded")
+			}
+		}()
+	}
+	close(startGate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("24-goroutine concurrent kid-miss rotation failed: %v", err)
+	}
+	if delta := fetches.Load() - beforeRotateFetches; delta != 1 {
+		t.Fatalf("expected exactly 1 coalesced forced refresh for 24 callers, got %d", delta)
+	}
+
+	// Now verify failureBackoff is respected on unknown kid even when KidMissCooldown is disabled
+	backoffVerifier := anonsession.NewJwksVerifier(anonsession.JwksVerifierOptions{
+		JwksURL:          srv.URL,
+		ExpectedAudience: "prj_1",
+		CacheTTL:         30 * time.Millisecond,
+		MaxStale:         time.Hour,
+		KidMissCooldown:  -1, // disable kid-miss cooldown to isolate failureBackoff
+		FailureBackoff:   5 * time.Second,
+	})
+	if _, err := backoffVerifier.VerifyAnonToken(context.Background(), tok1); err != nil {
+		t.Fatalf("backoffVerifier prime failed: %v", err)
+	}
+	mu.Lock()
+	failUpstream = true
+	mu.Unlock()
+	time.Sleep(45 * time.Millisecond)
+
+	// Trigger one failed TTL refresh -> enters failureBackoff while serving stale kid-1
+	fetchesBeforeBackoff := fetches.Load()
+	if _, err := backoffVerifier.VerifyAnonToken(context.Background(), tok1); err != nil {
+		t.Fatalf("stale fallback failed: %v", err)
+	}
+	if fetches.Load()-fetchesBeforeBackoff != 1 {
+		t.Fatalf("expected 1 failed TTL refresh, got %d", fetches.Load()-fetchesBeforeBackoff)
+	}
+
+	// Now call with unknown kid repeatedly: MUST NOT bypass failureBackoff with extra upstream fetches
+	fetchesAfterFailure := fetches.Load()
+	for i := 0; i < 5; i++ {
+		_, err := backoffVerifier.VerifyAnonToken(context.Background(), tokUnknown)
+		var apiErr *anonsession.AnonSessionError
+		if !errors.As(err, &apiErr) || apiErr.Code != "unknown_kid" {
+			t.Fatalf("expected unknown_kid during failureBackoff, got %v", err)
+		}
+	}
+	if fetches.Load() != fetchesAfterFailure {
+		t.Fatalf("unknown kid bypassed failureBackoff: triggered %d upstream fetches", fetches.Load()-fetchesAfterFailure)
+	}
+
+	// Verify JwtAudience JSON round-trip for both single string and array
+	singleJSON, err := json.Marshal(anonsession.JwtAudience{"prj_1"})
+	if err != nil || string(singleJSON) != `"prj_1"` {
+		t.Fatalf("unexpected single aud JSON: %s %v", singleJSON, err)
+	}
+	arrJSON, err := json.Marshal(anonsession.JwtAudience{"prj_1", "extra"})
+	if err != nil || string(arrJSON) != `["prj_1","extra"]` {
+		t.Fatalf("unexpected array aud JSON: %s %v", arrJSON, err)
+	}
+	var decoded anonsession.JwtAudience
+	if err := json.Unmarshal(arrJSON, &decoded); err != nil || len(decoded) != 2 || !decoded.Contains("extra") {
+		t.Fatalf("unexpected decoded aud: %+v %v", decoded, err)
+	}
+}

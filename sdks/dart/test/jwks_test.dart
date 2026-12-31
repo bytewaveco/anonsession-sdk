@@ -405,6 +405,19 @@ void main() {
       await verifier.verifyAnonToken(token);
       expect(fetchCount, 2);
 
+      // Unknown kid within failure backoff MUST ALSO respect failureBackoff
+      // and NOT hit upstream!
+      final unknownToken = ecKey2.signJwt(validClaims(exp: 100000));
+      await expectLater(
+        () => verifier.verifyAnonToken(unknownToken),
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 401)
+              .having((e) => e.code, 'code', 'unknown_kid'),
+        ),
+      );
+      expect(fetchCount, 2);
+
       // After 30s failure backoff: retries upstream once
       currentTime = currentTime.add(const Duration(seconds: 25));
       await verifier.verifyAnonToken(token);
@@ -420,6 +433,58 @@ void main() {
               .having((e) => e.code, 'code', 'jwks_fetch_failed'),
         ),
       );
+    });
+
+    test(
+        'unknown kid during stale upstream outage does not bypass failureBackoff',
+        () async {
+      var currentTime = DateTime.fromMillisecondsSinceEpoch(1500 * 1000);
+      var fetchCount = 0;
+      var failUpstream = false;
+
+      final mock = MockClient((_) async {
+        fetchCount++;
+        if (failUpstream) {
+          return http.Response('upstream down', 503);
+        }
+        return http.Response(
+          jsonEncode(<String, Object?>{
+            'keys': <JsonObject>[ecKey1.jwk.toJson()],
+          }),
+          200,
+        );
+      });
+
+      final verifier = JwksVerifier(
+        jwksUrl: jwksUrl,
+        expectedIssuer: issuer,
+        expectedAudience: audience,
+        cacheTtl: const Duration(minutes: 5),
+        maxStale: const Duration(hours: 1),
+        kidMissCooldown: Duration.zero,
+        failureBackoff: const Duration(seconds: 30),
+        httpClient: mock,
+        now: () => currentTime,
+      );
+
+      await verifier.verifyAnonToken(ecKey1.signJwt(validClaims(exp: 100000)));
+      expect(fetchCount, 1);
+
+      // Cache is stale and upstream fails: unknown kid should attempt ONE
+      // refresh, record failure backoff, and NOT double-fetch even with
+      // kidMissCooldown == Duration.zero!
+      failUpstream = true;
+      currentTime = currentTime.add(const Duration(minutes: 6));
+      await expectLater(
+        () =>
+            verifier.verifyAnonToken(ecKey2.signJwt(validClaims(exp: 100000))),
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 401)
+              .having((e) => e.code, 'code', 'unknown_kid'),
+        ),
+      );
+      expect(fetchCount, 2);
     });
 
     test('peekUnverifiedJwtClaims extracts routing hints without verification',

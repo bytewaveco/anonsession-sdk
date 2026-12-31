@@ -315,4 +315,176 @@ class ClientTest < Minitest::Test
       assert client.claimed?
     end
   end
+
+  class BlockingSetStorage
+    attr_reader :set_entered, :release_set
+
+    def initialize
+      @mutex = Mutex.new
+      @store = {}
+      @set_entered = Queue.new
+      @release_set = Queue.new
+      @block_once = true
+    end
+
+    def get_item(key)
+      @mutex.synchronize { @store[key] }
+    end
+
+    def set_item(key, value)
+      should_block = @mutex.synchronize do
+        if @block_once
+          @block_once = false
+          true
+        else
+          false
+        end
+      end
+      if should_block
+        @set_entered << true
+        @release_set.pop
+      end
+      @mutex.synchronize { @store[key] = value }
+      nil
+    end
+
+    def remove_item(key)
+      @mutex.synchronize { @store.delete(key) }
+      nil
+    end
+  end
+
+  def test_cold_hydrate_initial_hydrate_revoke_detach_storage_race_and_principal_change_handoff
+    # 1. Cold hydrate without refresh_token MUST clear prior persisted bearer refresh token
+    cold_storage = AnonSession::MemoryStorage.new
+    cold_storage.set_item(AnonSession::Client::DEFAULT_STORAGE_KEY, "asr_prior_user")
+    cold_client = AnonSession::Client.new(publishable_key: "pk_test", storage: cold_storage)
+    cold_client.hydrate(principal_id: "prn_cold_new", access_token: "jwt_cold_new", expires_at: Time.now.to_i + 600)
+    assert_nil cold_storage.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+    # Hydrating the SAME already-in-memory non-empty principal without refresh_token preserves stored token
+    cold_storage.set_item(AnonSession::Client::DEFAULT_STORAGE_KEY, "asr_same_user")
+    cold_client.hydrate(principal_id: "prn_cold_new", access_token: "jwt_same_2", expires_at: Time.now.to_i + 600)
+    assert_equal "asr_same_user", cold_storage.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+    mu = Mutex.new
+    mint_seq = 0
+    block_next_mint = false
+    mint_entered = Queue.new
+    mint_release = Queue.new
+
+    handler = lambda do |req, res|
+      res["Content-Type"] = "application/json"
+      case req.path
+      when "/v1/sessions"
+        n, should_block = mu.synchronize do
+          mint_seq += 1
+          blk = block_next_mint
+          block_next_mint = false
+          [mint_seq, blk]
+        end
+        if should_block
+          mint_entered << true
+          mint_release.pop
+        end
+        res.cookies << WEBrick::Cookie.new("as_refresh", "asr_cookie_m_#{n}")
+        res.body = JSON.generate(
+          principal_id: "prn_m_#{n}",
+          access_token: "jwt_m_#{n}",
+          refresh_token: "asr_m_#{n}",
+          expires_at: Time.now.to_i + 600
+        )
+      when "/v1/sessions/refresh"
+        res.body = JSON.generate(
+          principal_id: "prn_ref_changed",
+          access_token: "jwt_ref_changed",
+          refresh_token: "asr_ref_changed",
+          expires_at: Time.now.to_i + 600
+        )
+      when "/v1/sessions/revoke"
+        res.body = JSON.generate(ok: true)
+      when "/v1/claims/handoff"
+        res.body = JSON.generate(handoff_id: "clm_orig", claim_code: "ORIG-1234", expires_at: Time.now.to_i + 300)
+      when "/v1/claims/handoff/poll"
+        res.body = JSON.generate(
+          status: "redeemed",
+          claim: {
+            outcome: "promoted",
+            principal_id: "prn_old_claimed",
+            provider: "workos",
+            provider_user_id: "u_old",
+            context_json: "{}"
+          }
+        )
+      else
+        res.status = 404
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      # 2. Initial hydrate on cold client MUST invalidate in-flight mint
+      st_hydrate = AnonSession::MemoryStorage.new
+      c_hydrate = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: st_hydrate)
+      mu.synchronize { block_next_mint = true }
+      t_mint = Thread.new { c_hydrate.ensure_session }
+      mint_entered.pop
+      c_hydrate.hydrate(
+        principal_id: "prn_hydrated",
+        access_token: "jwt_hydrated",
+        refresh_token: "asr_hydrated",
+        expires_at: Time.now.to_i + 600
+      )
+      mint_release << true
+      t_mint.join
+      assert_equal "prn_hydrated", c_hydrate.principal_id
+      assert_equal "asr_hydrated", st_hydrate.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+      # 3. Revoke MUST detach inflight so post-revoke ensure_session starts a fresh flight
+      st_revoke = AnonSession::MemoryStorage.new
+      c_revoke = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: st_revoke)
+      mu.synchronize { block_next_mint = true }
+      t_pre1 = Thread.new { c_revoke.ensure_session }
+      mint_entered.pop
+      t_pre2 = Thread.new { c_revoke.ensure_session }
+      sleep 0.02
+
+      c_revoke.revoke
+
+      # While flight 1 is STILL blocked, post-revoke ensure_session MUST NOT join flight 1
+      t_post = Thread.new { c_revoke.ensure_session }
+      post_sess = t_post.value
+      refute_nil post_sess
+
+      # Unblock flight 1 -> pre-revoke callers finish, post-revoke state stays intact
+      mint_release << true
+      pre1 = t_pre1.value
+      pre2 = t_pre2.value
+      assert_equal pre1.principal_id, pre2.principal_id
+      refute_equal pre1.principal_id, post_sess.principal_id
+      assert_equal post_sess.principal_id, c_revoke.principal_id
+
+      # 4. Concurrent delayed storage set_item vs reset MUST serialize atomically under @mutex
+      blocking_st = BlockingSetStorage.new
+      c_race = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: blocking_st)
+      t_ensure = Thread.new { c_race.ensure_session }
+      blocking_st.set_entered.pop
+      t_reset = Thread.new { c_race.reset }
+      sleep 0.02
+      blocking_st.release_set << true
+      t_ensure.join
+      t_reset.join
+      assert_nil c_race.principal_id
+      assert_nil blocking_st.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+      # 5. Internal commit changing principal MUST invalidate old handoff_generations
+      c_handoff = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test")
+      orig = c_handoff.ensure_session
+      old_handoff = c_handoff.start_handoff
+      ref = c_handoff.refresh
+      refute_equal orig.principal_id, ref.principal_id
+      c_handoff.poll_handoff(old_handoff)
+      refute c_handoff.claimed?, "old handoff must not hijack newly committed principal"
+      assert_equal ref.principal_id, c_handoff.principal_id
+    end
+  end
 end

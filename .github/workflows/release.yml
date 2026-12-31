@@ -144,13 +144,21 @@ jobs:
           version=$(sed -n 's/^const Version = "\([^"]*\)"/\1/p' sdks/go/doc.go)
           test -n "$version"
           tag="sdks/go/v$version"
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "::notice::Tag $tag already exists."
-            exit 0
+          head_sha=$(git rev-parse HEAD)
+          remote_tag_sha=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '$2 ~ /\^\{\}$/ { peeled=$1 } !peeled { raw=$1 } END { print (peeled ? peeled : raw) }')
+          if [[ -n "$remote_tag_sha" ]]; then
+            if [[ "$remote_tag_sha" == "$head_sha" ]]; then
+              echo "::notice::Tag $tag already points to HEAD ($head_sha) on origin."
+              exit 0
+            fi
+            echo "::error::Tag $tag already exists on origin at $remote_tag_sha (HEAD is $head_sha); bump Version in sdks/go/doc.go before releasing."
+            exit 1
           fi
           if [[ "$DRY_RUN" == true ]]; then
             echo "Dry run: would create and push tag $tag"
           else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -a "$tag" -m "Release Go SDK $tag"
             git push origin "$tag"
           fi
@@ -339,33 +347,30 @@ jobs:
         run: mix hex.publish --yes
 
   publish-dart:
-    name: ${{ inputs.dry-run && 'Dry run (pub.dev)' || 'Tag Dart release for pub.dev' }}
+    name: ${{ inputs.dry-run && 'Dry run (pub.dev)' || 'Validate Dart release (tag-triggered OIDC)' }}
     if: inputs.sdk == 'dart'
     needs: verify
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
     defaults:
       run:
         working-directory: sdks/dart
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dart-lang/setup-dart@v1
         with:
           sdk: '3.5'
       - run: dart pub get
       - run: dart pub publish --dry-run
-      - name: Push sdks/dart/v<version> tag to trigger pub.dev OIDC publish
+      - name: Explain tag-triggered pub.dev OIDC release
         if: ${{ !inputs.dry-run }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version: *\([^ ]*\)/\1/p' pubspec.yaml)
           test -n "$version"
-          tag="sdks/dart/v$version"
-          if git rev-parse "$tag" >/dev/null 2>&1; then
-            echo "::notice::Tag $tag already exists."
-            exit 0
-          fi
-          git tag -a "$tag" -m "Release Dart SDK $tag"
-          git push origin "$tag"
+          echo "::error::pub.dev OIDC automated publishing requires a real tag push (not a GITHUB_TOKEN-created tag). Push tag sdks/dart/v$version from a maintainer checkout or GitHub Release to trigger .github/workflows/publish-dart.yml."
+          exit 1

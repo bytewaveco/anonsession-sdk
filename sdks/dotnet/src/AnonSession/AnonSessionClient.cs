@@ -115,11 +115,13 @@ public sealed record AnonSessionClientOptions
     public string? MintEndpoint { get; init; }
 
     /// <summary>
-    /// Optional caller-managed <see cref="HttpClient"/>. Never disposed by <see cref="AnonSessionClient"/>.
-    /// When omitted, <see cref="SessionTransport.Cookie"/> creates a per-client cookie container and
-    /// <see cref="SessionTransport.Bearer"/> creates an isolated client with <c>UseCookies = false</c>.
+    /// Optional caller-managed <see cref="HttpMessageHandler"/>. Never disposed by <see cref="AnonSessionClient"/>.
+    /// Accepting <see cref="HttpMessageHandler"/> enforces verifiable cookie isolation (<c>UseCookies = false</c>)
+    /// so automatic handler cookie jars cannot bypass generation checks or survive <see cref="AnonSessionClient.ResetAsync"/>.
+    /// Passing an <see cref="HttpClientHandler"/> or <see cref="SocketsHttpHandler"/> with <c>UseCookies = true</c>
+    /// throws <see cref="ArgumentException"/>.
     /// </summary>
-    public HttpClient? HttpClient { get; init; }
+    public HttpMessageHandler? HttpMessageHandler { get; init; }
 
     /// <summary>
     /// Optional <see cref="TimeProvider"/> for deterministic clock control in tests (defaults to <see cref="TimeProvider.System"/>).
@@ -202,6 +204,7 @@ public sealed class AnonSessionClient : IDisposable
     private readonly string? _mintEndpoint;
     private readonly TimeProvider _timeProvider;
 
+    private readonly SemaphoreSlim _lifecycleLock = new(1, 1);
     private readonly object _sync = new();
     private string? _principalId;
     private string? _accessToken;
@@ -211,6 +214,7 @@ public sealed class AnonSessionClient : IDisposable
     private ulong _generation;
     private Dictionary<string, ulong> _handoffGenerations = new(StringComparer.Ordinal);
     private Task<ActiveAnonSession>? _inflightSession;
+    private string? _refreshCookie;
 
     /// <summary>
     /// Creates a configured <see cref="AnonSessionClient"/> instance.
@@ -225,8 +229,7 @@ public sealed class AnonSessionClient : IDisposable
         _http = new AnonHttpClient(
             options.BaseUrl,
             options.PublishableKey,
-            options.HttpClient,
-            persistCookies: string.Equals(_transport, SessionTransport.Cookie, StringComparison.Ordinal));
+            options.HttpMessageHandler);
         _storage = options.Storage ?? new MemoryTokenStorage();
         _storageKey = string.IsNullOrEmpty(options.StorageKey)
             ? "anonsession.refresh_token"
@@ -281,27 +284,36 @@ public sealed class AnonSessionClient : IDisposable
     }
 
     /// <summary>
-    /// Clears all local in-memory and persisted credentials (including terminal claimed state)
+    /// Clears all local in-memory, cookie, and persisted credentials (including terminal claimed state)
     /// so a fresh anonymous session may be started explicitly.
     /// </summary>
     /// <param name="cancellationToken">Optional cancellation token.</param>
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
-        lock (_sync)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            _generation++;
-            _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
-            _principalId = null;
-            _accessToken = null;
-            _expiresAt = 0;
-            _claimed = false;
-            _claimOutcome = null;
-            _inflightSession = null;
-        }
+            lock (_sync)
+            {
+                _generation++;
+                _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                _principalId = null;
+                _accessToken = null;
+                _expiresAt = 0;
+                _claimed = false;
+                _claimOutcome = null;
+                _inflightSession = null;
+                _refreshCookie = null;
+            }
 
-        if (IsBearerTransport)
+            if (IsBearerTransport)
+            {
+                await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
         {
-            await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+            _lifecycleLock.Release();
         }
     }
 
@@ -323,8 +335,9 @@ public sealed class AnonSessionClient : IDisposable
 
     /// <summary>
     /// Hydrates the client with an externally minted or refreshed session.
-    /// When switching to a different <paramref name="principalId"/> without a <paramref name="refreshToken"/> in bearer mode,
-    /// clears any previously stored refresh token so the old principal cannot overwrite the new one.
+    /// Always increments the session generation, clears pending handoff bindings, and detaches any in-flight acquisition.
+    /// When <paramref name="refreshToken"/> is omitted in bearer mode, removes any stored refresh token unless this client
+    /// already holds the exact same non-empty <paramref name="principalId"/> in memory.
     /// </summary>
     /// <param name="principalId">Canonical principal identifier (<c>prn_...</c>).</param>
     /// <param name="accessToken">Signed Bearer access JWT.</param>
@@ -341,35 +354,45 @@ public sealed class AnonSessionClient : IDisposable
         ArgumentNullException.ThrowIfNull(principalId);
         ArgumentNullException.ThrowIfNull(accessToken);
 
-        bool principalChanged;
-        lock (_sync)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            principalChanged = !string.IsNullOrEmpty(_principalId) &&
-                               !string.Equals(_principalId, principalId, StringComparison.Ordinal);
-            if (principalChanged || _claimed)
+            bool samePrincipal;
+            lock (_sync)
             {
+                samePrincipal = !string.IsNullOrEmpty(_principalId) &&
+                                string.Equals(_principalId, principalId, StringComparison.Ordinal);
+
                 _generation++;
                 _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
                 _inflightSession = null;
+                _principalId = principalId;
+                _accessToken = accessToken;
+                _expiresAt = expiresAt;
+                _claimed = false;
+                _claimOutcome = null;
+
+                if (!IsBearerTransport && !samePrincipal)
+                {
+                    _refreshCookie = null;
+                }
             }
 
-            _principalId = principalId;
-            _accessToken = accessToken;
-            _expiresAt = expiresAt;
-            _claimed = false;
-            _claimOutcome = null;
+            if (IsBearerTransport)
+            {
+                if (!string.IsNullOrEmpty(refreshToken))
+                {
+                    await _storage.SetItemAsync(_storageKey, refreshToken, cancellationToken).ConfigureAwait(false);
+                }
+                else if (!samePrincipal)
+                {
+                    await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                }
+            }
         }
-
-        if (IsBearerTransport)
+        finally
         {
-            if (!string.IsNullOrEmpty(refreshToken))
-            {
-                await _storage.SetItemAsync(_storageKey, refreshToken, cancellationToken).ConfigureAwait(false);
-            }
-            else if (principalChanged)
-            {
-                await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            }
+            _lifecycleLock.Release();
         }
     }
 
@@ -469,19 +492,40 @@ public sealed class AnonSessionClient : IDisposable
     }
 
     /// <summary>
-    /// Revokes the active anonymous refresh-token family on the server and clears local credentials.
+    /// Revokes the active anonymous refresh-token family on the server and clears local credentials and cookie state.
     /// </summary>
     /// <param name="cancellationToken">Optional cancellation token.</param>
     public async Task RevokeAsync(CancellationToken cancellationToken = default)
     {
         var body = new Dictionary<string, object?>();
-        if (IsBearerTransport)
+        IEnumerable<KeyValuePair<string, string>>? cookieHeaders = null;
+
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(rt))
+            if (IsBearerTransport)
             {
-                body["refresh_token"] = rt;
+                var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(rt))
+                {
+                    body["refresh_token"] = rt;
+                }
             }
+            else
+            {
+                cookieHeaders = GetCookieHeaders();
+            }
+
+            lock (_sync)
+            {
+                _generation++;
+                _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                _inflightSession = null;
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         try
@@ -490,24 +534,34 @@ public sealed class AnonSessionClient : IDisposable
                     HttpMethod.Post,
                     "/v1/sessions/revoke",
                     body,
+                    extraHeaders: cookieHeaders,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
         }
         finally
         {
-            lock (_sync)
+            await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            try
             {
-                _generation++;
-                _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
-                _principalId = null;
-                _accessToken = null;
-                _expiresAt = 0;
-                _inflightSession = null;
-            }
+                lock (_sync)
+                {
+                    _generation++;
+                    _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                    _principalId = null;
+                    _accessToken = null;
+                    _expiresAt = 0;
+                    _inflightSession = null;
+                    _refreshCookie = null;
+                }
 
-            if (IsBearerTransport)
+                if (IsBearerTransport)
+                {
+                    await _storage.RemoveItemAsync(_storageKey, CancellationToken.None).ConfigureAwait(false);
+                }
+            }
+            finally
             {
-                await _storage.RemoveItemAsync(_storageKey, CancellationToken.None).ConfigureAwait(false);
+                _lifecycleLock.Release();
             }
         }
     }
@@ -535,6 +589,7 @@ public sealed class AnonSessionClient : IDisposable
                 HttpMethod.Post,
                 "/v1/claims/redirect",
                 body,
+                extraHeaders: GetCookieHeaders(),
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return result.Data;
@@ -574,6 +629,7 @@ public sealed class AnonSessionClient : IDisposable
                 HttpMethod.Post,
                 "/v1/claims/handoff",
                 body,
+                extraHeaders: GetCookieHeaders(),
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
@@ -596,7 +652,7 @@ public sealed class AnonSessionClient : IDisposable
 
     /// <summary>
     /// Polls a PKCE cross-context handoff using the locally retained <see cref="ActiveHandoff.HandoffSecret"/>.
-    /// Transitions this client into its terminal claimed state and clears anonymous credentials when redeemed
+    /// Transitions this client into its terminal claimed state and clears anonymous credentials and cookie state when redeemed
     /// for the active session generation.
     /// </summary>
     /// <param name="handoff">Active handoff returned by <see cref="StartHandoffAsync"/>.</param>
@@ -631,26 +687,35 @@ public sealed class AnonSessionClient : IDisposable
         if (string.Equals(result.Data.Status, HandoffStatus.Redeemed, StringComparison.Ordinal) &&
             result.Data.Claim is not null)
         {
-            var clearStorage = false;
-            lock (_sync)
+            await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                if (hasGen && _generation == expectedGen)
+                var clearStorage = false;
+                lock (_sync)
                 {
-                    _generation++;
-                    _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
-                    _principalId = result.Data.Claim.PrincipalId;
-                    _accessToken = null;
-                    _expiresAt = 0;
-                    _claimed = true;
-                    _claimOutcome = result.Data.Claim;
-                    _inflightSession = null;
-                    clearStorage = IsBearerTransport;
+                    if (hasGen && _generation == expectedGen)
+                    {
+                        _generation++;
+                        _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                        _principalId = result.Data.Claim.PrincipalId;
+                        _accessToken = null;
+                        _expiresAt = 0;
+                        _claimed = true;
+                        _claimOutcome = result.Data.Claim;
+                        _inflightSession = null;
+                        _refreshCookie = null;
+                        clearStorage = IsBearerTransport;
+                    }
+                }
+
+                if (clearStorage)
+                {
+                    await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
                 }
             }
-
-            if (clearStorage)
+            finally
             {
-                await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                _lifecycleLock.Release();
             }
         }
 
@@ -702,6 +767,24 @@ public sealed class AnonSessionClient : IDisposable
     }
 
     private bool IsBearerTransport => string.Equals(_transport, SessionTransport.Bearer, StringComparison.Ordinal);
+
+    private IEnumerable<KeyValuePair<string, string>>? GetCookieHeaders()
+    {
+        if (IsBearerTransport)
+        {
+            return null;
+        }
+
+        string? cookie;
+        lock (_sync)
+        {
+            cookie = _refreshCookie;
+        }
+
+        return string.IsNullOrEmpty(cookie)
+            ? null
+            : [new KeyValuePair<string, string>("Cookie", $"as_refresh={cookie}")];
+    }
 
     private async Task RunAcquireFlightAsync(ulong startGen, TaskCompletionSource<ActiveAnonSession> tcs)
     {
@@ -755,38 +838,51 @@ public sealed class AnonSessionClient : IDisposable
             }
             catch (AnonSessionException ex) when (AnonSessionPolicy.IsDefinitiveRefreshAuthError(ex.Status, ex.Code))
             {
-                bool claimed;
-                bool genMatches;
-                lock (_sync)
+                await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+                try
                 {
-                    claimed = _claimed;
-                    genMatches = _generation == startGen;
-                }
+                    bool claimed;
+                    bool genMatches;
+                    lock (_sync)
+                    {
+                        claimed = _claimed;
+                        genMatches = _generation == startGen;
+                        if (!claimed && genMatches && !IsBearerTransport)
+                        {
+                            _refreshCookie = null;
+                        }
+                    }
 
-                if (claimed)
-                {
-                    throw CreateClaimedException();
-                }
+                    if (claimed)
+                    {
+                        throw CreateClaimedException();
+                    }
 
-                if (!genMatches)
-                {
-                    throw;
-                }
+                    if (!genMatches)
+                    {
+                        throw;
+                    }
 
-                if (IsBearerTransport)
+                    if (IsBearerTransport)
+                    {
+                        await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                finally
                 {
-                    await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                    _lifecycleLock.Release();
                 }
             }
         }
 
-        var minted = await MintFreshSessionAsync(cancellationToken).ConfigureAwait(false);
+        var (minted, setCookieRefresh) = await MintFreshSessionAsync(cancellationToken).ConfigureAwait(false);
         await CommitIfCurrentAsync(
                 startGen,
                 minted.PrincipalId,
                 minted.AccessToken,
                 minted.RefreshToken,
                 minted.ExpiresAt,
+                setCookieRefresh,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -820,8 +916,13 @@ public sealed class AnonSessionClient : IDisposable
                 HttpMethod.Post,
                 "/v1/sessions/refresh",
                 body,
+                extraHeaders: GetCookieHeaders(),
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+
+        var setCookieRefresh = IsBearerTransport
+            ? default
+            : AnonHttpClient.ParseRefreshCookieUpdate(result.SetCookies, _timeProvider.GetUtcNow());
 
         await CommitIfCurrentAsync(
                 startGen,
@@ -829,6 +930,7 @@ public sealed class AnonSessionClient : IDisposable
                 result.Data.AccessToken,
                 result.Data.RefreshToken,
                 result.Data.ExpiresAt,
+                setCookieRefresh,
                 cancellationToken)
             .ConfigureAwait(false);
 
@@ -841,42 +943,70 @@ public sealed class AnonSessionClient : IDisposable
         string accessToken,
         string? refreshToken,
         long expiresAt,
+        SetCookieRefreshUpdate setCookieRefresh,
         CancellationToken cancellationToken)
     {
-        bool principalChanged;
-        lock (_sync)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (_claimed)
+            bool principalChanged;
+            lock (_sync)
             {
-                throw CreateClaimedException();
+                if (_claimed)
+                {
+                    throw CreateClaimedException();
+                }
+
+                if (_generation != startGen)
+                {
+                    return;
+                }
+
+                principalChanged = !string.IsNullOrEmpty(_principalId) &&
+                                   !string.Equals(_principalId, principalId, StringComparison.Ordinal);
+                if (principalChanged)
+                {
+                    _generation++;
+                    _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                }
+
+                _principalId = principalId;
+                _accessToken = accessToken;
+                _expiresAt = expiresAt;
+
+                if (!IsBearerTransport)
+                {
+                    if (setCookieRefresh.Present)
+                    {
+                        _refreshCookie = setCookieRefresh.Value;
+                    }
+                    else if (principalChanged)
+                    {
+                        _refreshCookie = null;
+                    }
+                }
             }
 
-            if (_generation != startGen)
+            if (IsBearerTransport)
             {
-                return;
+                if (!string.IsNullOrEmpty(refreshToken))
+                {
+                    await _storage.SetItemAsync(_storageKey, refreshToken, cancellationToken).ConfigureAwait(false);
+                }
+                else if (principalChanged)
+                {
+                    await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                }
             }
-
-            principalChanged = !string.IsNullOrEmpty(_principalId) &&
-                               !string.Equals(_principalId, principalId, StringComparison.Ordinal);
-            _principalId = principalId;
-            _accessToken = accessToken;
-            _expiresAt = expiresAt;
         }
-
-        if (IsBearerTransport)
+        finally
         {
-            if (!string.IsNullOrEmpty(refreshToken))
-            {
-                await _storage.SetItemAsync(_storageKey, refreshToken, cancellationToken).ConfigureAwait(false);
-            }
-            else if (principalChanged)
-            {
-                await _storage.RemoveItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            }
+            _lifecycleLock.Release();
         }
     }
 
-    private async Task<MintSessionResponse> MintFreshSessionAsync(CancellationToken cancellationToken)
+    private async Task<(MintSessionResponse Data, SetCookieRefreshUpdate SetCookieRefresh)> MintFreshSessionAsync(
+        CancellationToken cancellationToken)
     {
         if (!string.IsNullOrEmpty(_mintEndpoint))
         {
@@ -922,7 +1052,10 @@ public sealed class AnonSessionClient : IDisposable
                         throw new AnonSessionException(502, "invalid_response", "Invalid mintEndpoint JSON response");
                     }
 
-                    return parsed;
+                    var cookieUpdate = IsBearerTransport
+                        ? default
+                        : AnonHttpClient.ParseRefreshCookieUpdate(res.Headers, _timeProvider.GetUtcNow());
+                    return (parsed, cookieUpdate);
                 }
                 catch (JsonException ex)
                 {
@@ -954,7 +1087,10 @@ public sealed class AnonSessionClient : IDisposable
                     body,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            return result.Data;
+            var cookieUpdate = IsBearerTransport
+                ? default
+                : AnonHttpClient.ParseRefreshCookieUpdate(result.SetCookies, _timeProvider.GetUtcNow());
+            return (result.Data, cookieUpdate);
         }
         catch (AnonSessionException ex) when (AnonSessionPolicy.ShouldRetryWithPow(new AutoPowRetryContext
         {
@@ -983,7 +1119,10 @@ public sealed class AnonSessionClient : IDisposable
                     retryBody,
                     cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
-            return retryResult.Data;
+            var retryCookieUpdate = IsBearerTransport
+                ? default
+                : AnonHttpClient.ParseRefreshCookieUpdate(retryResult.SetCookies, _timeProvider.GetUtcNow());
+            return (retryResult.Data, retryCookieUpdate);
         }
     }
 
@@ -1007,7 +1146,7 @@ public sealed class AnonSessionClient : IDisposable
     }
 
     /// <summary>
-    /// Disposes internally created HTTP resources. Caller-provided <see cref="HttpClient"/> instances are never disposed.
+    /// Disposes internally created HTTP resources. Caller-provided <see cref="HttpMessageHandler"/> instances are never disposed.
     /// </summary>
     public void Dispose()
     {

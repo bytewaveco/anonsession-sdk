@@ -172,9 +172,13 @@ public sealed record JwksVerifierOptions
     public long? ClockToleranceSeconds { get; init; }
 
     /// <summary>
-    /// Optional caller-managed <see cref="HttpClient"/>. Never disposed by <see cref="JwksVerifier"/>.
+    /// Optional caller-managed <see cref="HttpMessageHandler"/> used to fetch the project JWKS document.
+    /// Never disposed by <see cref="JwksVerifier"/>.
+    /// Accepting <see cref="HttpMessageHandler"/> lets the verifier enforce verifiable cookie isolation
+    /// (<c>UseCookies = false</c>) and finite timeouts. Passing an <see cref="HttpClientHandler"/> or
+    /// <see cref="SocketsHttpHandler"/> with <c>UseCookies = true</c> throws <see cref="ArgumentException"/>.
     /// </summary>
-    public HttpClient? HttpClient { get; init; }
+    public HttpMessageHandler? HttpMessageHandler { get; init; }
 
     /// <summary>
     /// Optional custom signature verification callback.
@@ -243,8 +247,18 @@ public sealed class JwksVerifier : IDisposable
     /// </summary>
     /// <param name="options">JWKS endpoint, issuer/audience expectations, cache parameters, and optional verifier delegate.</param>
     public JwksVerifier(JwksVerifierOptions options)
-        : this(options, options?.HttpClient ?? AnonHttpClient.CreateDefaultHttpClient(persistCookies: false), ownsHttpClient: options?.HttpClient is null)
+        : this(
+            ValidateOptions(options),
+            AnonHttpClient.CreateIsolatedHttpClient(options.HttpMessageHandler),
+            ownsHttpClient: true)
     {
+    }
+
+    private static JwksVerifierOptions ValidateOptions(JwksVerifierOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.JwksUrl);
+        return options;
     }
 
     internal JwksVerifier(JwksVerifierOptions options, HttpClient httpClient, bool ownsHttpClient)
@@ -595,15 +609,8 @@ public sealed class JwksVerifier : IDisposable
             }
             else
             {
-                ownedTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                ownedTcs = CreateInflightRefreshLocked();
                 flight = ownedTcs.Task;
-                _inflightRefresh = flight;
-                // Prevent unobserved task exceptions if the initial waiter cancels early.
-                _ = flight.ContinueWith(
-                    static t => _ = t.Exception,
-                    CancellationToken.None,
-                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-                    TaskScheduler.Default);
             }
         }
 
@@ -613,6 +620,20 @@ public sealed class JwksVerifier : IDisposable
         }
 
         return flight.WaitAsync(cancellationToken);
+    }
+
+    private TaskCompletionSource CreateInflightRefreshLocked()
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var flight = tcs.Task;
+        _inflightRefresh = flight;
+        // Prevent unobserved task exceptions if the initial waiter cancels early.
+        _ = flight.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+        return tcs;
     }
 
     private async Task RunRefreshCoreAsync(TaskCompletionSource tcs)
@@ -722,30 +743,28 @@ public sealed class JwksVerifier : IDisposable
 
     private async Task<JwkKey?> GetKeyAsync(string kid, CancellationToken cancellationToken)
     {
-        bool hasKeys;
-        bool stale;
-        bool inFailureBackoff;
-        Task? flight;
+        bool needInitialOrStaleRefresh;
 
         lock (_sync)
         {
             var now = _timeProvider.GetUtcNow();
-            hasKeys = _cachedKeys.Count > 0;
+            var hasKeys = _cachedKeys.Count > 0;
             var age = _cachedAt == DateTimeOffset.MinValue ? TimeSpan.MaxValue : now - _cachedAt;
-            stale = _cachedAt == DateTimeOffset.MinValue || age > _cacheTtl;
-            inFailureBackoff = hasKeys &&
-                               age <= _maxStale &&
-                               _lastFailedRefreshAt != DateTimeOffset.MinValue &&
-                               (now - _lastFailedRefreshAt) < _failureBackoff;
-            flight = _inflightRefresh;
+            var stale = _cachedAt == DateTimeOffset.MinValue || age > _cacheTtl;
+            var inFailureBackoff = hasKeys &&
+                                   age <= _maxStale &&
+                                   _lastFailedRefreshAt != DateTimeOffset.MinValue &&
+                                   (now - _lastFailedRefreshAt) < _failureBackoff;
 
             if (hasKeys && (!stale || inFailureBackoff) && _cachedKeys.TryGetValue(kid, out var cachedHit))
             {
                 return cachedHit;
             }
+
+            needInitialOrStaleRefresh = (!hasKeys || stale) && !inFailureBackoff;
         }
 
-        if ((!hasKeys || stale) && !inFailureBackoff)
+        if (needInitialOrStaleRefresh)
         {
             try
             {
@@ -768,7 +787,13 @@ public sealed class JwksVerifier : IDisposable
             }
         }
 
-        Task? activeFlight;
+        // Atomically check cache, join an active inflight refresh, or reserve a forced kid-miss refresh
+        // (updating _lastForcedRefreshAt and _inflightRefresh in the same lock acquisition) while
+        // respecting both kidMissCooldown and failureBackoff.
+        Task? joinedFlight = null;
+        Task? forcedFlight = null;
+        TaskCompletionSource? ownedForcedTcs = null;
+
         lock (_sync)
         {
             if (_cachedKeys.TryGetValue(kid, out var afterRefresh))
@@ -776,48 +801,59 @@ public sealed class JwksVerifier : IDisposable
                 return afterRefresh;
             }
 
-            activeFlight = _inflightRefresh ?? flight;
+            if (_inflightRefresh is not null)
+            {
+                joinedFlight = _inflightRefresh;
+            }
+            else if (CanStartForcedKidMissRefreshLocked(out var now))
+            {
+                _lastForcedRefreshAt = now;
+                ownedForcedTcs = CreateInflightRefreshLocked();
+                forcedFlight = ownedForcedTcs.Task;
+            }
         }
 
-        // Join an active refresh before applying kid-miss cooldown so concurrent callers
-        // verifying a newly rotated key do not falsely receive unknown_kid.
-        if (activeFlight is not null)
+        if (joinedFlight is not null)
         {
             try
             {
-                await activeFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
+                await joinedFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                // Ignore refresh failure here and inspect cache / cooldown next.
+                // Ignore refresh failure here and inspect cache / backoff / cooldown next.
             }
 
             lock (_sync)
             {
-                if (_cachedKeys.TryGetValue(kid, out var afterFlight))
+                if (_cachedKeys.TryGetValue(kid, out var afterJoin))
                 {
-                    return afterFlight;
+                    return afterJoin;
+                }
+
+                if (_inflightRefresh is not null)
+                {
+                    forcedFlight = _inflightRefresh;
+                }
+                else if (CanStartForcedKidMissRefreshLocked(out var now))
+                {
+                    _lastForcedRefreshAt = now;
+                    ownedForcedTcs = CreateInflightRefreshLocked();
+                    forcedFlight = ownedForcedTcs.Task;
                 }
             }
         }
 
-        bool canForce;
-        lock (_sync)
+        if (ownedForcedTcs is not null)
         {
-            var now = _timeProvider.GetUtcNow();
-            canForce = _lastForcedRefreshAt == DateTimeOffset.MinValue ||
-                       (now - _lastForcedRefreshAt) >= _kidMissCooldown;
-            if (canForce)
-            {
-                _lastForcedRefreshAt = now;
-            }
+            _ = RunRefreshCoreAsync(ownedForcedTcs);
         }
 
-        if (canForce)
+        if (forcedFlight is not null)
         {
             try
             {
-                await RefreshKeysAsync(cancellationToken).ConfigureAwait(false);
+                await forcedFlight.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -834,6 +870,24 @@ public sealed class JwksVerifier : IDisposable
         }
 
         return null;
+    }
+
+    private bool CanStartForcedKidMissRefreshLocked(out DateTimeOffset now)
+    {
+        now = _timeProvider.GetUtcNow();
+        var hasEligibleStaleKeys = _cachedKeys.Count > 0 &&
+                                   _cachedAt != DateTimeOffset.MinValue &&
+                                   (now - _cachedAt) <= _maxStale;
+        var inFailureBackoff = hasEligibleStaleKeys &&
+                               _lastFailedRefreshAt != DateTimeOffset.MinValue &&
+                               (now - _lastFailedRefreshAt) < _failureBackoff;
+        if (inFailureBackoff)
+        {
+            return false;
+        }
+
+        return _lastForcedRefreshAt == DateTimeOffset.MinValue ||
+               (now - _lastForcedRefreshAt) >= _kidMissCooldown;
     }
 
     /// <summary>
@@ -1151,7 +1205,7 @@ public sealed class JwksVerifier : IDisposable
     }
 
     /// <summary>
-    /// Disposes the underlying <see cref="HttpClient"/> only if it was created internally by this instance.
+    /// Disposes internally created HTTP resources. Caller-provided <see cref="HttpMessageHandler"/> instances are never disposed.
     /// </summary>
     public void Dispose()
     {

@@ -39,7 +39,7 @@ void main() {
     });
 
     test(
-        'cookie-mode client isolates as_refresh per client and clears on Max-Age=0',
+        'parses only as_refresh from Set-Cookie without auto-persisting and supports explicit commit',
         () async {
       final seenByRequest = <String?>[];
       var call = 0;
@@ -51,7 +51,8 @@ void main() {
             '{"ok":true}',
             200,
             headers: <String, String>{
-              'set-cookie': 'as_refresh=tok_a; HttpOnly; Secure; Path=/',
+              'set-cookie':
+                  'other=ignore; Path=/, as_refresh=tok_a; HttpOnly; Secure; Path=/',
             },
           );
         }
@@ -86,16 +87,29 @@ void main() {
         persistCookies: true,
       );
 
-      await clientA.requestJson('POST', '/v1/sessions');
+      final resA = await clientA.requestJson('POST', '/v1/sessions');
+      expect(resA.refreshCookie, 'tok_a');
+      expect(resA.refreshCookieUpdate.kind, RefreshCookieUpdateKind.set);
+      // requestJson must NOT auto-persist before caller generation check!
+      expect(clientA.refreshCookie, isNull);
+      expect(clientB.refreshCookie, isNull);
+
+      clientA.applyRefreshCookieUpdate(resA.refreshCookieUpdate);
       expect(clientA.refreshCookie, 'tok_a');
       expect(clientB.refreshCookie, isNull);
 
-      await clientB.requestJson('POST', '/v1/sessions');
+      final resB = await clientB.requestJson('POST', '/v1/sessions');
+      expect(resB.refreshCookie, 'tok_b');
+      clientB.applyRefreshCookieUpdate(resB.refreshCookieUpdate);
       expect(clientB.refreshCookie, 'tok_b');
       expect(clientA.refreshCookie, 'tok_a');
 
-      await clientA.requestJson('POST', '/v1/sessions/refresh');
+      final resClear =
+          await clientA.requestJson('POST', '/v1/sessions/refresh');
       expect(seenByRequest[2], 'as_refresh=tok_a');
+      expect(
+          resClear.refreshCookieUpdate.kind, RefreshCookieUpdateKind.cleared);
+      clientA.applyRefreshCookieUpdate(resClear.refreshCookieUpdate);
       expect(clientA.refreshCookie, isNull);
     });
 

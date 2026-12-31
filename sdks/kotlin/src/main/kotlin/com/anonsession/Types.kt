@@ -1,8 +1,18 @@
 package com.anonsession
 
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.descriptors.SerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /**
  * Signing algorithm supported by AnonSession JWKS verification and key rotation.
@@ -210,11 +220,45 @@ public data class PowChallengeResponse(
 )
 
 /**
+ * Serializer for RFC 7519 JWT `aud` claims that accepts either a single JSON string or a JSON
+ * array of strings and normalizes both to `List<String>`.
+ */
+public object JwtAudienceSerializer : KSerializer<List<String>> {
+    private val delegate: KSerializer<List<String>> = ListSerializer(String.serializer())
+
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun serialize(encoder: Encoder, value: List<String>) {
+        delegate.serialize(encoder, value)
+    }
+
+    override fun deserialize(decoder: Decoder): List<String> {
+        val jsonDecoder = decoder as? JsonDecoder ?: return delegate.deserialize(decoder)
+        return when (val element = jsonDecoder.decodeJsonElement()) {
+            is JsonPrimitive -> {
+                if (!element.isString) {
+                    throw SerializationException("JWT aud claim must be a string or string array")
+                }
+                listOf(element.content)
+            }
+            is JsonArray -> element.map { item ->
+                val prim = item as? JsonPrimitive
+                if (prim == null || !prim.isString) {
+                    throw SerializationException("JWT aud array elements must be strings")
+                }
+                prim.content
+            }
+            else -> throw SerializationException("JWT aud claim must be a string or string array")
+        }
+    }
+}
+
+/**
  * Signed claims embedded inside an AnonSession anonymous access JWT.
  *
  * @property iss Project issuer URL (`https://<host>/v1/projects/<project_id>`).
  * @property sub Stable canonical principal identifier (`prn_...`).
- * @property aud Target project identifier (`prj_...`).
+ * @property aud Target project identifier(s) (`prj_...`), normalized from either a JSON string or string array.
  * @property iat Issued-at Unix timestamp in seconds.
  * @property exp Expiration Unix timestamp in seconds.
  * @property jti Unique JWT identifier (`tok_...`).
@@ -226,7 +270,8 @@ public data class PowChallengeResponse(
 public data class AnonJwtClaims(
     val iss: String,
     val sub: String,
-    val aud: String,
+    @Serializable(with = JwtAudienceSerializer::class)
+    val aud: List<String>,
     val iat: Long,
     val exp: Long,
     val jti: String,

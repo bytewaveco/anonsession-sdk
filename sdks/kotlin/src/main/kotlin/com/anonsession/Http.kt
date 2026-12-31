@@ -8,8 +8,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.net.CookieManager
-import java.net.CookiePolicy
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -67,22 +65,18 @@ internal suspend fun <T> CompletableFuture<T>.awaitCancellable(): T =
         }
     }
 
-internal fun buildDefaultHttpClient(persistCookies: Boolean): HttpClient {
-    val builder = HttpClient.newBuilder()
+internal fun buildDefaultHttpClient(): HttpClient =
+    HttpClient.newBuilder()
         .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
         .followRedirects(HttpClient.Redirect.NORMAL)
-    if (persistCookies) {
-        builder.cookieHandler(CookieManager(null, CookiePolicy.ACCEPT_ALL))
-    }
-    return builder.build()
-}
+        .build()
 
 internal fun validateIsolatedHttpClient(httpClient: HttpClient?): HttpClient {
     if (httpClient == null) {
-        return buildDefaultHttpClient(persistCookies = false)
+        return buildDefaultHttpClient()
     }
     require(httpClient.cookieHandler().isEmpty) {
-        "Server, JWKS, and bearer HTTP clients must not attach a CookieHandler to prevent cross-visitor cookie leakage"
+        "AnonSession HTTP clients must not attach a CookieHandler to prevent unguarded or cross-visitor cookie leakage"
     }
     return httpClient
 }
@@ -108,16 +102,13 @@ public class AnonHttpClient(
     baseUrl: String = DEFAULT_ANONSESSION_BASE_URL,
     private val apiKey: String,
     httpClient: HttpClient? = null,
+    @Suppress("UNUSED_PARAMETER")
     persistCookies: Boolean = false,
     private val requestTimeout: Duration = DEFAULT_REQUEST_TIMEOUT,
 ) {
     public val baseUrl: String = baseUrl.trimEnd('/')
 
-    public val rawClient: HttpClient = if (persistCookies) {
-        httpClient ?: buildDefaultHttpClient(persistCookies = true)
-    } else {
-        validateIsolatedHttpClient(httpClient)
-    }
+    public val rawClient: HttpClient = validateIsolatedHttpClient(httpClient)
 
     /**
      * Sends an authenticated JSON HTTP request to the AnonSession API.
@@ -298,6 +289,43 @@ public fun extractCookieFromHeaders(
     headers: Map<String, String>,
     name: String = "as_refresh",
 ): String? = extractCookieFromHeaders(toMultiValueHeaders(headers), name)
+
+internal fun extractSetCookieValue(
+    headers: Map<String, List<String>>?,
+    name: String = "as_refresh",
+): String? {
+    if (headers == null) return null
+    val targetName = name.ifEmpty { "as_refresh" }
+    var matched: String? = null
+    for ((k, values) in headers) {
+        if (!k.equals("Set-Cookie", ignoreCase = true)) continue
+        for (raw in values) {
+            if (raw.isBlank()) continue
+            val parts = raw.split(';')
+            if (parts.isEmpty()) continue
+            val nameVal = parts[0].trim()
+            val eq = nameVal.indexOf('=')
+            if (eq <= 0) continue
+            val cookieName = nameVal.substring(0, eq).trim()
+            if (cookieName != targetName) continue
+            val cookieVal = nameVal.substring(eq + 1).trim()
+            var expired = cookieVal.isEmpty()
+            if (!expired) {
+                for (i in 1 until parts.size) {
+                    val attr = parts[i].trim()
+                    if (attr.length > 8 && attr.regionMatches(0, "max-age=", 0, 8, ignoreCase = true)) {
+                        val maxAge = attr.substring(8).trim().toLongOrNull()
+                        if (maxAge != null && maxAge <= 0L) {
+                            expired = true
+                        }
+                    }
+                }
+            }
+            matched = if (expired) "" else cookieVal
+        }
+    }
+    return matched
+}
 
 /**
  * Extracts a Bearer token from the `Authorization` header of incoming multi-value HTTP headers.

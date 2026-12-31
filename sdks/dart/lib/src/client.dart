@@ -134,6 +134,8 @@ final class AnonSessionClient {
   int _generation = 0;
   final Map<String, int> _handoffGenerations = <String, int>{};
   Future<ActiveAnonSession>? _inflightSession;
+  String? _refreshCookie;
+  Future<void> _storageChain = Future<void>.value();
 
   /// Creates a configured [AnonSessionClient].
   AnonSessionClient({
@@ -177,6 +179,47 @@ final class AnonSessionClient {
     _http.close();
   }
 
+  Future<T> _withStorageLock<T>(FutureOr<T> Function() operation) {
+    final prev = _storageChain;
+    final nextDone = Completer<void>();
+    _storageChain = nextDone.future;
+
+    return prev.then((_) async {
+      try {
+        return await operation();
+      } finally {
+        nextDone.complete();
+      }
+    });
+  }
+
+  Map<String, String>? _cookieHeaders({String? overrideCookie}) {
+    if (transport != SessionTransport.cookie) {
+      return null;
+    }
+    final cookie = overrideCookie ?? _refreshCookie;
+    if (cookie == null || cookie.isEmpty) {
+      return null;
+    }
+    return <String, String>{'cookie': 'as_refresh=$cookie'};
+  }
+
+  void _applyRefreshCookieUpdate(
+    RefreshCookieUpdate update, {
+    required bool principalChanged,
+  }) {
+    switch (update.kind) {
+      case RefreshCookieUpdateKind.set:
+        _refreshCookie = update.value;
+      case RefreshCookieUpdateKind.cleared:
+        _refreshCookie = null;
+      case RefreshCookieUpdateKind.unchanged:
+        if (principalChanged) {
+          _refreshCookie = null;
+        }
+    }
+  }
+
   /// Clears all local in-memory and persisted credentials (including terminal
   /// claimed state) so a fresh anonymous session may be started explicitly.
   Future<void> reset() async {
@@ -188,11 +231,11 @@ final class AnonSessionClient {
     _claimed = false;
     _claimOutcome = null;
     _inflightSession = null;
+    _refreshCookie = null;
+    _http.clearCookies();
 
     if (transport == SessionTransport.bearer) {
-      await _storage.removeItem(storageKey);
-    } else {
-      _http.clearCookies();
+      await _withStorageLock(() => _storage.removeItem(storageKey));
     }
   }
 
@@ -205,22 +248,25 @@ final class AnonSessionClient {
 
   /// Loads an externally minted or refreshed session into this client.
   ///
-  /// When switching to a different [principalId] without providing a
-  /// [refreshToken] in bearer mode, any previously stored refresh token is
-  /// removed so the old principal cannot overwrite the new one.
+  /// Always increments the session generation, clears pending handoff
+  /// bindings, and detaches any in-flight acquisition. In bearer mode, when
+  /// [refreshToken] is `null` or empty, any stored refresh token is removed
+  /// unless the client already holds that exact same non-empty [principalId]
+  /// in memory.
   Future<void> hydrate({
     required String principalId,
     required String accessToken,
     String? refreshToken,
     required int expiresAt,
   }) async {
-    final principalChanged =
-        _principalId != null && _principalId != principalId;
+    final samePrincipal = !_claimed &&
+        _principalId != null &&
+        _principalId!.isNotEmpty &&
+        _principalId == principalId;
     _generation++;
+    final myGen = _generation;
+    _handoffGenerations.clear();
     _inflightSession = null;
-    if (principalChanged || _claimed) {
-      _handoffGenerations.clear();
-    }
     _principalId = principalId;
     _accessToken = accessToken;
     _expiresAt = expiresAt;
@@ -229,10 +275,17 @@ final class AnonSessionClient {
 
     if (transport == SessionTransport.bearer) {
       if (refreshToken != null && refreshToken.isNotEmpty) {
-        await _storage.setItem(storageKey, refreshToken);
-      } else if (principalChanged) {
-        await _storage.removeItem(storageKey);
+        await _withStorageLock(() async {
+          if (_generation == myGen) {
+            await _storage.setItem(storageKey, refreshToken);
+          }
+        });
+      } else if (!samePrincipal) {
+        await _withStorageLock(() => _storage.removeItem(storageKey));
       }
+    } else if (!samePrincipal) {
+      _refreshCookie = null;
+      _http.clearCookies();
     }
   }
 
@@ -241,92 +294,128 @@ final class AnonSessionClient {
     required String principalId,
     required String accessToken,
     required String? refreshToken,
+    required RefreshCookieUpdate refreshCookieUpdate,
     required int expiresAt,
-  }) async {
-    if (_claimed) {
-      throw const AnonSessionException(
-        409,
-        'session_already_claimed',
-        'Anonymous session has already been claimed; authenticate with your '
-            'full account provider or call reset()',
-      );
-    }
-    if (_generation != startGen) {
-      return;
-    }
-
-    final principalChanged =
-        _principalId != null && _principalId != principalId;
-    _principalId = principalId;
-    _accessToken = accessToken;
-    _expiresAt = expiresAt;
-
-    if (transport == SessionTransport.bearer) {
-      if (refreshToken != null && refreshToken.isNotEmpty) {
-        await _storage.setItem(storageKey, refreshToken);
-      } else if (principalChanged) {
-        await _storage.removeItem(storageKey);
+  }) {
+    return _withStorageLock(() async {
+      if (_claimed) {
+        throw const AnonSessionException(
+          409,
+          'session_already_claimed',
+          'Anonymous session has already been claimed; authenticate with your '
+              'full account provider or call reset()',
+        );
       }
-    }
+      if (_generation != startGen) {
+        return;
+      }
+
+      final principalChanged = _principalId != null &&
+          _principalId!.isNotEmpty &&
+          _principalId != principalId;
+      if (principalChanged) {
+        _generation++;
+        _handoffGenerations.clear();
+      }
+      _principalId = principalId;
+      _accessToken = accessToken;
+      _expiresAt = expiresAt;
+
+      if (transport == SessionTransport.bearer) {
+        if (refreshToken != null && refreshToken.isNotEmpty) {
+          await _storage.setItem(storageKey, refreshToken);
+        } else if (principalChanged) {
+          await _storage.removeItem(storageKey);
+        }
+      } else {
+        _applyRefreshCookieUpdate(
+          refreshCookieUpdate,
+          principalChanged: principalChanged,
+        );
+      }
+    });
   }
 
-  Future<MintSessionResponse> _mintFreshSession() async {
+  Future<
+      ({
+        MintSessionResponse session,
+        RefreshCookieUpdate refreshCookieUpdate,
+      })> _mintViaEndpoint(String endpoint) async {
+    final req = http.Request('POST', Uri.parse(endpoint))
+      ..headers['content-type'] = 'application/json'
+      ..body = jsonEncode(<String, Object?>{
+        'transport': transport.wireValue,
+      });
+
+    final cookieHeaders = _cookieHeaders();
+    if (cookieHeaders != null) {
+      req.headers.addAll(cookieHeaders);
+    }
+
+    final http.Response response;
+    try {
+      final streamed = await _http.rawClient.send(req).timeout(_http.timeout);
+      response =
+          await http.Response.fromStream(streamed).timeout(_http.timeout);
+    } on TimeoutException catch (err) {
+      throw AnonSessionException(
+        504,
+        'request_timeout',
+        'mintEndpoint timed out: ${err.message ?? _http.timeout}',
+      );
+    } catch (err) {
+      throw AnonSessionException(
+        503,
+        'network_error',
+        'mintEndpoint failed: $err',
+      );
+    }
+
+    final setCookies = extractSetCookieHeaders(response);
+    final refreshCookieUpdate = parseRefreshCookieUpdate(setCookies);
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      final msg = response.body.isNotEmpty
+          ? response.body
+          : 'mintEndpoint failed (${response.statusCode})';
+      throw AnonSessionException(
+        response.statusCode,
+        'mint_endpoint_${response.statusCode}',
+        msg,
+      );
+    }
+
+    final Object? decoded;
+    try {
+      decoded = jsonDecode(response.body);
+    } catch (err) {
+      throw AnonSessionException(
+        502,
+        'invalid_response',
+        'Invalid mintEndpoint JSON: $err',
+      );
+    }
+    if (decoded is! Map<String, Object?>) {
+      throw const AnonSessionException(
+        502,
+        'invalid_response',
+        'mintEndpoint response must be a JSON object',
+      );
+    }
+    return (
+      session: MintSessionResponse.fromJson(decoded),
+      refreshCookieUpdate: refreshCookieUpdate,
+    );
+  }
+
+  Future<
+      ({
+        MintSessionResponse session,
+        RefreshCookieUpdate refreshCookieUpdate,
+      })> _mintFreshSession() async {
     final endpoint = mintEndpoint;
     if (endpoint != null && endpoint.isNotEmpty) {
-      final req = http.Request('POST', Uri.parse(endpoint))
-        ..headers['content-type'] = 'application/json'
-        ..body = jsonEncode(<String, Object?>{
-          'transport': transport.wireValue,
-        });
-
-      final http.Response response;
-      try {
-        final streamed = await _http.rawClient.send(req).timeout(_http.timeout);
-        response =
-            await http.Response.fromStream(streamed).timeout(_http.timeout);
-      } on TimeoutException catch (err) {
-        throw AnonSessionException(
-          504,
-          'request_timeout',
-          'mintEndpoint timed out: ${err.message ?? _http.timeout}',
-        );
-      } catch (err) {
-        throw AnonSessionException(
-          503,
-          'network_error',
-          'mintEndpoint failed: $err',
-        );
-      }
-
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        final msg = response.body.isNotEmpty
-            ? response.body
-            : 'mintEndpoint failed (${response.statusCode})';
-        throw AnonSessionException(
-          response.statusCode,
-          'mint_endpoint_${response.statusCode}',
-          msg,
-        );
-      }
-
-      final Object? decoded;
-      try {
-        decoded = jsonDecode(response.body);
-      } catch (err) {
-        throw AnonSessionException(
-          502,
-          'invalid_response',
-          'Invalid mintEndpoint JSON: $err',
-        );
-      }
-      if (decoded is! Map<String, Object?>) {
-        throw const AnonSessionException(
-          502,
-          'invalid_response',
-          'mintEndpoint response must be a JSON object',
-        );
-      }
-      return MintSessionResponse.fromJson(decoded);
+      return _mintViaEndpoint(endpoint);
     }
 
     final turnstileToken =
@@ -338,8 +427,16 @@ final class AnonSessionClient {
     };
 
     try {
-      final res = await _http.requestJson('POST', '/v1/sessions', body: body);
-      return MintSessionResponse.fromJson(res.requireObject());
+      final res = await _http.requestJson(
+        'POST',
+        '/v1/sessions',
+        body: body,
+        extraHeaders: _cookieHeaders(),
+      );
+      return (
+        session: MintSessionResponse.fromJson(res.requireObject()),
+        refreshCookieUpdate: res.refreshCookieUpdate,
+      );
     } on AnonSessionException catch (err) {
       if (AnonSessionPolicy.shouldRetryWithPow(
         AutoPowRetryContext(
@@ -359,8 +456,12 @@ final class AnonSessionClient {
             'pow_challenge': pow.challenge,
             'pow_nonce': nonce,
           },
+          extraHeaders: _cookieHeaders(),
         );
-        return MintSessionResponse.fromJson(retryRes.requireObject());
+        return (
+          session: MintSessionResponse.fromJson(retryRes.requireObject()),
+          refreshCookieUpdate: retryRes.refreshCookieUpdate,
+        );
       }
       rethrow;
     }
@@ -421,7 +522,7 @@ final class AnonSessionClient {
 
   Future<ActiveAnonSession> _acquireSession(int startGen) async {
     final storedRefresh = transport == SessionTransport.bearer
-        ? await _storage.getItem(storageKey)
+        ? await _withStorageLock(() => _storage.getItem(storageKey))
         : null;
 
     if (transport == SessionTransport.cookie ||
@@ -452,8 +553,13 @@ final class AnonSessionClient {
           rethrow;
         }
         if (transport == SessionTransport.bearer) {
-          await _storage.removeItem(storageKey);
+          await _withStorageLock(() async {
+            if (_generation == startGen) {
+              await _storage.removeItem(storageKey);
+            }
+          });
         } else {
+          _refreshCookie = null;
           _http.clearCookies();
         }
       }
@@ -462,15 +568,16 @@ final class AnonSessionClient {
     final minted = await _mintFreshSession();
     await _commitIfCurrent(
       startGen,
-      principalId: minted.principalId,
-      accessToken: minted.accessToken,
-      refreshToken: minted.refreshToken,
-      expiresAt: minted.expiresAt,
+      principalId: minted.session.principalId,
+      accessToken: minted.session.accessToken,
+      refreshToken: minted.session.refreshToken,
+      refreshCookieUpdate: minted.refreshCookieUpdate,
+      expiresAt: minted.session.expiresAt,
     );
     return ActiveAnonSession(
-      principalId: minted.principalId,
-      accessToken: minted.accessToken,
-      expiresAt: minted.expiresAt,
+      principalId: minted.session.principalId,
+      accessToken: minted.session.accessToken,
+      expiresAt: minted.session.expiresAt,
     );
   }
 
@@ -498,7 +605,7 @@ final class AnonSessionClient {
   Future<RefreshSessionResponse> _refreshForGeneration(int startGen) async {
     final body = <String, Object?>{'transport': transport.wireValue};
     if (transport == SessionTransport.bearer) {
-      final rt = await _storage.getItem(storageKey);
+      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
       if (rt != null && rt.isNotEmpty) {
         body['refresh_token'] = rt;
       }
@@ -508,6 +615,7 @@ final class AnonSessionClient {
       'POST',
       '/v1/sessions/refresh',
       body: body,
+      extraHeaders: _cookieHeaders(),
     );
     final refreshed = RefreshSessionResponse.fromJson(res.requireObject());
     await _commitIfCurrent(
@@ -515,6 +623,7 @@ final class AnonSessionClient {
       principalId: refreshed.principalId,
       accessToken: refreshed.accessToken,
       refreshToken: refreshed.refreshToken,
+      refreshCookieUpdate: res.refreshCookieUpdate,
       expiresAt: refreshed.expiresAt,
     );
     return refreshed;
@@ -525,24 +634,35 @@ final class AnonSessionClient {
   Future<void> revoke() async {
     final body = <String, Object?>{};
     if (transport == SessionTransport.bearer) {
-      final rt = await _storage.getItem(storageKey);
+      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
       if (rt != null && rt.isNotEmpty) {
         body['refresh_token'] = rt;
       }
     }
+    final revokeCookieHeaders = _cookieHeaders();
+
+    _generation++;
+    _handoffGenerations.clear();
+    _inflightSession = null;
 
     try {
-      await _http.requestJson('POST', '/v1/sessions/revoke', body: body);
+      await _http.requestJson(
+        'POST',
+        '/v1/sessions/revoke',
+        body: body,
+        extraHeaders: revokeCookieHeaders,
+      );
     } finally {
       _generation++;
       _handoffGenerations.clear();
+      _inflightSession = null;
       _principalId = null;
       _accessToken = null;
       _expiresAt = 0;
+      _refreshCookie = null;
+      _http.clearCookies();
       if (transport == SessionTransport.bearer) {
-        await _storage.removeItem(storageKey);
-      } else {
-        _http.clearCookies();
+        await _withStorageLock(() => _storage.removeItem(storageKey));
       }
     }
   }
@@ -553,13 +673,17 @@ final class AnonSessionClient {
     await ensureSession();
     final body = <String, Object?>{};
     if (transport == SessionTransport.bearer) {
-      final rt = await _storage.getItem(storageKey);
+      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
       if (rt != null && rt.isNotEmpty) {
         body['refresh_token'] = rt;
       }
     }
-    final res =
-        await _http.requestJson('POST', '/v1/claims/redirect', body: body);
+    final res = await _http.requestJson(
+      'POST',
+      '/v1/claims/redirect',
+      body: body,
+      extraHeaders: _cookieHeaders(),
+    );
     return RedirectClaimStarted.fromJson(res.requireObject());
   }
 
@@ -579,14 +703,18 @@ final class AnonSessionClient {
 
     final body = <String, Object?>{'code_challenge': pkce.challengeHex};
     if (transport == SessionTransport.bearer) {
-      final rt = await _storage.getItem(storageKey);
+      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
       if (rt != null && rt.isNotEmpty) {
         body['refresh_token'] = rt;
       }
     }
 
-    final res =
-        await _http.requestJson('POST', '/v1/claims/handoff', body: body);
+    final res = await _http.requestJson(
+      'POST',
+      '/v1/claims/handoff',
+      body: body,
+      extraHeaders: _cookieHeaders(),
+    );
     final started = HandoffClaimStarted.fromJson(res.requireObject());
 
     if (_generation == startGen) {
@@ -623,16 +751,17 @@ final class AnonSessionClient {
       if (expectedGen != null && _generation == expectedGen) {
         _generation++;
         _handoffGenerations.clear();
+        _inflightSession = null;
         _principalId = polled.claim!.principalId;
         _accessToken = null;
         _expiresAt = 0;
         _claimed = true;
         _claimOutcome = polled.claim;
+        _refreshCookie = null;
+        _http.clearCookies();
 
         if (transport == SessionTransport.bearer) {
-          await _storage.removeItem(storageKey);
-        } else {
-          _http.clearCookies();
+          await _withStorageLock(() => _storage.removeItem(storageKey));
         }
       }
     }

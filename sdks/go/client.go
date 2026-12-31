@@ -81,8 +81,8 @@ type ClientOptions struct {
 	// and returns a MintSessionResponse JSON body.
 	MintEndpoint string
 	// HTTPClient is an optional custom *http.Client.
-	// When nil, TransportCookie creates a per-client cookie jar and finite timeouts;
-	// TransportBearer creates an isolated client without a cookie jar and with finite timeouts.
+	// Any CookieJar on HTTPClient is ignored (cloned with Jar: nil) so cookie-mode clients maintain
+	// strictly isolated per-client as_refresh cookie state without mutating caller HTTP clients.
 	HTTPClient *http.Client
 }
 
@@ -143,6 +143,7 @@ type AnonSessionClient struct {
 	generation         uint64
 	handoffGenerations map[string]uint64
 	inflight           *inflightSession
+	refreshCookie      string
 }
 
 // NewClient creates a configured AnonSessionClient.
@@ -202,10 +203,12 @@ func (c *AnonSessionClient) ClaimOutcome() *ClaimOutcome {
 	return &cp
 }
 
-// Reset clears all local in-memory and persisted credentials (including terminal claimed state)
-// so a fresh anonymous session may be started explicitly.
+// Reset clears all local in-memory and persisted credentials (including terminal claimed state
+// and isolated cookie-mode as_refresh state) so a fresh anonymous session may be started explicitly.
 func (c *AnonSessionClient) Reset() {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	c.generation++
 	c.handoffGenerations = make(map[string]uint64)
 	c.principalID = ""
@@ -214,8 +217,7 @@ func (c *AnonSessionClient) Reset() {
 	c.claimed = false
 	c.claimOutcome = nil
 	c.inflight = nil
-	c.mu.Unlock()
-
+	c.refreshCookie = ""
 	if c.transport == TransportBearer {
 		c.storage.RemoveItem(c.storageKey)
 	}
@@ -232,39 +234,55 @@ func (c *AnonSessionClient) RequestPowChallenge(ctx context.Context) (*PowChalle
 
 // Hydrate loads an externally minted or refreshed session into the client.
 //
-// When switching to a different principalID with an empty refreshToken in bearer mode,
-// any previously stored refresh token is removed so the old principal cannot overwrite the new one.
+// Always increments the session generation counter, clears pending handoff bindings, and detaches
+// any in-flight acquisition so older requests cannot overwrite the hydrated session.
+// When refreshToken is empty in bearer mode, any stored refresh token is removed unless the client
+// already holds that exact same non-empty principalID in memory.
 func (c *AnonSessionClient) Hydrate(principalID, accessToken, refreshToken string, expiresAt int64) {
 	c.mu.Lock()
-	principalChanged := c.principalID != "" && c.principalID != principalID
-	if principalChanged || c.claimed {
-		c.generation++
-		c.handoffGenerations = make(map[string]uint64)
-	}
+	defer c.mu.Unlock()
+
+	samePrincipal := c.principalID != "" && c.principalID == principalID
+	c.generation++
+	c.handoffGenerations = make(map[string]uint64)
+	c.inflight = nil
 	c.principalID = principalID
 	c.accessToken = accessToken
 	c.expiresAt = expiresAt
 	c.claimed = false
 	c.claimOutcome = nil
-	c.mu.Unlock()
 
 	if c.transport == TransportBearer {
 		if refreshToken != "" {
 			c.storage.SetItem(c.storageKey, refreshToken)
-		} else if principalChanged {
+		} else if !samePrincipal {
 			c.storage.RemoveItem(c.storageKey)
 		}
+	} else if !samePrincipal {
+		c.refreshCookie = ""
 	}
+}
+
+func (c *AnonSessionClient) cookieHeadersLocked() http.Header {
+	if c.transport != TransportCookie || c.refreshCookie == "" {
+		return nil
+	}
+	h := make(http.Header, 1)
+	h.Set("Cookie", "as_refresh="+c.refreshCookie)
+	return h
 }
 
 func (c *AnonSessionClient) commitIfCurrent(
 	startGen uint64,
 	principalID, accessToken, refreshToken string,
 	expiresAt int64,
+	refreshCookie string,
+	hasRefreshCookie bool,
 ) error {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.claimed {
-		c.mu.Unlock()
 		return NewError(
 			409,
 			"session_already_claimed",
@@ -272,14 +290,16 @@ func (c *AnonSessionClient) commitIfCurrent(
 		)
 	}
 	if c.generation != startGen {
-		c.mu.Unlock()
 		return nil
 	}
 	principalChanged := c.principalID != "" && c.principalID != principalID
+	if principalChanged {
+		c.generation++
+		c.handoffGenerations = make(map[string]uint64)
+	}
 	c.principalID = principalID
 	c.accessToken = accessToken
 	c.expiresAt = expiresAt
-	c.mu.Unlock()
 
 	if c.transport == TransportBearer {
 		if refreshToken != "" {
@@ -287,21 +307,27 @@ func (c *AnonSessionClient) commitIfCurrent(
 		} else if principalChanged {
 			c.storage.RemoveItem(c.storageKey)
 		}
+	} else if c.transport == TransportCookie {
+		if hasRefreshCookie {
+			c.refreshCookie = refreshCookie
+		} else if principalChanged {
+			c.refreshCookie = ""
+		}
 	}
 	return nil
 }
 
-func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionResponse, error) {
+func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionResponse, string, bool, error) {
 	if c.mintEndpoint != "" {
 		payload, _ := json.Marshal(map[string]any{"transport": c.transport})
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.mintEndpoint, bytes.NewReader(payload))
 		if err != nil {
-			return nil, NewError(400, "invalid_request", fmt.Sprintf("Invalid mintEndpoint: %v", err))
+			return nil, "", false, NewError(400, "invalid_request", fmt.Sprintf("Invalid mintEndpoint: %v", err))
 		}
 		req.Header.Set("Content-Type", "application/json")
 		res, err := c.http.RawClient().Do(req)
 		if err != nil {
-			return nil, NewError(503, "network_error", fmt.Sprintf("mintEndpoint failed: %v", err))
+			return nil, "", false, NewError(503, "network_error", fmt.Sprintf("mintEndpoint failed: %v", err))
 		}
 		defer res.Body.Close()
 		raw, _ := io.ReadAll(res.Body)
@@ -310,20 +336,21 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 			if msg == "" {
 				msg = fmt.Sprintf("mintEndpoint failed (%d)", res.StatusCode)
 			}
-			return nil, NewError(res.StatusCode, fmt.Sprintf("mint_endpoint_%d", res.StatusCode), msg)
+			return nil, "", false, NewError(res.StatusCode, fmt.Sprintf("mint_endpoint_%d", res.StatusCode), msg)
 		}
 		var out MintSessionResponse
 		if err := json.Unmarshal(raw, &out); err != nil {
-			return nil, NewError(502, "invalid_response", fmt.Sprintf("Invalid mintEndpoint JSON: %v", err))
+			return nil, "", false, NewError(502, "invalid_response", fmt.Sprintf("Invalid mintEndpoint JSON: %v", err))
 		}
-		return &out, nil
+		cookieVal, hasCookie := parseRefreshCookieFromSetCookie(res.Header)
+		return &out, cookieVal, hasCookie, nil
 	}
 
 	var turnstileToken string
 	if c.getTurnstileToken != nil {
 		tok, err := c.getTurnstileToken(ctx)
 		if err != nil {
-			return nil, err
+			return nil, "", false, err
 		}
 		turnstileToken = tok
 	}
@@ -334,9 +361,10 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 	}
 
 	var out MintSessionResponse
-	_, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions", body, &out, nil)
+	headers, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions", body, &out, nil)
 	if err == nil {
-		return &out, nil
+		cookieVal, hasCookie := parseRefreshCookieFromSetCookie(headers)
+		return &out, cookieVal, hasCookie, nil
 	}
 
 	var apiErr *AnonSessionError
@@ -348,11 +376,11 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 	}) {
 		pow, err := c.RequestPowChallenge(ctx)
 		if err != nil {
-			return nil, err
+			return nil, "", false, err
 		}
 		nonce, err := SolvePowChallenge(ctx, pow.Challenge, pow.Difficulty)
 		if err != nil {
-			return nil, err
+			return nil, "", false, err
 		}
 		retryBody := map[string]any{
 			"transport":     c.transport,
@@ -360,13 +388,15 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 			"pow_nonce":     nonce,
 		}
 		var retryOut MintSessionResponse
-		if _, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions", retryBody, &retryOut, nil); err != nil {
-			return nil, err
+		retryHeaders, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions", retryBody, &retryOut, nil)
+		if err != nil {
+			return nil, "", false, err
 		}
-		return &retryOut, nil
+		cookieVal, hasCookie := parseRefreshCookieFromSetCookie(retryHeaders)
+		return &retryOut, cookieVal, hasCookie, nil
 	}
 
-	return nil, err
+	return nil, "", false, err
 }
 
 // EnsureSession ensures an active anonymous session exists, coalescing concurrent calls and
@@ -427,7 +457,9 @@ func (c *AnonSessionClient) EnsureSession(ctx context.Context) (ActiveAnonSessio
 func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64) (ActiveAnonSession, error) {
 	var storedRefresh string
 	if c.transport == TransportBearer {
+		c.mu.Lock()
 		storedRefresh, _ = c.storage.GetItem(c.storageKey)
+		c.mu.Unlock()
 	}
 
 	if c.transport == TransportCookie || storedRefresh != "" {
@@ -447,6 +479,12 @@ func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64)
 		c.mu.Lock()
 		claimed := c.claimed
 		genMatches := c.generation == startGen
+		if !claimed && genMatches {
+			if c.transport == TransportBearer {
+				c.storage.RemoveItem(c.storageKey)
+			}
+			c.refreshCookie = ""
+		}
 		c.mu.Unlock()
 		if claimed {
 			return ActiveAnonSession{}, NewError(
@@ -458,12 +496,9 @@ func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64)
 		if !genMatches {
 			return ActiveAnonSession{}, err
 		}
-		if c.transport == TransportBearer {
-			c.storage.RemoveItem(c.storageKey)
-		}
 	}
 
-	minted, err := c.mintFreshSession(ctx)
+	minted, refreshCookie, hasRefreshCookie, err := c.mintFreshSession(ctx)
 	if err != nil {
 		return ActiveAnonSession{}, err
 	}
@@ -471,7 +506,15 @@ func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64)
 	if minted.RefreshToken != nil {
 		rt = *minted.RefreshToken
 	}
-	if err := c.commitIfCurrent(startGen, minted.PrincipalID, minted.AccessToken, rt, minted.ExpiresAt); err != nil {
+	if err := c.commitIfCurrent(
+		startGen,
+		minted.PrincipalID,
+		minted.AccessToken,
+		rt,
+		minted.ExpiresAt,
+		refreshCookie,
+		hasRefreshCookie,
+	); err != nil {
 		return ActiveAnonSession{}, err
 	}
 	return ActiveAnonSession{
@@ -509,34 +552,53 @@ func (c *AnonSessionClient) Refresh(ctx context.Context) (*RefreshSessionRespons
 
 func (c *AnonSessionClient) refreshForGeneration(ctx context.Context, startGen uint64) (*RefreshSessionResponse, error) {
 	body := map[string]any{"transport": c.transport}
+	c.mu.Lock()
 	if c.transport == TransportBearer {
 		if rt, ok := c.storage.GetItem(c.storageKey); ok && rt != "" {
 			body["refresh_token"] = rt
 		}
 	}
+	extraHeaders := c.cookieHeadersLocked()
+	c.mu.Unlock()
+
 	var out RefreshSessionResponse
-	if _, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/refresh", body, &out, nil); err != nil {
+	headers, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/refresh", body, &out, extraHeaders)
+	if err != nil {
 		return nil, err
 	}
 	rt := ""
 	if out.RefreshToken != nil {
 		rt = *out.RefreshToken
 	}
-	if err := c.commitIfCurrent(startGen, out.PrincipalID, out.AccessToken, rt, out.ExpiresAt); err != nil {
+	refreshCookie, hasRefreshCookie := parseRefreshCookieFromSetCookie(headers)
+	if err := c.commitIfCurrent(
+		startGen,
+		out.PrincipalID,
+		out.AccessToken,
+		rt,
+		out.ExpiresAt,
+		refreshCookie,
+		hasRefreshCookie,
+	); err != nil {
 		return nil, err
 	}
 	return &out, nil
 }
 
-// Revoke revokes the active anonymous refresh-token family on the server and clears local credentials.
+// Revoke revokes the active anonymous refresh-token family on the server and clears local credentials,
+// cookie state, pending handoffs, and any attached in-flight session acquisition.
 func (c *AnonSessionClient) Revoke(ctx context.Context) error {
 	body := map[string]any{}
+	c.mu.Lock()
 	if c.transport == TransportBearer {
 		if rt, ok := c.storage.GetItem(c.storageKey); ok && rt != "" {
 			body["refresh_token"] = rt
 		}
 	}
-	_, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/revoke", body, nil, nil)
+	extraHeaders := c.cookieHeadersLocked()
+	c.mu.Unlock()
+
+	_, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/revoke", body, nil, extraHeaders)
 
 	c.mu.Lock()
 	c.generation++
@@ -544,10 +606,12 @@ func (c *AnonSessionClient) Revoke(ctx context.Context) error {
 	c.principalID = ""
 	c.accessToken = ""
 	c.expiresAt = 0
-	c.mu.Unlock()
+	c.inflight = nil
+	c.refreshCookie = ""
 	if c.transport == TransportBearer {
 		c.storage.RemoveItem(c.storageKey)
 	}
+	c.mu.Unlock()
 	return err
 }
 
@@ -557,13 +621,17 @@ func (c *AnonSessionClient) StartRedirectUpgrade(ctx context.Context) (*Redirect
 		return nil, err
 	}
 	body := map[string]any{}
+	c.mu.Lock()
 	if c.transport == TransportBearer {
 		if rt, ok := c.storage.GetItem(c.storageKey); ok && rt != "" {
 			body["refresh_token"] = rt
 		}
 	}
+	extraHeaders := c.cookieHeadersLocked()
+	c.mu.Unlock()
+
 	var out RedirectClaimStarted
-	if _, err := c.http.Request(ctx, http.MethodPost, "/v1/claims/redirect", body, &out, nil); err != nil {
+	if _, err := c.http.Request(ctx, http.MethodPost, "/v1/claims/redirect", body, &out, extraHeaders); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -584,24 +652,24 @@ func (c *AnonSessionClient) StartHandoff(ctx context.Context) (*ActiveHandoff, e
 	if _, err := c.EnsureSession(ctx); err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	startGen := c.generation
-	c.mu.Unlock()
-
 	secret, challengeHex, err := generatePKCEPair()
 	if err != nil {
 		return nil, err
 	}
 
 	body := map[string]any{"code_challenge": challengeHex}
+	c.mu.Lock()
+	startGen := c.generation
 	if c.transport == TransportBearer {
 		if rt, ok := c.storage.GetItem(c.storageKey); ok && rt != "" {
 			body["refresh_token"] = rt
 		}
 	}
+	extraHeaders := c.cookieHeadersLocked()
+	c.mu.Unlock()
 
 	var started HandoffClaimStarted
-	if _, err := c.http.Request(ctx, http.MethodPost, "/v1/claims/handoff", body, &started, nil); err != nil {
+	if _, err := c.http.Request(ctx, http.MethodPost, "/v1/claims/handoff", body, &started, extraHeaders); err != nil {
 		return nil, err
 	}
 
@@ -622,7 +690,7 @@ func (c *AnonSessionClient) StartHandoff(ctx context.Context) (*ActiveHandoff, e
 // PollHandoff polls a PKCE cross-context handoff using the locally retained HandoffSecret.
 //
 // When Status == HandoffStatusRedeemed and the handoff still belongs to the active session generation,
-// transitions this client into its terminal claimed state and clears anonymous credentials.
+// transitions this client into its terminal claimed state and clears anonymous credentials and cookies.
 func (c *AnonSessionClient) PollHandoff(ctx context.Context, handoff ActiveHandoff) (*HandoffPollResponse, error) {
 	c.mu.Lock()
 	expectedGen, hasGen := c.handoffGenerations[handoff.HandoffID]
@@ -638,7 +706,6 @@ func (c *AnonSessionClient) PollHandoff(ctx context.Context, handoff ActiveHando
 	}
 
 	if out.Status == HandoffStatusRedeemed && out.Claim != nil {
-		clearStorage := false
 		c.mu.Lock()
 		if hasGen && c.generation == expectedGen {
 			c.generation++
@@ -649,12 +716,13 @@ func (c *AnonSessionClient) PollHandoff(ctx context.Context, handoff ActiveHando
 			c.claimed = true
 			cp := *out.Claim
 			c.claimOutcome = &cp
-			clearStorage = c.transport == TransportBearer
+			c.inflight = nil
+			c.refreshCookie = ""
+			if c.transport == TransportBearer {
+				c.storage.RemoveItem(c.storageKey)
+			}
 		}
 		c.mu.Unlock()
-		if clearStorage {
-			c.storage.RemoveItem(c.storageKey)
-		}
 	}
 
 	return &out, nil

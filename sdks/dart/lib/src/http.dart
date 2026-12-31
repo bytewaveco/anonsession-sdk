@@ -15,6 +15,42 @@ const String defaultAnonSessionBaseUrl = 'https://api.anonsession.com';
 /// Default finite per-request timeout applied to SDK HTTP calls.
 const Duration defaultHttpTimeout = Duration(seconds: 30);
 
+/// Kind of `as_refresh` cookie update parsed from `Set-Cookie` headers.
+enum RefreshCookieUpdateKind {
+  /// No `as_refresh` `Set-Cookie` header was present in the response.
+  unchanged,
+
+  /// Server set `as_refresh` to a non-empty cookie value.
+  set,
+
+  /// Server cleared or expired `as_refresh`.
+  cleared,
+}
+
+/// Parsed `as_refresh` cookie update extracted from HTTP `Set-Cookie` headers.
+final class RefreshCookieUpdate {
+  /// Update classification (`unchanged`, `set`, or `cleared`).
+  final RefreshCookieUpdateKind kind;
+
+  /// Non-empty cookie value when [kind] is [RefreshCookieUpdateKind.set],
+  /// otherwise `null`.
+  final String? value;
+
+  /// Creates an unchanged [RefreshCookieUpdate].
+  const RefreshCookieUpdate.unchanged()
+      : kind = RefreshCookieUpdateKind.unchanged,
+        value = null;
+
+  /// Creates a [RefreshCookieUpdate] setting `as_refresh` to [value].
+  const RefreshCookieUpdate.set(String this.value)
+      : kind = RefreshCookieUpdateKind.set;
+
+  /// Creates a [RefreshCookieUpdate] clearing `as_refresh`.
+  const RefreshCookieUpdate.cleared()
+      : kind = RefreshCookieUpdateKind.cleared,
+        value = null;
+}
+
 /// Parsed JSON HTTP response paired with response metadata headers.
 final class HttpJsonResponse {
   /// HTTP status code returned by the server.
@@ -29,12 +65,17 @@ final class HttpJsonResponse {
   /// Individual `Set-Cookie` header values returned by the server.
   final List<String> setCookieHeaders;
 
+  /// Parsed `as_refresh` cookie update extracted from [setCookieHeaders]
+  /// (ignoring all other cookies).
+  final RefreshCookieUpdate refreshCookieUpdate;
+
   /// Creates an [HttpJsonResponse].
   const HttpJsonResponse({
     required this.statusCode,
     required this.data,
     required this.headers,
     required this.setCookieHeaders,
+    this.refreshCookieUpdate = const RefreshCookieUpdate.unchanged(),
   });
 
   /// Returns the decoded response payload as a [JsonObject], throwing
@@ -55,15 +96,21 @@ final class HttpJsonResponse {
   String? get setCookie => setCookieHeaders.isNotEmpty
       ? setCookieHeaders.first
       : headers['set-cookie'];
+
+  /// Returns the non-empty `as_refresh` cookie value parsed from
+  /// [setCookieHeaders], or `null` when absent or cleared.
+  String? get refreshCookie =>
+      refreshCookieUpdate.kind == RefreshCookieUpdateKind.set
+          ? refreshCookieUpdate.value
+          : null;
 }
 
 /// Authenticated HTTP client used internally by `AnonSessionClient` and
 /// `AnonSessionServer`.
 ///
-/// Server and bearer clients run with [persistCookies] set to `false` so they
-/// remain strictly stateless and never store or attach cookies across requests.
-/// Cookie-transport clients run with [persistCookies] set to `true` and track
-/// only the `as_refresh` cookie in an isolated per-client in-memory jar.
+/// Never persists response `Set-Cookie` headers directly during [requestJson];
+/// callers inspect [HttpJsonResponse.refreshCookieUpdate] and commit cookie
+/// state only after generation and lifecycle checks succeed.
 final class AnonHttpClient {
   /// Normalized AnonSession API base URL without a trailing slash.
   final String baseUrl;
@@ -74,8 +121,7 @@ final class AnonHttpClient {
   /// Finite per-request timeout.
   final Duration timeout;
 
-  /// Whether to persist `as_refresh` across requests in an isolated per-client
-  /// in-memory cookie jar.
+  /// Whether cookie transport semantics are enabled for this client.
   final bool persistCookies;
 
   final http.Client _client;
@@ -97,8 +143,33 @@ final class AnonHttpClient {
   http.Client get rawClient => _client;
 
   /// Current `as_refresh` cookie value held in this client's isolated cookie
-  /// jar, or `null` when stateless or unset.
+  /// state, or `null` when stateless or unset.
   String? get refreshCookie => persistCookies ? _refreshCookie : null;
+
+  /// Sets or clears the isolated `as_refresh` cookie value when
+  /// [persistCookies] is `true`.
+  void setRefreshCookie(String? value) {
+    if (!persistCookies) {
+      return;
+    }
+    _refreshCookie = (value == null || value.isEmpty) ? null : value;
+  }
+
+  /// Applies a parsed [RefreshCookieUpdate] to this client's isolated cookie
+  /// state when [persistCookies] is `true`.
+  void applyRefreshCookieUpdate(RefreshCookieUpdate update) {
+    if (!persistCookies) {
+      return;
+    }
+    switch (update.kind) {
+      case RefreshCookieUpdateKind.set:
+        _refreshCookie = update.value;
+      case RefreshCookieUpdateKind.cleared:
+        _refreshCookie = null;
+      case RefreshCookieUpdateKind.unchanged:
+        break;
+    }
+  }
 
   /// Clears any in-memory `as_refresh` cookie held by this client.
   void clearCookies() {
@@ -160,10 +231,8 @@ final class AnonHttpClient {
       );
     }
 
-    final setCookies = _extractSetCookieHeaders(response);
-    if (persistCookies && setCookies.isNotEmpty) {
-      _applySetCookies(setCookies);
-    }
+    final setCookies = extractSetCookieHeaders(response);
+    final refreshCookieUpdate = parseRefreshCookieUpdate(setCookies);
 
     final text = response.body;
     final parsed = _tryDecodeJson(text);
@@ -186,32 +255,61 @@ final class AnonHttpClient {
       data: parsed,
       headers: Map<String, String>.unmodifiable(response.headers),
       setCookieHeaders: List<String>.unmodifiable(setCookies),
+      refreshCookieUpdate: refreshCookieUpdate,
     );
   }
+}
 
-  void _applySetCookies(List<String> setCookies) {
-    for (final header in setCookies) {
-      final segments = header.split(';');
-      if (segments.isEmpty) {
-        continue;
-      }
-      final pair = segments.first.trim();
-      if (!pair.startsWith('as_refresh=')) {
-        continue;
-      }
-      final value = pair.substring('as_refresh='.length).trim();
-      var expired = value.isEmpty;
-      for (var i = 1; i < segments.length; i++) {
-        final attr = segments[i].trim().toLowerCase();
-        if (attr == 'max-age=0' || attr.startsWith('max-age=-')) {
-          expired = true;
-        } else if (attr.startsWith('expires=') && attr.contains('1970')) {
+/// Extracts individual `Set-Cookie` header values from an [http.Response].
+List<String> extractSetCookieHeaders(http.Response response) {
+  final split = response.headersSplitValues['set-cookie'];
+  if (split != null && split.isNotEmpty) {
+    return split;
+  }
+  final raw = response.headers['set-cookie'];
+  if (raw != null && raw.isNotEmpty) {
+    return <String>[raw];
+  }
+  return const <String>[];
+}
+
+/// Parses `Set-Cookie` header values strictly for the `as_refresh` cookie,
+/// ignoring all other cookies.
+RefreshCookieUpdate parseRefreshCookieUpdate(List<String> setCookies) {
+  var result = const RefreshCookieUpdate.unchanged();
+  for (final header in setCookies) {
+    final segments = header.split(';');
+    if (segments.isEmpty) {
+      continue;
+    }
+    final pair = segments.first.trim();
+    final eqIdx = pair.indexOf('=');
+    if (eqIdx <= 0) {
+      continue;
+    }
+    final name = pair.substring(0, eqIdx).trim();
+    if (name != 'as_refresh') {
+      continue;
+    }
+    final value = pair.substring(eqIdx + 1).trim();
+    var expired = value.isEmpty;
+    for (var i = 1; i < segments.length; i++) {
+      final attr = segments[i].trim().toLowerCase();
+      if (attr.startsWith('max-age=')) {
+        final rawAge = attr.substring('max-age='.length).trim();
+        final parsedAge = int.tryParse(rawAge);
+        if (parsedAge != null && parsedAge <= 0) {
           expired = true;
         }
+      } else if (attr.startsWith('expires=') && attr.contains('1970')) {
+        expired = true;
       }
-      _refreshCookie = expired ? null : value;
     }
+    result = expired
+        ? const RefreshCookieUpdate.cleared()
+        : RefreshCookieUpdate.set(value);
   }
+  return result;
 }
 
 /// Performs a case-insensitive header lookup on [headers].
@@ -314,18 +412,6 @@ bool _hasHeader(Map<String, String> headers, String name) {
     }
   }
   return false;
-}
-
-List<String> _extractSetCookieHeaders(http.Response response) {
-  final split = response.headersSplitValues['set-cookie'];
-  if (split != null && split.isNotEmpty) {
-    return split;
-  }
-  final raw = response.headers['set-cookie'];
-  if (raw != null && raw.isNotEmpty) {
-    return <String>[raw];
-  }
-  return const <String>[];
 }
 
 Object? _tryDecodeJson(String text) {

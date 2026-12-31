@@ -96,25 +96,45 @@ class CurlHttpTransport final : public HttpTransport {
   std::string user_agent_;
 };
 
-/// @brief Thread-safe, isolated per-client HTTP cookie jar used exclusively by cookie-transport clients.
+/// @brief Parsed `Set-Cookie` directive for a single tracked cookie (such as `"as_refresh"`).
+struct SetCookieUpdate {
+  /// @brief Action directed by response `Set-Cookie` headers.
+  enum class Action {
+    /// @brief No matching `Set-Cookie` header was present.
+    Unchanged,
+    /// @brief A non-empty cookie value was set.
+    Set,
+    /// @brief The cookie was cleared (empty value, `Max-Age <= 0`, or `Expires` in 1970).
+    Delete,
+  };
+
+  /// @brief Resulting cookie state transition.
+  Action action = Action::Unchanged;
+  /// @brief New cookie value when `action == Action::Set`.
+  std::optional<std::string> value;
+};
+
+/// @brief Thread-safe, isolated per-client HTTP cookie jar tracking strictly `as_refresh`.
 ///
-/// Parses `Set-Cookie` response headers and emits `Cookie` request headers (including `as_refresh`).
+/// Parses `Set-Cookie` response headers strictly for `as_refresh` (ignoring unrelated cookies
+/// such as host app session or CSRF cookies) and emits a `Cookie` request header for `as_refresh`.
 class CookieJar {
  public:
-  /// @brief Updates stored cookies from all `Set-Cookie` headers in a response.
+  /// @brief Updates the tracked `as_refresh` cookie from all `Set-Cookie` headers in a response.
+  /// All other cookie names are strictly ignored.
   /// @param response_headers Response headers returned by the server.
   void store_from_headers(const HttpHeaders& response_headers);
 
-  /// @brief Formats the current cookies into a single `Cookie` header value (e.g., `"as_refresh=..."`).
+  /// @brief Formats the stored `as_refresh` cookie into a `Cookie` header value (`"as_refresh=..."`).
   /// @return Formatted `Cookie` header value, or std::nullopt if the jar is empty.
   [[nodiscard]] std::optional<std::string> build_cookie_header() const;
 
-  /// @brief Looks up a single cookie value by name.
+  /// @brief Looks up a single cookie value by name (only `"as_refresh"` is persisted).
   /// @param name Cookie name (e.g., `"as_refresh"`).
   /// @return Cookie value if present, otherwise std::nullopt.
   [[nodiscard]] std::optional<std::string> get(std::string_view name) const;
 
-  /// @brief Removes all cookies from the jar.
+  /// @brief Removes the stored cookie from the jar.
   void clear();
 
  private:
@@ -122,12 +142,14 @@ class CookieJar {
   std::map<std::string, std::string> cookies_;
 };
 
-/// @brief Parsed JSON API response paired with raw HTTP response headers.
+/// @brief Parsed JSON API response paired with raw HTTP response headers and parsed `as_refresh` cookie update.
 struct JsonHttpResponse {
   /// @brief Parsed JSON payload (null JSON if the response body was empty).
   JsonValue data;
   /// @brief Raw HTTP response headers.
   HttpHeaders headers;
+  /// @brief Parsed `Set-Cookie` update for `as_refresh` (all other cookies are ignored).
+  SetCookieUpdate refresh_cookie;
 };
 
 /// @brief Configuration options for `AnonHttpClient`.
@@ -222,6 +244,15 @@ class AnonHttpClient {
 /// @param name Cookie name to extract (defaults to `"as_refresh"`).
 /// @return Cookie value if present, or std::nullopt when absent.
 [[nodiscard]] std::optional<std::string> extract_cookie_from_headers(
+    const HttpHeaders& headers,
+    std::string_view name = "as_refresh");
+
+/// @brief Parses response `Set-Cookie` headers for a single named cookie (default `"as_refresh"`),
+/// strictly ignoring all other cookie names.
+/// @param headers Response HTTP headers.
+/// @param name Cookie name to extract (defaults to `"as_refresh"`).
+/// @return `SetCookieUpdate` indicating whether the cookie was set, deleted, or unchanged.
+[[nodiscard]] SetCookieUpdate extract_set_cookie_from_headers(
     const HttpHeaders& headers,
     std::string_view name = "as_refresh");
 

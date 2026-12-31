@@ -48,13 +48,12 @@ public sealed class ServerTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        using var httpClient = new HttpClient(handler);
         using var server = new AnonSessionServer(new AnonSessionServerOptions
         {
             BaseUrl = BaseUrl,
             ProjectId = ProjectId,
             SecretKey = SecretKey,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -167,14 +166,13 @@ public sealed class ServerTests
         var promoteHookCalls = 0;
         var mergeHookCalls = 0;
 
-        using var httpClient = new HttpClient(handler);
         using var server = new AnonSessionServer(new AnonSessionServerOptions
         {
             BaseUrl = BaseUrl,
             ProjectId = ProjectId,
             SecretKey = SecretKey,
             WebhookSecret = WebhookSecret,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             OnPromote = (_, _) =>
             {
                 promoteHookCalls++;
@@ -368,13 +366,12 @@ public sealed class ServerTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        using var httpClient = new HttpClient(handler);
         using var server = new AnonSessionServer(new AnonSessionServerOptions
         {
             BaseUrl = BaseUrl,
             ProjectId = ProjectId,
             SecretKey = SecretKey,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
         });
 
         var minted = await server.MintSessionAsync(new ServerMintSessionOptions
@@ -412,5 +409,33 @@ public sealed class ServerTests
             server.VerifyWebhook(new Dictionary<string, string>(), "{}"));
         Assert.Equal(500, whErr.Status);
         Assert.Equal("missing_webhook_secret", whErr.Code);
+    }
+
+    [Fact]
+    public void RejectsHttpMessageHandlerWithUseCookiesEnabled()
+    {
+        using var cookieClientHandler = new HttpClientHandler { UseCookies = true };
+        using var cookieSocketsHandler = new SocketsHttpHandler { UseCookies = true };
+        using var isolatedSocketsHandler = new SocketsHttpHandler { UseCookies = false };
+
+        Assert.Throws<ArgumentException>(() => new AnonSessionServer(new AnonSessionServerOptions
+        {
+            ProjectId = ProjectId,
+            SecretKey = SecretKey,
+            HttpMessageHandler = cookieClientHandler,
+        }));
+        Assert.Throws<ArgumentException>(() => new AnonSessionServer(new AnonSessionServerOptions
+        {
+            ProjectId = ProjectId,
+            SecretKey = SecretKey,
+            HttpMessageHandler = cookieSocketsHandler,
+        }));
+
+        using var okServer = new AnonSessionServer(new AnonSessionServerOptions
+        {
+            ProjectId = ProjectId,
+            SecretKey = SecretKey,
+            HttpMessageHandler = isolatedSocketsHandler,
+        });
     }
 }

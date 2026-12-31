@@ -64,6 +64,8 @@ final class AnonSessionClient
      */
     private array $handoffGenerations = [];
 
+    private ?string $refreshCookie = null;
+
     /**
      * Creates a configured AnonSessionClient instance.
      *
@@ -97,7 +99,7 @@ final class AnonSessionClient
             apiKey: $publishableKey,
             baseUrl: $baseUrl,
             transport: $httpTransport,
-            persistCookies: $transport === AnonSession::TRANSPORT_COOKIE,
+            persistCookies: false,
         );
         $this->storage = $storage ?? new MemoryTokenStorage();
         $this->storageKey = $storageKey;
@@ -153,6 +155,7 @@ final class AnonSessionClient
         $this->expiresAt = 0;
         $this->claimed = false;
         $this->claimOutcome = null;
+        $this->refreshCookie = null;
 
         if ($this->transport === AnonSession::TRANSPORT_BEARER) {
             $this->storage->removeItem($this->storageKey);
@@ -180,9 +183,9 @@ final class AnonSessionClient
     /**
      * Hydrates the client with an externally minted or refreshed session.
      *
-     * When switching to a different principalId without supplying a replacement refreshToken
-     * in bearer mode, removes the prior principal's stored refresh token so it can never overwrite
-     * the new principal on refresh.
+     * Always increments the session generation and clears pending handoff bindings.
+     * When $refreshToken is omitted in bearer mode, removes any previously persisted refresh token
+     * unless this client already holds the exact same non-empty $principalId in memory.
      *
      * @param string $principalId Canonical principal identifier (prn_...).
      * @param string $accessToken Short-lived signed Bearer JWT.
@@ -196,12 +199,12 @@ final class AnonSessionClient
         int $expiresAt,
         ?string $refreshToken = null,
     ): void {
-        $principalChanged = $this->principalId !== null && $this->principalId !== $principalId;
-        if ($principalChanged || $this->claimed) {
-            $this->generation++;
-            $this->handoffGenerations = [];
-        }
+        $samePrincipal = $this->principalId !== null
+            && $this->principalId !== ''
+            && $this->principalId === $principalId;
 
+        $this->generation++;
+        $this->handoffGenerations = [];
         $this->principalId = $principalId;
         $this->accessToken = $accessToken;
         $this->expiresAt = $expiresAt;
@@ -211,9 +214,12 @@ final class AnonSessionClient
         if ($this->transport === AnonSession::TRANSPORT_BEARER) {
             if ($refreshToken !== null && $refreshToken !== '') {
                 $this->storage->setItem($this->storageKey, $refreshToken);
-            } elseif ($principalChanged) {
+            } elseif (!$samePrincipal) {
                 $this->storage->removeItem($this->storageKey);
             }
+        } elseif (!$samePrincipal) {
+            $this->refreshCookie = null;
+            $this->http->clearCookies();
         }
     }
 
@@ -281,20 +287,26 @@ final class AnonSessionClient
 
                 if ($this->transport === AnonSession::TRANSPORT_BEARER) {
                     $this->storage->removeItem($this->storageKey);
+                } else {
+                    $this->refreshCookie = null;
+                    $this->http->clearCookies();
                 }
             }
         }
 
         $minted = $this->mintFreshSession();
+        $session = $minted['session'];
         $this->commitIfCurrent(
             $startGen,
-            $minted->principalId,
-            $minted->accessToken,
-            $minted->expiresAt,
-            $minted->refreshToken,
+            $session->principalId,
+            $session->accessToken,
+            $session->expiresAt,
+            $session->refreshToken,
+            $minted['hasSetCookieRefreshToken'],
+            $minted['setCookieRefreshToken'],
         );
 
-        return $minted;
+        return $session;
     }
 
     /**
@@ -336,21 +348,28 @@ final class AnonSessionClient
     public function revoke(): void
     {
         $body = [];
+        $extraHeaders = [];
         if ($this->transport === AnonSession::TRANSPORT_BEARER) {
             $rt = $this->storage->getItem($this->storageKey);
             if ($rt !== null && $rt !== '') {
                 $body['refresh_token'] = $rt;
             }
+        } else {
+            $extraHeaders = $this->cookieHeaders();
         }
 
+        $this->generation++;
+        $this->handoffGenerations = [];
+
         try {
-            $this->http->request('POST', '/v1/sessions/revoke', $body);
+            $this->http->request('POST', '/v1/sessions/revoke', $body, $extraHeaders, ($this->clock)());
         } finally {
             $this->generation++;
             $this->handoffGenerations = [];
             $this->principalId = null;
             $this->accessToken = null;
             $this->expiresAt = 0;
+            $this->refreshCookie = null;
 
             if ($this->transport === AnonSession::TRANSPORT_BEARER) {
                 $this->storage->removeItem($this->storageKey);
@@ -378,7 +397,7 @@ final class AnonSessionClient
             }
         }
 
-        $res = $this->http->request('POST', '/v1/claims/redirect', $body);
+        $res = $this->http->request('POST', '/v1/claims/redirect', $body, $this->cookieHeaders(), ($this->clock)());
         if ($res['data'] === null) {
             throw new AnonSessionException(502, 'invalid_response', 'Empty RedirectClaim response body');
         }
@@ -416,7 +435,7 @@ final class AnonSessionClient
             }
         }
 
-        $res = $this->http->request('POST', '/v1/claims/handoff', $body);
+        $res = $this->http->request('POST', '/v1/claims/handoff', $body, $this->cookieHeaders(), ($this->clock)());
         if ($res['data'] === null) {
             throw new AnonSessionException(502, 'invalid_response', 'Empty HandoffClaim response body');
         }
@@ -475,6 +494,7 @@ final class AnonSessionClient
                 $this->expiresAt = 0;
                 $this->claimed = true;
                 $this->claimOutcome = $poll->claim;
+                $this->refreshCookie = null;
 
                 if ($this->transport === AnonSession::TRANSPORT_BEARER) {
                     $this->storage->removeItem($this->storageKey);
@@ -526,12 +546,30 @@ final class AnonSessionClient
         return null;
     }
 
+    /**
+     * @return array<string, string>
+     */
+    private function cookieHeaders(): array
+    {
+        if (
+            $this->transport === AnonSession::TRANSPORT_COOKIE
+            && $this->refreshCookie !== null
+            && $this->refreshCookie !== ''
+        ) {
+            return ['Cookie' => 'as_refresh=' . $this->refreshCookie];
+        }
+
+        return [];
+    }
+
     private function commitIfCurrent(
         int $startGen,
         string $principalId,
         string $accessToken,
         int $expiresAt,
         ?string $refreshToken,
+        bool $hasSetCookieRefreshToken,
+        ?string $setCookieRefreshToken,
     ): void {
         if ($this->claimed) {
             throw new AnonSessionException(
@@ -545,7 +583,15 @@ final class AnonSessionClient
             return;
         }
 
-        $principalChanged = $this->principalId !== null && $this->principalId !== $principalId;
+        $principalChanged = $this->principalId !== null
+            && $this->principalId !== ''
+            && $this->principalId !== $principalId;
+
+        if ($principalChanged) {
+            $this->generation++;
+            $this->handoffGenerations = [];
+        }
+
         $this->principalId = $principalId;
         $this->accessToken = $accessToken;
         $this->expiresAt = $expiresAt;
@@ -555,6 +601,14 @@ final class AnonSessionClient
                 $this->storage->setItem($this->storageKey, $refreshToken);
             } elseif ($principalChanged) {
                 $this->storage->removeItem($this->storageKey);
+            }
+        } else {
+            if ($hasSetCookieRefreshToken) {
+                $this->refreshCookie = ($setCookieRefreshToken !== null && $setCookieRefreshToken !== '')
+                    ? $setCookieRefreshToken
+                    : null;
+            } elseif ($principalChanged) {
+                $this->refreshCookie = null;
             }
         }
     }
@@ -569,7 +623,13 @@ final class AnonSessionClient
             }
         }
 
-        $res = $this->http->request('POST', '/v1/sessions/refresh', $body);
+        $res = $this->http->request(
+            'POST',
+            '/v1/sessions/refresh',
+            $body,
+            $this->cookieHeaders(),
+            ($this->clock)(),
+        );
         if ($res['data'] === null) {
             throw new AnonSessionException(502, 'invalid_response', 'Empty refresh response body');
         }
@@ -581,12 +641,17 @@ final class AnonSessionClient
             $session->accessToken,
             $session->expiresAt,
             $session->refreshToken,
+            $res['hasSetCookieRefreshToken'],
+            $res['setCookieRefreshToken'],
         );
 
         return $session;
     }
 
-    private function mintFreshSession(): SessionResult
+    /**
+     * @return array{session: SessionResult, hasSetCookieRefreshToken: bool, setCookieRefreshToken: ?string}
+     */
+    private function mintFreshSession(): array
     {
         if ($this->mintEndpoint !== null && $this->mintEndpoint !== '') {
             try {
@@ -595,6 +660,7 @@ final class AnonSessionClient
                     $this->mintEndpoint,
                     ['transport' => $this->transport],
                     sendAuth: false,
+                    nowSec: ($this->clock)(),
                 );
             } catch (AnonSessionException $e) {
                 $code = $e->errorCode === "http_{$e->status}"
@@ -615,7 +681,11 @@ final class AnonSessionClient
                 throw new AnonSessionException(502, 'invalid_response', 'Empty mintEndpoint response body');
             }
 
-            return SessionResult::fromArray($res['data'], $res['response']->getHeader('set-cookie'));
+            return [
+                'session' => SessionResult::fromArray($res['data'], $res['response']->getHeader('set-cookie')),
+                'hasSetCookieRefreshToken' => $res['hasSetCookieRefreshToken'],
+                'setCookieRefreshToken' => $res['setCookieRefreshToken'],
+            ];
         }
 
         $turnstileToken = $this->getTurnstileToken !== null ? ($this->getTurnstileToken)() : null;
@@ -627,21 +697,30 @@ final class AnonSessionClient
         }
 
         try {
-            $res = $this->http->request('POST', '/v1/sessions', $body);
+            $res = $this->http->request('POST', '/v1/sessions', $body, nowSec: ($this->clock)());
         } catch (AnonSessionException $err) {
             if (Policy::shouldRetryWithPow($this->autoPow, $hasTurnstile, $err->status, $err->errorCode)) {
                 $pow = $this->requestPowChallenge();
                 $nonce = Pow::solvePowChallenge($pow->challenge, $pow->difficulty);
-                $retryRes = $this->http->request('POST', '/v1/sessions', [
-                    'transport' => $this->transport,
-                    'pow_challenge' => $pow->challenge,
-                    'pow_nonce' => $nonce,
-                ]);
+                $retryRes = $this->http->request(
+                    'POST',
+                    '/v1/sessions',
+                    [
+                        'transport' => $this->transport,
+                        'pow_challenge' => $pow->challenge,
+                        'pow_nonce' => $nonce,
+                    ],
+                    nowSec: ($this->clock)(),
+                );
                 if ($retryRes['data'] === null) {
                     throw new AnonSessionException(502, 'invalid_response', 'Empty session response body');
                 }
 
-                return SessionResult::fromArray($retryRes['data'], $retryRes['response']->getHeader('set-cookie'));
+                return [
+                    'session' => SessionResult::fromArray($retryRes['data'], $retryRes['response']->getHeader('set-cookie')),
+                    'hasSetCookieRefreshToken' => $retryRes['hasSetCookieRefreshToken'],
+                    'setCookieRefreshToken' => $retryRes['setCookieRefreshToken'],
+                ];
             }
 
             throw $err;
@@ -651,6 +730,10 @@ final class AnonSessionClient
             throw new AnonSessionException(502, 'invalid_response', 'Empty session response body');
         }
 
-        return SessionResult::fromArray($res['data'], $res['response']->getHeader('set-cookie'));
+        return [
+            'session' => SessionResult::fromArray($res['data'], $res['response']->getHeader('set-cookie')),
+            'hasSetCookieRefreshToken' => $res['hasSetCookieRefreshToken'],
+            'setCookieRefreshToken' => $res['setCookieRefreshToken'],
+        ];
     }
 }

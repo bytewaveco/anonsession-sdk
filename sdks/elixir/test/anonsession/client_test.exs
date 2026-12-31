@@ -382,4 +382,359 @@ defmodule AnonSession.ClientTest do
     assert proxy_body == %{"transport" => "bearer"}
     assert ts_body["turnstile_token"] == "cf_ts_token_123"
   end
+
+  test "cold hydrate clears prior persisted token while same-principal hydrate preserves it" do
+    {:ok, storage_agent} = Agent.start_link(fn -> "asr_prior_persisted" end)
+
+    storage = %{
+      get: fn -> Agent.get(storage_agent, & &1) end,
+      put: fn tok -> Agent.update(storage_agent, fn _ -> tok end) end,
+      delete: fn -> Agent.update(storage_agent, fn _ -> nil end) end
+    }
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      storage: storage,
+      http_client: fn _ -> {:error, :unexpected_http} end
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :cold_hydrate_client, start: {Client, :start_link, [opts]}})
+
+    now = System.system_time(:second)
+
+    # Cold hydrate with nil refresh_token MUST clear prior persisted refresh token
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_cold_new",
+        access_token: "jwt_cold_new",
+        refresh_token: nil,
+        expires_at: now + 600
+      })
+
+    assert Client.principal_id(client) == "prn_cold_new"
+    assert storage.get.() == nil
+
+    # Hydrate with refresh_token, then re-hydrate SAME principal without refresh_token -> keeps it
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_same",
+        access_token: "jwt_same_1",
+        refresh_token: "asr_same",
+        expires_at: now + 600
+      })
+
+    assert storage.get.() == "asr_same"
+
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_same",
+        access_token: "jwt_same_2",
+        refresh_token: nil,
+        expires_at: now + 900
+      })
+
+    assert storage.get.() == "asr_same"
+  end
+
+  test "initial hydrate invalidates in-flight mint and post-revoke starts fresh flight" do
+    {:ok, storage_agent} = Agent.start_link(fn -> nil end)
+
+    storage = %{
+      get: fn -> Agent.get(storage_agent, & &1) end,
+      put: fn tok -> Agent.update(storage_agent, fn _ -> tok end) end,
+      delete: fn -> Agent.update(storage_agent, fn _ -> nil end) end
+    }
+
+    parent = self()
+    {:ok, state} = Agent.start_link(fn -> %{mint_n: 0, gate_owner: parent} end)
+
+    http_client = fn %{url: url} ->
+      path = URI.parse(url).path
+      now = System.system_time(:second)
+
+      case path do
+        "/v1/sessions" ->
+          {n, gate_owner} =
+            Agent.get_and_update(state, fn st ->
+              next = st.mint_n + 1
+              {{next, st.gate_owner}, %{st | mint_n: next}}
+            end)
+
+          if gate_owner do
+            send(gate_owner, {:mint_entered, n, self()})
+
+            receive do
+              :release -> :ok
+            after
+              5_000 -> :ok
+            end
+          end
+
+          body =
+            Jason.encode!(%{
+              "principal_id" => "prn_mint_#{n}",
+              "access_token" => "jwt_mint_#{n}",
+              "refresh_token" => "asr_mint_#{n}",
+              "expires_at" => now + 600
+            })
+
+          {:ok, %{status: 200, headers: [], body: body}}
+
+        "/v1/sessions/revoke" ->
+          {:ok, %{status: 200, headers: [], body: ""}}
+      end
+    end
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      storage: storage,
+      http_client: http_client
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :lifecycle_race_client, start: {Client, :start_link, [opts]}})
+
+    now = System.system_time(:second)
+
+    # 1. Initial hydrate (principal_id was nil) invalidates in-flight mint
+    t_stale = Task.async(fn -> Client.ensure_session(client) end)
+    assert_receive {:mint_entered, 1, worker1}, 1_000
+
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_hydrated",
+        access_token: "jwt_hydrated",
+        refresh_token: "asr_hydrated",
+        expires_at: now + 600
+      })
+
+    send(worker1, :release)
+    _ = Task.await(t_stale, 5_000)
+
+    assert Client.principal_id(client) == "prn_hydrated"
+    assert storage.get.() == "asr_hydrated"
+
+    # 2. Revoke while mint is in-flight detaches it so post-revoke ensure_session starts a NEW flight
+    :ok = Client.reset(client)
+    t_revoked = Task.async(fn -> Client.ensure_session(client) end)
+    assert_receive {:mint_entered, 2, worker2}, 1_000
+
+    assert :ok = Client.revoke(client)
+
+    # Disable gate for next mint so post-revoke ensure_session finishes immediately
+    Agent.update(state, fn st -> %{st | gate_owner: nil} end)
+    assert {:ok, %SessionResult{principal_id: "prn_mint_3"}} = Client.ensure_session(client)
+
+    send(worker2, :release)
+    _ = Task.await(t_revoked, 5_000)
+
+    assert Client.principal_id(client) == "prn_mint_3"
+    assert storage.get.() == "asr_mint_3"
+  end
+
+  test "cookie-mode reset clears cookie and guards stale mint cookie race" do
+    {:ok, state} = Agent.start_link(fn -> %{mint_n: 0, gate_owner: nil, seen_cookies: []} end)
+
+    http_client = fn %{url: url, headers: headers} ->
+      path = URI.parse(url).path
+      cookie = Http.get_header(headers, "cookie")
+      Agent.update(state, fn st -> %{st | seen_cookies: [{path, cookie} | st.seen_cookies]} end)
+      now = System.system_time(:second)
+
+      case path do
+        "/v1/sessions/refresh" ->
+          if is_binary(cookie) and String.contains?(cookie, "as_refresh=") do
+            val = Http.extract_cookie(headers, "as_refresh")
+
+            body =
+              Jason.encode!(%{
+                "principal_id" => "prn_#{val}",
+                "access_token" => "jwt_ref_#{val}",
+                "expires_at" => now + 600
+              })
+
+            {:ok, %{status: 200, headers: [], body: body}}
+          else
+            err =
+              Jason.encode!(%{
+                "error" => %{"code" => "missing_refresh_token", "message" => "No cookie"}
+              })
+
+            {:ok, %{status: 401, headers: [], body: err}}
+          end
+
+        "/v1/sessions" ->
+          {n, gate_owner} =
+            Agent.get_and_update(state, fn st ->
+              next = st.mint_n + 1
+              {{next, st.gate_owner}, %{st | mint_n: next}}
+            end)
+
+          if gate_owner do
+            send(gate_owner, {:cookie_mint_entered, n, self()})
+
+            receive do
+              :release -> :ok
+            after
+              5_000 -> :ok
+            end
+          end
+
+          body =
+            Jason.encode!(%{
+              "principal_id" => "prn_ck_#{n}",
+              "access_token" => "jwt_ck_#{n}",
+              "expires_at" => now + 600
+            })
+
+          {:ok,
+           %{
+             status: 200,
+             headers: [
+               {"set-cookie", "app_session=unrelated_secret; Path=/"},
+               {"set-cookie", "as_refresh=asr_ck_#{n}; Path=/; HttpOnly"}
+             ],
+             body: body
+           }}
+      end
+    end
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      transport: :cookie,
+      http_client: http_client
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :cookie_race_client, start: {Client, :start_link, [opts]}})
+
+    # Stale cookie mint completes AFTER reset -> must NOT populate cookie_refresh_token
+    parent = self()
+    Agent.update(state, fn st -> %{st | gate_owner: parent} end)
+    t_stale = Task.async(fn -> Client.ensure_session(client) end)
+    assert_receive {:cookie_mint_entered, 1, worker1}, 1_000
+    Agent.update(state, fn st -> %{st | gate_owner: nil} end)
+
+    :ok = Client.reset(client)
+    send(worker1, :release)
+    _ = Task.await(t_stale, 5_000)
+
+    assert Client.principal_id(client) == nil
+
+    # Next refresh must send NO stale cookie (fails 401)
+    assert {:error, %Error{status: 401}} = Client.refresh(client)
+
+    # Fresh mint captures ONLY as_refresh (never app_session), then reset clears it
+    assert {:ok, %SessionResult{principal_id: "prn_ck_2"}} = Client.ensure_session(client)
+    assert {:ok, %SessionResult{principal_id: "prn_asr_ck_2"}} = Client.refresh(client)
+
+    seen = Agent.get(state, & &1.seen_cookies)
+
+    refute Enum.any?(seen, fn {_p, ck} ->
+             is_binary(ck) and String.contains?(ck, "app_session")
+           end)
+
+    :ok = Client.reset(client)
+    assert {:error, %Error{status: 401}} = Client.refresh(client)
+  end
+
+  test "principal change during fallback mint invalidates prior principal handoff" do
+    {:ok, state} = Agent.start_link(fn -> %{mint_n: 0, fail_refresh: false} end)
+
+    http_client = fn %{url: url} ->
+      path = URI.parse(url).path
+      now = System.system_time(:second)
+
+      case path do
+        "/v1/sessions" ->
+          n =
+            Agent.get_and_update(state, fn st ->
+              next = st.mint_n + 1
+              {next, %{st | mint_n: next}}
+            end)
+
+          body =
+            Jason.encode!(%{
+              "principal_id" => "prn_#{n}",
+              "access_token" => "jwt_#{n}",
+              "refresh_token" => "asr_#{n}",
+              "expires_at" => now + 10
+            })
+
+          {:ok, %{status: 200, headers: [], body: body}}
+
+        "/v1/sessions/refresh" ->
+          if Agent.get(state, & &1.fail_refresh) do
+            err =
+              Jason.encode!(%{
+                "error" => %{"code" => "refresh_token_expired", "message" => "Expired"}
+              })
+
+            {:ok, %{status: 401, headers: [], body: err}}
+          else
+            body =
+              Jason.encode!(%{
+                "principal_id" => "prn_1",
+                "access_token" => "jwt_ref_1",
+                "refresh_token" => "asr_ref_1",
+                "expires_at" => now + 600
+              })
+
+            {:ok, %{status: 200, headers: [], body: body}}
+          end
+
+        "/v1/claims/handoff" ->
+          body =
+            Jason.encode!(%{
+              "handoff_id" => "clm_A",
+              "claim_code" => "AAAA-1111",
+              "expires_at" => now + 300
+            })
+
+          {:ok, %{status: 200, headers: [], body: body}}
+
+        "/v1/claims/handoff/poll" ->
+          body =
+            Jason.encode!(%{
+              "status" => "redeemed",
+              "claim" => %{
+                "outcome" => "promoted",
+                "principal_id" => "prn_1",
+                "provider" => "workos",
+                "provider_user_id" => "usr_A"
+              }
+            })
+
+          {:ok, %{status: 200, headers: [], body: body}}
+      end
+    end
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      refresh_leeway_seconds: 60,
+      http_client: http_client
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :handoff_inv_client, start: {Client, :start_link, [opts]}})
+
+    # Start handoff on prn_1 (expires_at = now + 10 < leeway 60, so next ensure_session refreshes)
+    assert {:ok, %HandoffSession{handoff_id: "clm_A"} = handoff_a} = Client.start_handoff(client)
+    assert Client.principal_id(client) == "prn_1"
+
+    # Refresh returns 401 -> fallback mint switches client to prn_2
+    Agent.update(state, fn st -> %{st | fail_refresh: true} end)
+    assert {:ok, %SessionResult{principal_id: "prn_2"}} = Client.ensure_session(client)
+    assert Client.principal_id(client) == "prn_2"
+
+    # Polling prn_1's redeemed handoff MUST NOT claim prn_2!
+    assert {:ok, %{status: "redeemed"}} = Client.poll_handoff(client, handoff_a)
+    refute Client.claimed?(client)
+    assert Client.principal_id(client) == "prn_2"
+  end
 end

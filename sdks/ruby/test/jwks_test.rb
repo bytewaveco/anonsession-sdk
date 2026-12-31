@@ -301,4 +301,117 @@ class JwksTest < Minitest::Test
       assert_equal 1, after_fetches - before_fetches, "expected exactly 1 upstream attempt during failure backoff"
     end
   end
+
+  def test_concurrent_24_thread_kid_miss_and_failure_backoff_on_unknown_kid
+    es1, es1_sign = generate_es256_key(kid: "kid-1")
+    es2, es2_sign = generate_es256_key(kid: "kid-2")
+
+    state_mu = Mutex.new
+    keys = [es1]
+    fail_upstream = false
+    fetch_count = 0
+
+    handler = lambda do |_req, res|
+      cur_keys, should_fail = state_mu.synchronize do
+        fetch_count += 1
+        [keys.dup, fail_upstream]
+      end
+
+      if should_fail
+        res.status = 503
+        res.body = "unavailable"
+      else
+        res["Content-Type"] = "application/jwk-set+json"
+        res.body = JSON.generate(keys: cur_keys.map { |k| jwk_to_h(k) })
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      verifier = AnonSession::JwksVerifier.new(
+        jwks_url: "#{base_url}/.well-known/jwks.json",
+        cache_ttl_ms: 60_000,
+        max_stale_ms: 3_600_000,
+        kid_miss_cooldown_ms: 30_000,
+        failure_backoff_ms: 5_000
+      )
+
+      now = Time.now.to_i
+      tok1 = build_jwt(
+        header: { alg: "ES256", kid: "kid-1" },
+        payload: { "sub" => "prn_1", "exp" => now + 300, "anon" => true },
+        signer: es1_sign
+      )
+      tok2 = build_jwt(
+        header: { alg: "ES256", kid: "kid-2" },
+        payload: { "sub" => "prn_2", "exp" => now + 300, "anon" => true },
+        signer: es2_sign
+      )
+      tok_unknown = build_jwt(
+        header: { alg: "ES256", kid: "kid-unknown" },
+        payload: { "sub" => "prn_3", "exp" => now + 300, "anon" => true },
+        signer: es2_sign
+      )
+
+      # Prime with kid-1
+      assert_equal "prn_1", verifier.verify_anon_token(tok1, now_sec: now).sub
+
+      # Rotate to include kid-2 and fire 24 concurrent threads simultaneously
+      state_mu.synchronize { keys = [es1, es2] }
+      before_rotate = state_mu.synchronize { fetch_count }
+
+      gate_mu = Mutex.new
+      gate_cv = ConditionVariable.new
+      go = false
+      ready_count = 0
+
+      threads = 24.times.map do
+        Thread.new do
+          gate_mu.synchronize do
+            ready_count += 1
+            gate_cv.wait(gate_mu) until go
+          end
+          verifier.verify_anon_token(tok2, now_sec: now).sub
+        end
+      end
+
+      loop do
+        break if gate_mu.synchronize { ready_count == 24 }
+
+        sleep 0.002
+      end
+      gate_mu.synchronize do
+        go = true
+        gate_cv.broadcast
+      end
+
+      results = threads.map(&:value)
+      assert_equal Array.new(24, "prn_2"), results
+      assert_equal 1, state_mu.synchronize { fetch_count } - before_rotate
+
+      # Verify failure_backoff is respected on unknown kid even when kid_miss_cooldown_ms == 0
+      backoff_verifier = AnonSession::JwksVerifier.new(
+        jwks_url: "#{base_url}/.well-known/jwks.json",
+        cache_ttl_ms: 40,
+        max_stale_ms: 3_600_000,
+        kid_miss_cooldown_ms: 0,
+        failure_backoff_ms: 5_000
+      )
+      assert_equal "prn_1", backoff_verifier.verify_anon_token(tok1, now_sec: now).sub
+
+      state_mu.synchronize { fail_upstream = true }
+      sleep 0.06
+
+      before_fail = state_mu.synchronize { fetch_count }
+      assert_equal "prn_1", backoff_verifier.verify_anon_token(tok1, now_sec: now).sub
+      assert_equal 1, state_mu.synchronize { fetch_count } - before_fail
+
+      after_fail = state_mu.synchronize { fetch_count }
+      5.times do
+        err = assert_raises(AnonSession::Error) { backoff_verifier.verify_anon_token(tok_unknown, now_sec: now) }
+        assert_equal "unknown_kid", err.code
+      end
+      assert_equal after_fail, state_mu.synchronize { fetch_count },
+                   "unknown kid must not trigger upstream refresh while in failure_backoff"
+    end
+  end
 end

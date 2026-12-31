@@ -222,13 +222,21 @@ class AnonSessionClient {
     std::exception_ptr error;
   };
 
+  struct MintOutcome {
+    MintSessionResponse session;
+    SetCookieUpdate cookie_update;
+  };
+
+  [[nodiscard]] HttpHeaders build_cookie_headers(
+      const std::optional<std::string>& cookie_token) const;
   void commit_if_current(
       std::uint64_t start_gen,
       const std::string& principal_id,
       const std::string& access_token,
       const std::optional<std::string>& refresh_token,
-      std::int64_t expires_at);
-  MintSessionResponse mint_fresh_session();
+      std::int64_t expires_at,
+      const SetCookieUpdate& cookie_update);
+  MintOutcome mint_fresh_session(const std::optional<std::string>& cookie_token);
   ActiveAnonSession acquire_session(std::uint64_t start_gen);
   RefreshSessionResponse refresh_for_generation(std::uint64_t start_gen);
 
@@ -245,6 +253,7 @@ class AnonSessionClient {
   std::optional<std::string> principal_id_;
   std::optional<std::string> access_token_;
   std::int64_t expires_at_ = 0;
+  std::optional<std::string> cookie_refresh_token_;
   bool claimed_ = false;
   std::optional<ClaimOutcome> claim_outcome_;
   std::uint64_t generation_ = 0;

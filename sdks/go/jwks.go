@@ -309,24 +309,16 @@ func NewJwksVerifier(opts JwksVerifierOptions) *JwksVerifier {
 	}
 }
 
-// RefreshKeys fetches and replaces the cached JWKS key map, coalescing concurrent refreshes.
-func (v *JwksVerifier) RefreshKeys(ctx context.Context) error {
-	v.mu.Lock()
-	if v.inflight != nil {
-		flight := v.inflight
-		v.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.err
-		case <-ctx.Done():
-			return NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", ctx.Err()))
-		}
+func waitForFlight(ctx context.Context, flight *inflightRefresh) error {
+	select {
+	case <-flight.done:
+		return flight.err
+	case <-ctx.Done():
+		return NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", ctx.Err()))
 	}
+}
 
-	flight := &inflightRefresh{done: make(chan struct{})}
-	v.inflight = flight
-	v.mu.Unlock()
-
+func (v *JwksVerifier) runReservedRefresh(ctx context.Context, flight *inflightRefresh) error {
 	keys, err := v.fetchKeys(ctx)
 
 	v.mu.Lock()
@@ -345,6 +337,33 @@ func (v *JwksVerifier) RefreshKeys(ctx context.Context) error {
 	v.mu.Unlock()
 
 	return err
+}
+
+func (v *JwksVerifier) inFailureBackoffLocked(now time.Time) bool {
+	if len(v.cachedKeys) == 0 || v.cachedAt.IsZero() {
+		return false
+	}
+	age := now.Sub(v.cachedAt)
+	return age <= v.maxStale &&
+		!v.lastFailedRefresh.IsZero() &&
+		v.failureBackoff > 0 &&
+		now.Sub(v.lastFailedRefresh) < v.failureBackoff
+}
+
+// RefreshKeys fetches and replaces the cached JWKS key map, coalescing concurrent refreshes.
+func (v *JwksVerifier) RefreshKeys(ctx context.Context) error {
+	v.mu.Lock()
+	if v.inflight != nil {
+		flight := v.inflight
+		v.mu.Unlock()
+		return waitForFlight(ctx, flight)
+	}
+
+	flight := &inflightRefresh{done: make(chan struct{})}
+	v.inflight = flight
+	v.mu.Unlock()
+
+	return v.runReservedRefresh(ctx, flight)
 }
 
 func (v *JwksVerifier) fetchKeys(ctx context.Context) (map[string]JwkKey, error) {
@@ -389,21 +408,35 @@ func (v *JwksVerifier) getKey(ctx context.Context, kid string) (JwkKey, bool, er
 	hasKeys := len(v.cachedKeys) > 0
 	age := now.Sub(v.cachedAt)
 	stale := v.cachedAt.IsZero() || age > v.cacheTTL
-	inFailureBackoff := hasKeys &&
-		age <= v.maxStale &&
-		!v.lastFailedRefresh.IsZero() &&
-		now.Sub(v.lastFailedRefresh) < v.failureBackoff
-	flight := v.inflight
+	inFailureBackoff := v.inFailureBackoffLocked(now)
 	if hasKeys && (!stale || inFailureBackoff) {
 		if key, ok := v.cachedKeys[kid]; ok {
 			v.mu.Unlock()
 			return key, true, nil
 		}
 	}
+
+	var ttlFlight *inflightRefresh
+	var isTTLLeader bool
+	if (!hasKeys || stale) && !inFailureBackoff {
+		if v.inflight != nil {
+			ttlFlight = v.inflight
+		} else {
+			ttlFlight = &inflightRefresh{done: make(chan struct{})}
+			v.inflight = ttlFlight
+			isTTLLeader = true
+		}
+	}
 	v.mu.Unlock()
 
-	if (!hasKeys || stale) && !inFailureBackoff {
-		if err := v.RefreshKeys(ctx); err != nil {
+	if ttlFlight != nil {
+		var err error
+		if isTTLLeader {
+			err = v.runReservedRefresh(ctx, ttlFlight)
+		} else {
+			err = waitForFlight(ctx, ttlFlight)
+		}
+		if err != nil {
 			v.mu.Lock()
 			stillHasKeys := len(v.cachedKeys) > 0
 			stillWithinMaxStale := !v.cachedAt.IsZero() && time.Since(v.cachedAt) <= v.maxStale
@@ -419,45 +452,50 @@ func (v *JwksVerifier) getKey(ctx context.Context, kid string) (JwkKey, bool, er
 		v.mu.Unlock()
 		return key, true, nil
 	}
-	activeFlight := v.inflight
-	if activeFlight == nil {
-		activeFlight = flight
-	}
-	v.mu.Unlock()
 
-	// Join an active refresh before applying kid-miss cooldown so concurrent callers
-	// verifying a newly rotated key don't falsely receive unknown_kid.
-	if activeFlight != nil {
-		select {
-		case <-activeFlight.done:
-		case <-ctx.Done():
-			return JwkKey{}, false, NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", ctx.Err()))
+	// Atomically join any active refresh OR reserve a new forced refresh together with
+	// lastForcedRefresh under the same mutex acquisition so concurrent callers verifying
+	// a newly rotated kid never observe a cooldown block without an in-flight refresh to join.
+	if v.inflight != nil {
+		flight := v.inflight
+		v.mu.Unlock()
+		if err := waitForFlight(ctx, flight); err != nil && ctx.Err() != nil {
+			return JwkKey{}, false, err
 		}
 		v.mu.Lock()
-		if key, ok := v.cachedKeys[kid]; ok {
-			v.mu.Unlock()
-			return key, true, nil
-		}
+		key, ok := v.cachedKeys[kid]
 		v.mu.Unlock()
+		return key, ok, nil
+	}
+
+	now = time.Now()
+	if v.inFailureBackoffLocked(now) {
+		v.mu.Unlock()
+		return JwkKey{}, false, nil
+	}
+
+	canForce := v.lastForcedRefresh.IsZero() || v.kidMissCooldown <= 0 || now.Sub(v.lastForcedRefresh) >= v.kidMissCooldown
+	if !canForce {
+		v.mu.Unlock()
+		return JwkKey{}, false, nil
+	}
+
+	v.lastForcedRefresh = now
+	forcedFlight := &inflightRefresh{done: make(chan struct{})}
+	v.inflight = forcedFlight
+	v.mu.Unlock()
+
+	if err := v.runReservedRefresh(ctx, forcedFlight); err != nil {
+		if ctx.Err() != nil {
+			return JwkKey{}, false, err
+		}
+		return JwkKey{}, false, nil
 	}
 
 	v.mu.Lock()
-	canForce := v.lastForcedRefresh.IsZero() || time.Since(v.lastForcedRefresh) >= v.kidMissCooldown
-	if canForce {
-		v.lastForcedRefresh = time.Now()
-	}
+	key, ok := v.cachedKeys[kid]
 	v.mu.Unlock()
-
-	if canForce {
-		if err := v.RefreshKeys(ctx); err == nil {
-			v.mu.Lock()
-			key, ok := v.cachedKeys[kid]
-			v.mu.Unlock()
-			return key, ok, nil
-		}
-	}
-
-	return JwkKey{}, false, nil
+	return key, ok, nil
 }
 
 // Verify verifies a compact JWS/JWT signature and validates header, expiry, issuer, audience,

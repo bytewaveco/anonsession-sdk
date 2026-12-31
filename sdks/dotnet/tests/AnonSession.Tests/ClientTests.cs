@@ -38,14 +38,13 @@ public sealed class ClientTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var httpClient = new HttpClient(handler);
         var storage = new MemoryTokenStorage();
         using var client = new AnonSessionClient(new AnonSessionClientOptions
         {
             BaseUrl = BaseUrl,
             PublishableKey = "pk_test",
             Storage = storage,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -120,13 +119,12 @@ public sealed class ClientTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var httpClient = new HttpClient(handler);
         using var client = new AnonSessionClient(new AnonSessionClientOptions
         {
             BaseUrl = BaseUrl,
             PublishableKey = "pk_test",
             AutoPow = true,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -171,7 +169,6 @@ public sealed class ClientTests
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        using var httpClient = new HttpClient(handler);
         var storage = new MemoryTokenStorage();
         await storage.SetItemAsync("anonsession.refresh_token", "asr_existing");
 
@@ -180,7 +177,7 @@ public sealed class ClientTests
             BaseUrl = BaseUrl,
             PublishableKey = "pk_test",
             Storage = storage,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -265,14 +262,13 @@ public sealed class ClientTests
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         });
 
-        using var httpClient = new HttpClient(handler);
         var storage = new MemoryTokenStorage();
         using var client = new AnonSessionClient(new AnonSessionClientOptions
         {
             BaseUrl = BaseUrl,
             PublishableKey = "pk_test",
             Storage = storage,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -368,12 +364,11 @@ public sealed class ClientTests
             });
         });
 
-        using var httpClient = new HttpClient(handler);
         using var proxyClient = new AnonSessionClient(new AnonSessionClientOptions
         {
             PublishableKey = "pk_test",
             MintEndpoint = "https://app.example.test/api/anon/session",
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
         var proxySession = await proxyClient.EnsureSessionAsync();
@@ -385,11 +380,542 @@ public sealed class ClientTests
             BaseUrl = BaseUrl,
             PublishableKey = "pk_test",
             GetTurnstileToken = _ => Task.FromResult<string?>("cf_turnstile_tok"),
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
         var tsSession = await tsClient.EnsureSessionAsync();
         Assert.Equal("prn_ts", tsSession.PrincipalId);
         Assert.Equal("cf_turnstile_tok", seenTurnstile);
+    }
+
+    [Fact]
+    public void RejectsHttpMessageHandlerWithUseCookiesEnabled()
+    {
+        using var cookieClientHandler = new HttpClientHandler { UseCookies = true };
+        using var cookieSocketsHandler = new SocketsHttpHandler { UseCookies = true };
+        using var wrappedCookieHandler = new PassthroughDelegatingHandler(new SocketsHttpHandler { UseCookies = true });
+        using var isolatedClientHandler = new HttpClientHandler { UseCookies = false };
+        using var isolatedSocketsHandler = new SocketsHttpHandler { UseCookies = false };
+
+        Assert.Throws<ArgumentException>(() => new AnonSessionClient(new AnonSessionClientOptions
+        {
+            PublishableKey = "pk_test",
+            HttpMessageHandler = cookieClientHandler,
+        }));
+        Assert.Throws<ArgumentException>(() => new AnonSessionClient(new AnonSessionClientOptions
+        {
+            PublishableKey = "pk_test",
+            Transport = SessionTransport.Cookie,
+            HttpMessageHandler = cookieSocketsHandler,
+        }));
+        Assert.Throws<ArgumentException>(() => new AnonSessionClient(new AnonSessionClientOptions
+        {
+            PublishableKey = "pk_test",
+            HttpMessageHandler = wrappedCookieHandler,
+        }));
+
+        using var ok1 = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            PublishableKey = "pk_test",
+            HttpMessageHandler = isolatedClientHandler,
+        });
+        using var ok2 = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            PublishableKey = "pk_test",
+            Transport = SessionTransport.Cookie,
+            HttpMessageHandler = isolatedSocketsHandler,
+        });
+    }
+
+    [Fact]
+    public async Task ColdHydrateWithoutRefreshTokenClearsPriorPersistedTokenWhileSamePrincipalPreservesIt()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var storage = new MemoryTokenStorage();
+        await storage.SetItemAsync("anonsession.refresh_token", "asr_prior_process");
+
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = new StubHttpMessageHandler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))),
+            TimeProvider = time,
+        });
+
+        // Cold hydrate (PrincipalId was null) with refreshToken == null MUST clear prior stored token
+        await client.HydrateAsync("prn_new", "jwt_new", null, now.AddMinutes(5).ToUnixTimeSeconds());
+        Assert.Equal("prn_new", client.PrincipalId);
+        Assert.Null(await storage.GetItemAsync("anonsession.refresh_token"));
+
+        // Hydrate with a refresh token, then re-hydrate the EXACT SAME principal without refresh token -> preserved
+        await client.HydrateAsync("prn_new", "jwt_new_2", "asr_new", now.AddMinutes(5).ToUnixTimeSeconds());
+        Assert.Equal("asr_new", await storage.GetItemAsync("anonsession.refresh_token"));
+
+        await client.HydrateAsync("prn_new", "jwt_new_3", null, now.AddMinutes(5).ToUnixTimeSeconds());
+        Assert.Equal("asr_new", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
+    [Fact]
+    public async Task CookieModeManagesAsRefreshExplicitlyAndClearsOnResetRevokeHandoffAndStaleCommit()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var seenCookies = new List<string?>();
+        var mintCount = 0;
+        var mintPaused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pauseNextMint = false;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var cookieHeader = req.Headers.TryGetValues("Cookie", out var vals) ? string.Join("; ", vals) : null;
+            seenCookies.Add(cookieHeader);
+
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/sessions/refresh")
+            {
+                if (cookieHeader is null)
+                {
+                    return TestCrypto.JsonResponse(
+                        new { error = new { code = "missing_refresh_token", message = "Missing cookie" } },
+                        HttpStatusCode.Unauthorized);
+                }
+
+                var res = TestCrypto.JsonResponse(new RefreshSessionResponse
+                {
+                    PrincipalId = "prn_cookie",
+                    AccessToken = "jwt_refreshed",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = time.GetUtcNow().AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                });
+                res.Headers.TryAddWithoutValidation("Set-Cookie", "other=ignore_me; Path=/");
+                res.Headers.TryAddWithoutValidation("Set-Cookie", "as_refresh=asr_cookie_v2; HttpOnly; Secure; Path=/");
+                return res;
+            }
+
+            if (path == "/v1/sessions")
+            {
+                var n = Interlocked.Increment(ref mintCount);
+                if (pauseNextMint)
+                {
+                    pauseNextMint = false;
+                    mintPaused.TrySetResult();
+                    await releaseMint.Task.WaitAsync(ct);
+                }
+
+                var res = TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = $"prn_cookie_{n}",
+                    AccessToken = $"jwt_mint_{n}",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = time.GetUtcNow().AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                });
+                res.Headers.TryAddWithoutValidation("Set-Cookie", "ignored_cookie=xyz; Path=/");
+                res.Headers.TryAddWithoutValidation("Set-Cookie", $"as_refresh=asr_cookie_mint_{n}; HttpOnly; Path=/");
+                return res;
+            }
+
+            if (path == "/v1/sessions/revoke")
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            if (path == "/v1/claims/handoff")
+            {
+                return TestCrypto.JsonResponse(new HandoffClaimStarted
+                {
+                    HandoffId = "clm_cookie_h1",
+                    ClaimCode = "COOK-1234",
+                    ExpiresAt = now.AddMinutes(5).ToUnixTimeSeconds(),
+                });
+            }
+
+            if (path == "/v1/claims/handoff/poll")
+            {
+                return TestCrypto.JsonResponse(new HandoffPollResponse
+                {
+                    Status = HandoffStatus.Redeemed,
+                    Claim = new ClaimOutcome
+                    {
+                        Outcome = ClaimOutcomeKind.Promoted,
+                        PrincipalId = "prn_cookie_claimed",
+                        Provider = "workos",
+                        ProviderUserId = "usr_1",
+                        ContextJson = "{}",
+                        ShouldWriteExternalId = true,
+                        IdempotentReplay = false,
+                    },
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Transport = SessionTransport.Cookie,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        // 1. Initial mint stores ONLY as_refresh (ignoring other Set-Cookie headers)
+        await client.EnsureSessionAsync();
+        time.Advance(TimeSpan.FromSeconds(280));
+        await client.EnsureSessionAsync();
+        Assert.Equal("as_refresh=asr_cookie_mint_1", seenCookies[^1]);
+
+        // 2. Rotated cookie is used on next refresh
+        time.Advance(TimeSpan.FromSeconds(280));
+        await client.EnsureSessionAsync();
+        Assert.Equal("as_refresh=asr_cookie_v2", seenCookies[^1]);
+
+        // 3. ResetAsync clears as_refresh cookie state -> next refresh sends NO Cookie header
+        await client.ResetAsync();
+        await client.EnsureSessionAsync();
+        Assert.Null(seenCookies[^2]); // refresh after reset had no Cookie -> 401 -> mint #2
+
+        // 4. RevokeAsync clears as_refresh cookie state
+        await client.RevokeAsync();
+        Assert.Equal("as_refresh=asr_cookie_mint_2", seenCookies[^1]); // revoke sent the active cookie
+        await client.EnsureSessionAsync();
+        Assert.Null(seenCookies[^2]); // refresh after revoke had no Cookie -> 401 -> mint #3
+
+        // 5. Redeemed PollHandoffAsync clears as_refresh cookie state immediately (even before ResetAsync)
+        var handoff = await client.StartHandoffAsync();
+        Assert.Equal("as_refresh=asr_cookie_mint_3", seenCookies[^1]);
+        await client.PollHandoffAsync(handoff);
+        Assert.True(client.IsClaimed);
+        await client.RevokeAsync();
+        Assert.Null(seenCookies[^1]); // revoke after redeemed handoff has NO Cookie header!
+        await client.ResetAsync();
+
+        // 6. Mid-flight ResetAsync prevents stale Set-Cookie from committing
+        pauseNextMint = true;
+        var staleMintTask = client.EnsureSessionAsync();
+        await mintPaused.Task;
+        await client.ResetAsync();
+        releaseMint.SetResult();
+        await staleMintTask;
+
+        // Next EnsureSessionAsync must NOT send the stale cookie from mint #4
+        await client.EnsureSessionAsync();
+        Assert.Null(seenCookies[^2]);
+    }
+
+    [Fact]
+    public async Task DelayedStorageWriteIsSerializedWithResetAsync()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var setStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseSet = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var storage = new DelayedTokenStorage(setStarted, releaseSet);
+
+        var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/sessions")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_delayed",
+                    AccessToken = "jwt_delayed",
+                    RefreshToken = "asr_delayed",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                }));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        var ensureTask = client.EnsureSessionAsync();
+        await setStarted.Task;
+
+        // ResetAsync starts while CommitIfCurrentAsync is blocked in storage.SetItemAsync
+        var resetTask = client.ResetAsync();
+        Assert.False(resetTask.IsCompleted);
+
+        releaseSet.SetResult();
+        await Task.WhenAll(ensureTask, resetTask);
+
+        // ResetAsync MUST have run strictly after CommitIfCurrentAsync finished, leaving both memory and storage empty
+        Assert.Null(client.PrincipalId);
+        Assert.Null(await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
+    [Fact]
+    public async Task InitialHydrateInvalidatesInflightMintAndDetachesFlight()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var mintStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseMint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/sessions")
+            {
+                mintStarted.TrySetResult();
+                await releaseMint.Task.WaitAsync(ct);
+                return TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_stale_mint",
+                    AccessToken = "jwt_stale_mint",
+                    RefreshToken = "asr_stale_mint",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var storage = new MemoryTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        // Cold client (PrincipalId is null) starts an in-flight mint
+        var inflightMint = client.EnsureSessionAsync();
+        await mintStarted.Task;
+
+        // Initial HydrateAsync MUST increment generation and detach _inflightSession
+        await client.HydrateAsync("prn_hydrated", "jwt_hydrated", "asr_hydrated", now.AddMinutes(5).ToUnixTimeSeconds());
+
+        // Subsequent EnsureSessionAsync immediately returns hydrated session without joining stale mint
+        var active = await client.EnsureSessionAsync();
+        Assert.Equal("prn_hydrated", active.PrincipalId);
+        Assert.Equal("jwt_hydrated", active.AccessToken);
+
+        // Stale mint finishes later and MUST NOT overwrite hydrated state or storage
+        releaseMint.SetResult();
+        await inflightMint;
+        Assert.Equal("prn_hydrated", client.PrincipalId);
+        Assert.Equal("asr_hydrated", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
+    [Fact]
+    public async Task PostRevokeDoesNotJoinRevokedFlight()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var firstMintStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFirstMint = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mintCallCount = 0;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/sessions")
+            {
+                var n = Interlocked.Increment(ref mintCallCount);
+                if (n == 1)
+                {
+                    firstMintStarted.TrySetResult();
+                    await releaseFirstMint.Task.WaitAsync(ct);
+                    return TestCrypto.JsonResponse(new MintSessionResponse
+                    {
+                        PrincipalId = "prn_revoked_flight",
+                        AccessToken = "jwt_revoked_flight",
+                        RefreshToken = "asr_revoked_flight",
+                        TokenType = "Bearer",
+                        ExpiresIn = 300,
+                        ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                        Alg = SigningAlgorithm.ES256,
+                    });
+                }
+
+                return TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_fresh_after_revoke",
+                    AccessToken = "jwt_fresh_after_revoke",
+                    RefreshToken = "asr_fresh_after_revoke",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                });
+            }
+
+            if (req.RequestUri.AbsolutePath == "/v1/sessions/revoke")
+            {
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var storage = new MemoryTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        var revokedFlight = client.EnsureSessionAsync();
+        await firstMintStarted.Task;
+
+        // Revoke detaches the in-flight session even while flight #1 is still blocked
+        await client.RevokeAsync();
+
+        // Post-revoke EnsureSessionAsync must start flight #2 instead of joining blocked flight #1
+        var fresh = await client.EnsureSessionAsync();
+        Assert.Equal("prn_fresh_after_revoke", fresh.PrincipalId);
+        Assert.Equal(2, mintCallCount);
+
+        // Unblock flight #1 -> must NOT clobber flight #2
+        releaseFirstMint.SetResult();
+        await revokedFlight;
+        Assert.Equal("prn_fresh_after_revoke", client.PrincipalId);
+        Assert.Equal("asr_fresh_after_revoke", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
+    [Fact]
+    public async Task InternalCommitChangingPrincipalInvalidatesPriorHandoffs()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+
+        var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/claims/handoff")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(new HandoffClaimStarted
+                {
+                    HandoffId = "clm_old_principal_a",
+                    ClaimCode = "OLD1-AAAA",
+                    ExpiresAt = now.AddMinutes(10).ToUnixTimeSeconds(),
+                }));
+            }
+
+            if (path == "/v1/sessions/refresh")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(
+                    new { error = new { code = "refresh_token_expired", message = "Expired" } },
+                    HttpStatusCode.Unauthorized));
+            }
+
+            if (path == "/v1/sessions")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_principal_b",
+                    AccessToken = "jwt_b",
+                    RefreshToken = "asr_b",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                }));
+            }
+
+            if (path == "/v1/claims/handoff/poll")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(new HandoffPollResponse
+                {
+                    Status = HandoffStatus.Redeemed,
+                    Claim = new ClaimOutcome
+                    {
+                        Outcome = ClaimOutcomeKind.Promoted,
+                        PrincipalId = "prn_principal_a",
+                        Provider = "workos",
+                        ProviderUserId = "usr_a",
+                        ContextJson = "{}",
+                        ShouldWriteExternalId = true,
+                        IdempotentReplay = false,
+                    },
+                }));
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var storage = new MemoryTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        // Hydrate Principal A and start handoff bound to Principal A
+        await client.HydrateAsync("prn_principal_a", "jwt_a", "asr_a", now.AddSeconds(60).ToUnixTimeSeconds());
+        var handoffA = await client.StartHandoffAsync();
+
+        // Advance past expiry; refresh gets 401 -> internal commit mints Principal B
+        time.Advance(TimeSpan.FromSeconds(120));
+        var sessionB = await client.EnsureSessionAsync();
+        Assert.Equal("prn_principal_b", sessionB.PrincipalId);
+
+        // Polling Principal A's handoff MUST NOT claim Principal B!
+        await client.PollHandoffAsync(handoffA);
+        Assert.False(client.IsClaimed);
+        Assert.Equal("prn_principal_b", client.PrincipalId);
+        Assert.Equal("asr_b", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
+    private sealed class PassthroughDelegatingHandler : DelegatingHandler
+    {
+        public PassthroughDelegatingHandler(HttpMessageHandler inner)
+            : base(inner)
+        {
+        }
+    }
+
+    private sealed class DelayedTokenStorage : ITokenStorage
+    {
+        private readonly MemoryTokenStorage _inner = new();
+        private readonly TaskCompletionSource _setStarted;
+        private readonly TaskCompletionSource _releaseSet;
+
+        public DelayedTokenStorage(TaskCompletionSource setStarted, TaskCompletionSource releaseSet)
+        {
+            _setStarted = setStarted;
+            _releaseSet = releaseSet;
+        }
+
+        public ValueTask<string?> GetItemAsync(string key, CancellationToken cancellationToken = default) =>
+            _inner.GetItemAsync(key, cancellationToken);
+
+        public async ValueTask SetItemAsync(string key, string value, CancellationToken cancellationToken = default)
+        {
+            _setStarted.TrySetResult();
+            await _releaseSet.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            await _inner.SetItemAsync(key, value, cancellationToken).ConfigureAwait(false);
+        }
+
+        public ValueTask RemoveItemAsync(string key, CancellationToken cancellationToken = default) =>
+            _inner.RemoveItemAsync(key, cancellationToken);
     }
 }

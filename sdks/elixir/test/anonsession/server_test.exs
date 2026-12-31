@@ -156,6 +156,27 @@ defmodule AnonSession.ServerTest do
     assert %VerifiedSession{principal_id: "prn_guest", context: %{"utm" => "ads"}} =
              Server.verify_headers(server, conn_like)
 
+    # Server.verify_token must ignore require_anon: false and require_exp: false
+    non_anon_tok =
+      TestCryptoHelper.make_jwt(
+        %{"alg" => "ES256", "kid" => "kid-srv"},
+        Map.put(guest_payload, "anon", false),
+        es_sign
+      )
+
+    no_exp_tok =
+      TestCryptoHelper.make_jwt(
+        %{"alg" => "ES256", "kid" => "kid-srv"},
+        Map.delete(guest_payload, "exp"),
+        es_sign
+      )
+
+    assert {:error, %Error{status: 401, code: "not_anonymous"}} =
+             Server.verify_token(server, non_anon_tok, require_anon: false)
+
+    assert {:error, %Error{status: 401, code: "missing_exp"}} =
+             Server.verify_token(server, no_exp_tok, require_exp: false)
+
     assert {:ok, %ResolveResult{kind: :anonymous, is_anonymous: true} = anon_res} =
              Server.resolve(server, conn_like)
 

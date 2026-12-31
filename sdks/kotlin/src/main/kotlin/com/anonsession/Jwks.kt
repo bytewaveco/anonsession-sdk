@@ -14,7 +14,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.math.BigInteger
 import java.net.URI
@@ -436,7 +435,10 @@ public class JwksVerifier(
             return
         }
 
-        val flight = owned!!
+        executeRefresh(owned!!)
+    }
+
+    private suspend fun executeRefresh(flight: CompletableDeferred<Unit>) {
         try {
             val fetched = fetchKeys()
             val now = monotonicMs()
@@ -522,31 +524,54 @@ public class JwksVerifier(
         }
     }
 
+    private fun isInFailureBackoffLocked(now: Long): Boolean {
+        val cachedAt = cachedAtMs ?: return false
+        val lastFailed = lastFailedRefreshMs ?: return false
+        if (cachedKeys.isEmpty()) return false
+        val ageMs = now - cachedAt
+        return ageMs <= maxStaleMs && (now - lastFailed) < failureBackoffMs
+    }
+
     private suspend fun getKey(kid: String): JwkKey? {
-        val initialCheck = mutex.withLock {
+        var fastHit: JwkKey? = null
+        var normalExisting: CompletableDeferred<Unit>? = null
+        var normalOwned: CompletableDeferred<Unit>? = null
+
+        mutex.withLock {
             val now = monotonicMs()
             val hasKeys = cachedKeys.isNotEmpty()
             val ageMs = cachedAtMs?.let { now - it }
             val stale = ageMs == null || ageMs > cacheTtlMs
-            val inFailureBackoff = hasKeys &&
-                ageMs != null &&
-                ageMs <= maxStaleMs &&
-                lastFailedRefreshMs != null &&
-                (now - lastFailedRefreshMs!!) < failureBackoffMs
+            val inFailureBackoff = isInFailureBackoffLocked(now)
 
-            val fastHit = if (hasKeys && (!stale || inFailureBackoff)) cachedKeys[kid] else null
-            Triple(fastHit, (!hasKeys || stale) && !inFailureBackoff, inflightRefresh)
+            if (hasKeys && (!stale || inFailureBackoff)) {
+                val hit = cachedKeys[kid]
+                if (hit != null) {
+                    fastHit = hit
+                    return@withLock
+                }
+            }
+            if ((!hasKeys || stale) && !inFailureBackoff) {
+                val current = inflightRefresh
+                if (current != null) {
+                    normalExisting = current
+                } else {
+                    val created = CompletableDeferred<Unit>()
+                    inflightRefresh = created
+                    normalOwned = created
+                }
+            }
         }
 
-        val fastHit = initialCheck.first
         if (fastHit != null) return fastHit
 
-        val needsRefresh = initialCheck.second
-        val initialFlight = initialCheck.third
-
-        if (needsRefresh) {
+        if (normalExisting != null || normalOwned != null) {
             try {
-                refreshKeys()
+                if (normalExisting != null) {
+                    normalExisting!!.await()
+                } else {
+                    executeRefresh(normalOwned!!)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
@@ -560,54 +585,85 @@ public class JwksVerifier(
             }
         }
 
-        val afterRefresh = mutex.withLock {
-            cachedKeys[kid] to (inflightRefresh ?: initialFlight)
+        var hitAfterNormal: JwkKey? = null
+        var activeFlight: CompletableDeferred<Unit>? = null
+        var ownedForced: CompletableDeferred<Unit>? = null
+
+        mutex.withLock {
+            val hit = cachedKeys[kid]
+            if (hit != null) {
+                hitAfterNormal = hit
+                return@withLock
+            }
+            val current = inflightRefresh
+            if (current != null) {
+                activeFlight = current
+            } else {
+                val now = monotonicMs()
+                val inFailureBackoff = isInFailureBackoffLocked(now)
+                val cooldownElapsed = lastForcedRefreshMs == null || (now - lastForcedRefreshMs!!) >= kidMissCooldownMs
+                if (!inFailureBackoff && cooldownElapsed) {
+                    lastForcedRefreshMs = now
+                    val created = CompletableDeferred<Unit>()
+                    inflightRefresh = created
+                    ownedForced = created
+                }
+            }
         }
-        if (afterRefresh.first != null) return afterRefresh.first
+
+        if (hitAfterNormal != null) return hitAfterNormal
 
         // Join an active refresh before applying kid-miss cooldown so concurrent callers
         // verifying a newly rotated key do not spuriously receive unknown_kid.
-        val activeFlight = afterRefresh.second
         if (activeFlight != null) {
             try {
-                activeFlight.await()
+                activeFlight!!.await()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
-                // Fall through to inspect cache / cooldown
+                // Fall through to inspect cache / backoff / cooldown
             }
-            val hitAfterJoin = mutex.withLock { cachedKeys[kid] }
-            if (hitAfterJoin != null) return hitAfterJoin
-        }
 
-        val (flightToJoin, canForce) = mutex.withLock {
-            val currentFlight = inflightRefresh
-            if (currentFlight != null) {
-                currentFlight to false
-            } else {
-                val now = monotonicMs()
-                val allowed = lastForcedRefreshMs == null || (now - lastForcedRefreshMs!!) >= kidMissCooldownMs
-                if (allowed) {
-                    lastForcedRefreshMs = now
+            var hitAfterJoin: JwkKey? = null
+            var secondFlight: CompletableDeferred<Unit>? = null
+            mutex.withLock {
+                val hit = cachedKeys[kid]
+                if (hit != null) {
+                    hitAfterJoin = hit
+                    return@withLock
                 }
-                null to allowed
+                val current = inflightRefresh
+                if (current != null) {
+                    secondFlight = current
+                } else {
+                    val now = monotonicMs()
+                    val inFailureBackoff = isInFailureBackoffLocked(now)
+                    val cooldownElapsed = lastForcedRefreshMs == null || (now - lastForcedRefreshMs!!) >= kidMissCooldownMs
+                    if (!inFailureBackoff && cooldownElapsed) {
+                        lastForcedRefreshMs = now
+                        val created = CompletableDeferred<Unit>()
+                        inflightRefresh = created
+                        ownedForced = created
+                    }
+                }
+            }
+
+            if (hitAfterJoin != null) return hitAfterJoin
+            if (secondFlight != null) {
+                try {
+                    secondFlight!!.await()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    return null
+                }
+                return mutex.withLock { cachedKeys[kid] }
             }
         }
 
-        if (flightToJoin != null) {
+        if (ownedForced != null) {
             try {
-                flightToJoin.await()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Throwable) {
-                return null
-            }
-            return mutex.withLock { cachedKeys[kid] }
-        }
-
-        if (canForce) {
-            try {
-                refreshKeys()
+                executeRefresh(ownedForced!!)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Throwable) {
@@ -779,14 +835,8 @@ public class JwksVerifier(
             token = token,
             options = VerifyJwtOptions(requireAnon = true, requireExp = true, nowSec = nowSec),
         )
-        val normalized = if (raw["aud"] is JsonArray) {
-            val firstAud = (raw["aud"] as JsonArray).firstOrNull()?.jsonPrimitive?.contentOrNull ?: ""
-            JsonObject(raw.toMutableMap().apply { put("aud", JsonPrimitive(firstAud)) })
-        } else {
-            raw
-        }
         return try {
-            AnonJson.decodeFromJsonElement(AnonJwtClaims.serializer(), normalized)
+            AnonJson.decodeFromJsonElement(AnonJwtClaims.serializer(), raw)
         } catch (e: Exception) {
             throw AnonSessionException(401, "malformed_jwt", "Anonymous JWT claims decode failed: ${e.message}", cause = e)
         }

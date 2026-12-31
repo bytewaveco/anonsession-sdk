@@ -1,10 +1,12 @@
 package com.anonsession
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -15,9 +17,13 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.net.CookieManager
 import java.net.InetSocketAddress
+import java.net.http.HttpClient
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -316,16 +322,35 @@ class AnonSessionClientTest {
         val now = System.currentTimeMillis() / 1000L
         val lastCookieOnRefresh = AtomicReference<String?>(null)
 
+        // Both bearer and cookie clients must reject a custom HttpClient with a CookieHandler
+        val withCookieHandler = HttpClient.newBuilder().cookieHandler(CookieManager()).build()
+        assertThrows(IllegalArgumentException::class.java) {
+            AnonSessionClient(ClientOptions(publishableKey = "pk_test", transport = SessionTransport.BEARER, httpClient = withCookieHandler))
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            AnonSessionClient(ClientOptions(publishableKey = "pk_test", transport = SessionTransport.COOKIE, httpClient = withCookieHandler))
+        }
+
         val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
         server.executor = Executors.newCachedThreadPool()
         val counter = AtomicInteger(0)
         server.createContext("/v1/sessions") { ex ->
             val id = counter.incrementAndGet()
+            ex.responseHeaders.add("Set-Cookie", "unrelated=evil_cookie; Path=/")
+            ex.responseHeaders.add("Set-Cookie", "as_refresh=cookie_val_$id; Path=/; HttpOnly")
             respondJson(
                 ex,
                 200,
                 """{"principal_id":"prn_c$id","access_token":"jwt_c$id","refresh_token":null,"token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
-                headers = mapOf("Set-Cookie" to "as_refresh=cookie_val_$id; Path=/; HttpOnly"),
+            )
+        }
+        server.createContext("/api/proxy-cookie-mint") { ex ->
+            ex.responseHeaders.add("Set-Cookie", "other_proxy=ignore; Path=/")
+            ex.responseHeaders.add("Set-Cookie", "as_refresh=cookie_proxy_1; Path=/; HttpOnly")
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_cproxy","access_token":"jwt_cproxy","refresh_token":null,"token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
             )
         }
         server.createContext("/v1/sessions/refresh") { ex ->
@@ -355,15 +380,37 @@ class AnonSessionClientTest {
                 ClientOptions(baseUrl = baseUrl, publishableKey = "pk_test", transport = SessionTransport.BEARER),
             )
 
-            // Cookie client A mints and stores cookie_val_1 in its own CookieManager
+            // Cookie client A mints and stores only as_refresh=cookie_val_1
             assertEquals("prn_c1", cookieClientA.ensureSession().principalId)
             cookieClientA.refresh()
-            assertTrue(lastCookieOnRefresh.get()?.contains("as_refresh=cookie_val_1") == true)
+            assertEquals("as_refresh=cookie_val_1", lastCookieOnRefresh.get())
 
-            // Cookie client B has an isolated jar and gets cookie_val_2
+            // Cookie client B has isolated cookie state and gets cookie_val_2
             assertEquals("prn_c2", cookieClientB.ensureSession().principalId)
             cookieClientB.refresh()
-            assertTrue(lastCookieOnRefresh.get()?.contains("as_refresh=cookie_val_2") == true)
+            assertEquals("as_refresh=cookie_val_2", lastCookieOnRefresh.get())
+
+            // reset() clears cookie-mode as_refresh
+            cookieClientA.reset()
+            lastCookieOnRefresh.set("sentinel")
+            assertThrows(AnonSessionException::class.java) {
+                runBlocking { cookieClientA.refresh() }
+            }
+            assertNull(lastCookieOnRefresh.get(), "reset() must clear cookie-mode as_refresh")
+            assertEquals("prn_c3", cookieClientA.ensureSession().principalId)
+
+            // mintEndpoint in cookie mode captures only as_refresh
+            val cookieProxyClient = AnonSessionClient(
+                ClientOptions(
+                    baseUrl = baseUrl,
+                    publishableKey = "pk_test",
+                    transport = SessionTransport.COOKIE,
+                    mintEndpoint = "$baseUrl/api/proxy-cookie-mint",
+                ),
+            )
+            assertEquals("prn_cproxy", cookieProxyClient.ensureSession().principalId)
+            cookieProxyClient.refresh()
+            assertEquals("as_refresh=cookie_proxy_1", lastCookieOnRefresh.get())
 
             // Bearer client ignores Set-Cookie completely
             bearerClient.ensureSession()
@@ -372,6 +419,179 @@ class AnonSessionClientTest {
                 runBlocking { bearerClient.refresh() }
             }
             assertNull(lastCookieOnRefresh.get())
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `cold hydrate clears old token initial hydrate and revoke detach inflight and principal change invalidates handoff`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+
+        // 1. Cold hydration without refreshToken clears prior persisted bearer refresh token
+        val coldStorage = MemoryStorage()
+        coldStorage.setItem("anonsession.refresh_token", "asr_prior_run")
+        val coldClient = AnonSessionClient(ClientOptions(publishableKey = "pk_test", storage = coldStorage))
+        coldClient.hydrate("prn_cold", "jwt_cold", null, now + 600)
+        assertEquals("prn_cold", coldClient.principalId)
+        assertNull(coldStorage.getItem("anonsession.refresh_token"))
+
+        // Warm same-principal hydration without refreshToken preserves stored token
+        coldClient.hydrate("prn_cold", "jwt_cold", "asr_cold", now + 600)
+        coldClient.hydrate("prn_cold", "jwt_cold_2", null, now + 600)
+        assertEquals("asr_cold", coldStorage.getItem("anonsession.refresh_token"))
+
+        // 2. Initial hydrate invalidates in-flight mint
+        val mint1Entered = CompletableDeferred<Unit>()
+        val mint1Release = CountDownLatch(1)
+        val revMintEntered = CompletableDeferred<Unit>()
+        val revMintRelease = CountDownLatch(1)
+        val cookieMintEntered = CompletableDeferred<Unit>()
+        val cookieMintRelease = CountDownLatch(1)
+        val revSeq = AtomicInteger(0)
+        val lastCookie = AtomicReference<String?>(null)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/hydrate/v1/sessions") { ex ->
+            mint1Entered.complete(Unit)
+            mint1Release.await(5, TimeUnit.SECONDS)
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_stale","access_token":"jwt_stale","refresh_token":"asr_stale","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
+            )
+        }
+        server.createContext("/revoke/v1/sessions") { ex ->
+            val n = revSeq.incrementAndGet()
+            if (n == 1) {
+                revMintEntered.complete(Unit)
+                revMintRelease.await(5, TimeUnit.SECONDS)
+            }
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_rev_$n","access_token":"jwt_rev_$n","refresh_token":"asr_rev_$n","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
+            )
+        }
+        server.createContext("/revoke/v1/sessions/revoke") { ex ->
+            ex.sendResponseHeaders(204, -1)
+            ex.responseBody.close()
+        }
+        server.createContext("/cookie/v1/sessions") { ex ->
+            cookieMintEntered.complete(Unit)
+            cookieMintRelease.await(5, TimeUnit.SECONDS)
+            ex.responseHeaders.add("Set-Cookie", "as_refresh=asr_stale_cookie; Path=/; HttpOnly")
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_stale_c","access_token":"jwt_stale_c","refresh_token":null,"token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
+            )
+        }
+        server.createContext("/cookie/v1/sessions/refresh") { ex ->
+            lastCookie.set(ex.requestHeaders.getFirst("Cookie"))
+            respondJson(ex, 401, """{"error":{"code":"missing_refresh_token","message":"missing"}}""")
+        }
+        server.createContext("/handoff/v1/claims/handoff") { ex ->
+            respondJson(ex, 200, """{"handoff_id":"clm_h_old","claim_code":"AAAA-BBBB","expires_at":${now + 600}}""")
+        }
+        server.createContext("/handoff/v1/sessions/refresh") { ex ->
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_B","access_token":"jwt_B","refresh_token":"asr_B","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256"}""",
+            )
+        }
+        server.createContext("/handoff/v1/claims/handoff/poll") { ex ->
+            respondJson(
+                ex,
+                200,
+                """
+                {
+                  "status": "redeemed",
+                  "claim": {
+                    "outcome": "promoted",
+                    "principal_id": "prn_A_claimed",
+                    "merged_from_principal_id": null,
+                    "provider": "workos",
+                    "provider_user_id": "usr_1",
+                    "context_json": "{}",
+                    "should_write_external_id": true,
+                    "idempotent_replay": false
+                  }
+                }
+                """.trimIndent(),
+            )
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+            // 2. Initial hydrate invalidates pending mint
+            val hydrateStorage = MemoryStorage()
+            val hydrateClient = AnonSessionClient(
+                ClientOptions(baseUrl = "$baseUrl/hydrate", publishableKey = "pk_test", storage = hydrateStorage),
+            )
+            val staleJob = async { hydrateClient.ensureSession() }
+            withTimeout(5_000L) { mint1Entered.await() }
+            hydrateClient.hydrate("prn_hydrated", "jwt_hydrated", "asr_hydrated", now + 600)
+            mint1Release.countDown()
+            staleJob.await()
+            assertEquals("prn_hydrated", hydrateClient.principalId)
+            assertEquals("asr_hydrated", hydrateStorage.getItem("anonsession.refresh_token"))
+
+            // 3. Post-revoke ensureSession must NOT join revoked inflight
+            val revStorage = MemoryStorage()
+            val revClient = AnonSessionClient(
+                ClientOptions(baseUrl = "$baseUrl/revoke", publishableKey = "pk_test", storage = revStorage),
+            )
+            val revokedJob = async { revClient.ensureSession() }
+            withTimeout(5_000L) { revMintEntered.await() }
+            revClient.revoke()
+
+            val freshSess = revClient.ensureSession()
+            assertEquals("prn_rev_2", freshSess.principalId)
+            revMintRelease.countDown()
+            revokedJob.await()
+            assertEquals("prn_rev_2", revClient.principalId)
+            assertEquals("asr_rev_2", revStorage.getItem("anonsession.refresh_token"))
+
+            // 4. Stale cookie-mode mint interrupted by reset() does NOT capture Set-Cookie
+            val cookieClient = AnonSessionClient(
+                ClientOptions(baseUrl = "$baseUrl/cookie", publishableKey = "pk_test", transport = SessionTransport.COOKIE),
+            )
+            val staleCookieJob = async { cookieClient.ensureSession() }
+            withTimeout(5_000L) { cookieMintEntered.await() }
+            cookieClient.reset()
+            cookieMintRelease.countDown()
+            staleCookieJob.await()
+
+            lastCookie.set("sentinel")
+            assertThrows(AnonSessionException::class.java) {
+                runBlocking { cookieClient.refresh() }
+            }
+            assertNull(lastCookie.get(), "Stale cookie-mode mint must not capture Set-Cookie after reset()")
+
+            // 5. Internal commit changing principal invalidates old handoffGenerations
+            val handoffStorage = MemoryStorage()
+            val handoffClient = AnonSessionClient(
+                ClientOptions(baseUrl = "$baseUrl/handoff", publishableKey = "pk_test", storage = handoffStorage),
+            )
+            handoffClient.hydrate("prn_A", "jwt_A", "asr_A", now + 600)
+            val handoffForA = handoffClient.startHandoff()
+
+            // Refresh switches principal from prn_A to prn_B via commitIfCurrent
+            val refreshed = handoffClient.refresh()
+            assertEquals("prn_B", refreshed.principalId)
+            assertEquals("asr_B", handoffStorage.getItem("anonsession.refresh_token"))
+
+            // Redeemed poll for old handoffForA must NOT claim or clobber prn_B
+            val pollRes = handoffClient.pollHandoff(handoffForA)
+            assertEquals(HandoffStatus.REDEEMED, pollRes.status)
+            assertFalse(handoffClient.isClaimed)
+            assertEquals("prn_B", handoffClient.principalId)
+            assertEquals("asr_B", handoffStorage.getItem("anonsession.refresh_token"))
         } finally {
             server.stop(0)
         }

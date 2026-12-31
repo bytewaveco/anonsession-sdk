@@ -32,13 +32,12 @@ public sealed class JwksTests
             }));
         });
 
-        using var httpClient = new HttpClient(handler);
         using var verifier = new JwksVerifier(new JwksVerifierOptions
         {
             JwksUrl = JwksUrl,
             ExpectedIssuer = Issuer,
             ExpectedAudience = ProjectId,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -61,7 +60,7 @@ public sealed class JwksTests
         var verifiedArrayAud = await verifier.VerifyAnonTokenAsync(signEs(arrayAudClaims));
         Assert.Equal(ProjectId, verifiedArrayAud.Aud);
 
-        // Caller-owned HttpClient must not be disposed when verifier disposes
+        // Caller-owned HttpMessageHandler must not be disposed when verifier disposes
         verifier.Dispose();
         Assert.False(handler.Disposed);
     }
@@ -77,13 +76,12 @@ public sealed class JwksTests
 
         var handler = new StubHttpMessageHandler((_, _) =>
             Task.FromResult(TestCrypto.JsonResponse(new JwksDocument { Keys = [esJwk, mismatchJwk] })));
-        using var httpClient = new HttpClient(handler);
         using var verifier = new JwksVerifier(new JwksVerifierOptions
         {
             JwksUrl = JwksUrl,
             ExpectedIssuer = Issuer,
             ExpectedAudience = ProjectId,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -144,14 +142,13 @@ public sealed class JwksTests
             return TestCrypto.JsonResponse(new JwksDocument { Keys = [k1, k2] });
         });
 
-        using var httpClient = new HttpClient(handler);
         using var verifier = new JwksVerifier(new JwksVerifierOptions
         {
             JwksUrl = JwksUrl,
             ExpectedIssuer = Issuer,
             ExpectedAudience = ProjectId,
             KidMissCooldown = TimeSpan.FromSeconds(30),
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -191,7 +188,6 @@ public sealed class JwksTests
             return Task.FromResult(TestCrypto.JsonResponse(new JwksDocument { Keys = [k1] }));
         });
 
-        using var httpClient = new HttpClient(handler);
         using var verifier = new JwksVerifier(new JwksVerifierOptions
         {
             JwksUrl = JwksUrl,
@@ -200,7 +196,7 @@ public sealed class JwksTests
             CacheTtl = TimeSpan.FromMinutes(5),
             MaxStale = TimeSpan.FromMinutes(60),
             FailureBackoff = TimeSpan.FromSeconds(30),
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
         });
 
@@ -239,13 +235,12 @@ public sealed class JwksTests
         var called = false;
         var handler = new StubHttpMessageHandler((_, _) =>
             Task.FromResult(TestCrypto.JsonResponse(new JwksDocument { Keys = [esJwk] })));
-        using var httpClient = new HttpClient(handler);
         using var verifier = new JwksVerifier(new JwksVerifierOptions
         {
             JwksUrl = JwksUrl,
             ExpectedIssuer = Issuer,
             ExpectedAudience = ProjectId,
-            HttpClient = httpClient,
+            HttpMessageHandler = handler,
             TimeProvider = time,
             VerifyAlgorithm = (alg, jwk, _, _, _) =>
             {
@@ -264,5 +259,151 @@ public sealed class JwksTests
 
         await verifier.VerifyAnonTokenAsync(token);
         Assert.True(called);
+    }
+
+    [Fact]
+    public void RejectsHttpMessageHandlerWithUseCookiesEnabled()
+    {
+        using var cookieClientHandler = new HttpClientHandler { UseCookies = true };
+        using var cookieSocketsHandler = new SocketsHttpHandler { UseCookies = true };
+        using var isolatedClientHandler = new HttpClientHandler { UseCookies = false };
+
+        Assert.Throws<ArgumentException>(() => new JwksVerifier(new JwksVerifierOptions
+        {
+            JwksUrl = JwksUrl,
+            HttpMessageHandler = cookieClientHandler,
+        }));
+        Assert.Throws<ArgumentException>(() => new JwksVerifier(new JwksVerifierOptions
+        {
+            JwksUrl = JwksUrl,
+            HttpMessageHandler = cookieSocketsHandler,
+        }));
+
+        using var ok = new JwksVerifier(new JwksVerifierOptions
+        {
+            JwksUrl = JwksUrl,
+            HttpMessageHandler = isolatedClientHandler,
+        });
+    }
+
+    [Fact]
+    public async Task SimultaneousKidMissBurstAtomicallyCoalescesWithoutFalseUnknownKid()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var nowSec = now.ToUnixTimeSeconds();
+        var (k1, sign1) = TestCrypto.CreateEs256Signer("kid-1");
+        var (k2, sign2) = TestCrypto.CreateEs256Signer("kid-2");
+
+        var fetchCount = 0;
+        var handler = new StubHttpMessageHandler(async (_, ct) =>
+        {
+            var n = Interlocked.Increment(ref fetchCount);
+            if (n == 1)
+            {
+                return TestCrypto.JsonResponse(new JwksDocument { Keys = [k1] });
+            }
+
+            await Task.Delay(20, ct);
+            return TestCrypto.JsonResponse(new JwksDocument { Keys = [k1, k2] });
+        });
+
+        using var verifier = new JwksVerifier(new JwksVerifierOptions
+        {
+            JwksUrl = JwksUrl,
+            ExpectedIssuer = Issuer,
+            ExpectedAudience = ProjectId,
+            KidMissCooldown = TimeSpan.FromSeconds(30),
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        await verifier.VerifyAnonTokenAsync(sign1(TestCrypto.DefaultAnonClaims(nowSec)));
+        Assert.Equal(1, fetchCount);
+
+        // Launch 16 simultaneous verifications for rotated kid-2 before any single caller completes
+        var tok2 = sign2(TestCrypto.DefaultAnonClaims(nowSec));
+        var startGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var tasks = Enumerable.Range(0, 16)
+            .Select(async _ =>
+            {
+                await startGate.Task;
+                return await verifier.VerifyAnonTokenAsync(tok2);
+            })
+            .ToArray();
+
+        startGate.SetResult();
+        var results = await Task.WhenAll(tasks);
+
+        Assert.Equal(16, results.Length);
+        Assert.Equal(2, fetchCount);
+    }
+
+    [Fact]
+    public async Task FailureBackoffIsRespectedOnUnknownKidWhenServingEligibleStaleKeys()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var (k1, sign1) = TestCrypto.CreateEs256Signer("kid-1");
+        var (k2, sign2) = TestCrypto.CreateEs256Signer("kid-2");
+
+        var mode = "k1";
+        var fetchCount = 0;
+        var handler = new StubHttpMessageHandler((_, _) =>
+        {
+            Interlocked.Increment(ref fetchCount);
+            if (mode == "fail")
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+            }
+
+            if (mode == "both")
+            {
+                return Task.FromResult(TestCrypto.JsonResponse(new JwksDocument { Keys = [k1, k2] }));
+            }
+
+            return Task.FromResult(TestCrypto.JsonResponse(new JwksDocument { Keys = [k1] }));
+        });
+
+        using var verifier = new JwksVerifier(new JwksVerifierOptions
+        {
+            JwksUrl = JwksUrl,
+            ExpectedIssuer = Issuer,
+            ExpectedAudience = ProjectId,
+            CacheTtl = TimeSpan.FromMinutes(5),
+            MaxStale = TimeSpan.FromMinutes(60),
+            KidMissCooldown = TimeSpan.FromSeconds(30),
+            FailureBackoff = TimeSpan.FromSeconds(30),
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        var claims1 = TestCrypto.DefaultAnonClaims(now.ToUnixTimeSeconds());
+        claims1["exp"] = now.AddHours(2).ToUnixTimeSeconds();
+        var tok1 = sign1(claims1);
+        var tok2 = sign2(claims1);
+
+        // Initial fetch caches k1
+        await verifier.VerifyAnonTokenAsync(tok1);
+        Assert.Equal(1, fetchCount);
+
+        // Cache expires, upstream fails -> serves stale k1 and enters 30s failureBackoff
+        mode = "fail";
+        time.Advance(TimeSpan.FromMinutes(6));
+        await verifier.VerifyAnonTokenAsync(tok1);
+        Assert.Equal(2, fetchCount);
+
+        // During failureBackoff (5s later), unknown kid-2 MUST NOT trigger a forced JWKS fetch!
+        time.Advance(TimeSpan.FromSeconds(5));
+        var err = await Assert.ThrowsAsync<AnonSessionException>(() => verifier.VerifyAnonTokenAsync(tok2));
+        Assert.Equal("unknown_kid", err.Code);
+        Assert.Equal(2, fetchCount);
+
+        // Once failureBackoff elapses (30s later) and upstream recovers, kid-2 triggers refresh and succeeds
+        mode = "both";
+        time.Advance(TimeSpan.FromSeconds(30));
+        var claims2 = await verifier.VerifyAnonTokenAsync(tok2);
+        Assert.Equal("prn_0195a6f0-1234-7000-8000-000000000001", claims2.Sub);
+        Assert.Equal(3, fetchCount);
     }
 }

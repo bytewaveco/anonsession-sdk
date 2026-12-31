@@ -67,6 +67,10 @@ public final class AnonSessionClient {
     private long generation;
     private Map<String, Long> handoffGenerations = new HashMap<>();
     private CompletableFuture<ActiveAnonSession> inflightSession;
+    private String cookieRefreshToken;
+
+    private record MintedResult(MintSessionResponse response, String cookieRefreshToken) {
+    }
 
     private AnonSessionClient(Builder builder) {
         this.transport = builder.transport;
@@ -74,7 +78,7 @@ public final class AnonSessionClient {
                 builder.baseUrl,
                 builder.publishableKey,
                 builder.httpClient,
-                builder.transport == SessionTransport.COOKIE,
+                false,
                 builder.requestTimeout);
         this.storage = builder.storage != null ? builder.storage : new MemoryStorage();
         this.storageKey = builder.storageKey;
@@ -208,8 +212,9 @@ public final class AnonSessionClient {
         }
 
         /**
-         * Sets an optional custom {@link HttpClient}. For {@link SessionTransport#BEARER}, must
-         * not configure a {@link java.net.CookieHandler}.
+         * Sets an optional custom {@link HttpClient}. Must not configure a
+         * {@link java.net.CookieHandler}; cookie-mode {@code as_refresh} tokens are managed
+         * explicitly inside {@link AnonSessionClient}.
          *
          * @param httpClient custom {@link HttpClient}, or {@code null}.
          * @return this builder.
@@ -285,8 +290,9 @@ public final class AnonSessionClient {
     }
 
     /**
-     * Clears all local in-memory and persisted credentials (including terminal claimed state) so a
-     * fresh anonymous session may be started explicitly.
+     * Clears all local in-memory and persisted credentials (including terminal claimed state and
+     * any cookie-mode {@code as_refresh} token) so a fresh anonymous session may be started
+     * explicitly.
      */
     public void reset() {
         synchronized (lock) {
@@ -298,9 +304,10 @@ public final class AnonSessionClient {
             claimed = false;
             claimOutcome = null;
             inflightSession = null;
-        }
-        if (transport == SessionTransport.BEARER) {
-            storage.removeItem(storageKey);
+            cookieRefreshToken = null;
+            if (transport == SessionTransport.BEARER) {
+                storage.removeItem(storageKey);
+            }
         }
     }
 
@@ -317,9 +324,9 @@ public final class AnonSessionClient {
     /**
      * Loads an externally minted or refreshed session into the client.
      *
-     * <p>When switching to a different {@code principalId} without a {@code refreshToken} in bearer
-     * mode, any previously stored refresh token is removed so the prior principal cannot overwrite
-     * the new one.
+     * <p>Always invalidates any in-flight session acquisition and pending handoffs. When
+     * {@code refreshToken} is absent in bearer mode, any previously stored refresh token is removed
+     * unless the client already holds the exact same non-empty {@code principalId} in memory.
      *
      * @param principalId canonical principal identifier ({@code prn_...}).
      * @param accessToken short-lived Bearer JWT.
@@ -330,26 +337,28 @@ public final class AnonSessionClient {
         Objects.requireNonNull(principalId, "principalId");
         Objects.requireNonNull(accessToken, "accessToken");
 
-        boolean principalChanged;
         synchronized (lock) {
-            principalChanged = this.principalId != null && !this.principalId.equals(principalId);
-            if (principalChanged || this.claimed) {
-                generation++;
-                handoffGenerations = new HashMap<>();
-                inflightSession = null;
-            }
+            boolean samePrincipal = !this.claimed
+                    && this.principalId != null
+                    && !this.principalId.isEmpty()
+                    && this.principalId.equals(principalId);
+            generation++;
+            handoffGenerations = new HashMap<>();
+            inflightSession = null;
             this.principalId = principalId;
             this.accessToken = accessToken;
             this.expiresAt = expiresAt;
             this.claimed = false;
             this.claimOutcome = null;
-        }
 
-        if (transport == SessionTransport.BEARER) {
-            if (refreshToken != null && !refreshToken.isEmpty()) {
-                storage.setItem(storageKey, refreshToken);
-            } else if (principalChanged) {
-                storage.removeItem(storageKey);
+            if (transport == SessionTransport.BEARER) {
+                if (refreshToken != null && !refreshToken.isEmpty()) {
+                    storage.setItem(storageKey, refreshToken);
+                } else if (!samePrincipal) {
+                    storage.removeItem(storageKey);
+                }
+            } else if (!samePrincipal) {
+                this.cookieRefreshToken = null;
             }
         }
     }
@@ -359,8 +368,8 @@ public final class AnonSessionClient {
             String newPrincipalId,
             String newAccessToken,
             String newRefreshToken,
+            String newCookieRefreshToken,
             long newExpiresAt) {
-        boolean principalChanged;
         synchronized (lock) {
             if (claimed) {
                 throw sessionAlreadyClaimedError();
@@ -368,22 +377,43 @@ public final class AnonSessionClient {
             if (generation != startGen) {
                 return;
             }
-            principalChanged = this.principalId != null && !this.principalId.equals(newPrincipalId);
+            boolean principalChanged = this.principalId != null
+                    && !this.principalId.isEmpty()
+                    && !this.principalId.equals(newPrincipalId);
+            if (principalChanged) {
+                generation++;
+                handoffGenerations = new HashMap<>();
+            }
             this.principalId = newPrincipalId;
             this.accessToken = newAccessToken;
             this.expiresAt = newExpiresAt;
-        }
 
-        if (transport == SessionTransport.BEARER) {
-            if (newRefreshToken != null && !newRefreshToken.isEmpty()) {
-                storage.setItem(storageKey, newRefreshToken);
-            } else if (principalChanged) {
-                storage.removeItem(storageKey);
+            if (transport == SessionTransport.BEARER) {
+                if (newRefreshToken != null && !newRefreshToken.isEmpty()) {
+                    storage.setItem(storageKey, newRefreshToken);
+                } else if (principalChanged) {
+                    storage.removeItem(storageKey);
+                }
+            } else {
+                if (newCookieRefreshToken != null) {
+                    this.cookieRefreshToken = newCookieRefreshToken.isEmpty() ? null : newCookieRefreshToken;
+                } else if (principalChanged) {
+                    this.cookieRefreshToken = null;
+                }
             }
         }
     }
 
-    private MintSessionResponse mintFreshSession() {
+    private Map<String, String> cookieHeadersLocked() {
+        if (transport == SessionTransport.COOKIE
+                && cookieRefreshToken != null
+                && !cookieRefreshToken.isEmpty()) {
+            return Map.of("Cookie", "as_refresh=" + cookieRefreshToken);
+        }
+        return null;
+    }
+
+    private MintedResult mintFreshSession() {
         if (mintEndpoint != null && !mintEndpoint.isEmpty()) {
             return mintViaEndpoint();
         }
@@ -396,7 +426,12 @@ public final class AnonSessionClient {
         }
 
         try {
-            return http.request("POST", "/v1/sessions", body, MintSessionResponse.class, null).data();
+            AnonHttpClient.Response<MintSessionResponse> res =
+                    http.request("POST", "/v1/sessions", body, MintSessionResponse.class, null);
+            String cookie = transport == SessionTransport.COOKIE
+                    ? AnonHttpClient.extractSetCookieValue(res.headers(), "as_refresh")
+                    : null;
+            return new MintedResult(res.data(), cookie);
         } catch (AnonSessionException err) {
             boolean shouldPow = AnonSessionPolicy.shouldRetryWithPow(
                     new AnonSessionPolicy.AutoPowRetryContext(
@@ -414,11 +449,16 @@ public final class AnonSessionClient {
             retryBody.put("transport", transport.getValue());
             retryBody.put("pow_challenge", pow.challenge());
             retryBody.put("pow_nonce", nonce);
-            return http.request("POST", "/v1/sessions", retryBody, MintSessionResponse.class, null).data();
+            AnonHttpClient.Response<MintSessionResponse> retryRes =
+                    http.request("POST", "/v1/sessions", retryBody, MintSessionResponse.class, null);
+            String retryCookie = transport == SessionTransport.COOKIE
+                    ? AnonHttpClient.extractSetCookieValue(retryRes.headers(), "as_refresh")
+                    : null;
+            return new MintedResult(retryRes.data(), retryCookie);
         }
     }
 
-    private MintSessionResponse mintViaEndpoint() {
+    private MintedResult mintViaEndpoint() {
         byte[] payload;
         try {
             payload = JsonSupport.MAPPER.writeValueAsBytes(Map.of("transport", transport.getValue()));
@@ -453,11 +493,16 @@ public final class AnonSessionClient {
             throw new AnonSessionException(status, "mint_endpoint_" + status, msg);
         }
 
+        MintSessionResponse decoded;
         try {
-            return JsonSupport.MAPPER.readValue(raw, MintSessionResponse.class);
+            decoded = JsonSupport.MAPPER.readValue(raw, MintSessionResponse.class);
         } catch (IOException e) {
             throw new AnonSessionException(502, "invalid_response", "Invalid mintEndpoint JSON: " + e.getMessage(), e);
         }
+        String cookie = transport == SessionTransport.COOKIE
+                ? AnonHttpClient.extractSetCookieValue(res.headers(), "as_refresh")
+                : null;
+        return new MintedResult(decoded, cookie);
     }
 
     /**
@@ -540,11 +585,17 @@ public final class AnonSessionClient {
     }
 
     private ActiveAnonSession acquireSession(long startGen) {
-        String storedRefresh = transport == SessionTransport.BEARER
-                ? storage.getItem(storageKey)
-                : null;
+        boolean hasRefresh;
+        synchronized (lock) {
+            if (transport == SessionTransport.BEARER) {
+                String storedRefresh = storage.getItem(storageKey);
+                hasRefresh = storedRefresh != null && !storedRefresh.isEmpty();
+            } else {
+                hasRefresh = cookieRefreshToken != null && !cookieRefreshToken.isEmpty();
+            }
+        }
 
-        if (transport == SessionTransport.COOKIE || (storedRefresh != null && !storedRefresh.isEmpty())) {
+        if (hasRefresh) {
             try {
                 RefreshSessionResponse refreshed = refreshForGeneration(startGen);
                 return new ActiveAnonSession(
@@ -562,21 +613,25 @@ public final class AnonSessionClient {
                     if (generation != startGen) {
                         throw err;
                     }
-                }
-                if (transport == SessionTransport.BEARER) {
-                    storage.removeItem(storageKey);
+                    if (transport == SessionTransport.BEARER) {
+                        storage.removeItem(storageKey);
+                    } else {
+                        cookieRefreshToken = null;
+                    }
                 }
             }
         }
 
-        MintSessionResponse minted = mintFreshSession();
+        MintedResult minted = mintFreshSession();
+        MintSessionResponse data = minted.response();
         commitIfCurrent(
                 startGen,
-                minted.principalId(),
-                minted.accessToken(),
-                minted.refreshToken(),
-                minted.expiresAt());
-        return new ActiveAnonSession(minted.principalId(), minted.accessToken(), minted.expiresAt());
+                data.principalId(),
+                data.accessToken(),
+                data.refreshToken(),
+                minted.cookieRefreshToken(),
+                data.expiresAt());
+        return new ActiveAnonSession(data.principalId(), data.accessToken(), data.expiresAt());
     }
 
     /**
@@ -609,16 +664,25 @@ public final class AnonSessionClient {
     private RefreshSessionResponse refreshForGeneration(long startGen) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("transport", transport.getValue());
-        if (transport == SessionTransport.BEARER) {
-            String rt = storage.getItem(storageKey);
-            if (rt != null && !rt.isEmpty()) {
-                body.put("refresh_token", rt);
+        Map<String, String> extraHeaders;
+        synchronized (lock) {
+            if (transport == SessionTransport.BEARER) {
+                String rt = storage.getItem(storageKey);
+                if (rt != null && !rt.isEmpty()) {
+                    body.put("refresh_token", rt);
+                }
+                extraHeaders = null;
+            } else {
+                extraHeaders = cookieHeadersLocked();
             }
         }
-        RefreshSessionResponse out = http
-                .request("POST", "/v1/sessions/refresh", body, RefreshSessionResponse.class, null)
-                .data();
-        commitIfCurrent(startGen, out.principalId(), out.accessToken(), out.refreshToken(), out.expiresAt());
+        AnonHttpClient.Response<RefreshSessionResponse> res = http
+                .request("POST", "/v1/sessions/refresh", body, RefreshSessionResponse.class, extraHeaders);
+        RefreshSessionResponse out = res.data();
+        String newCookie = transport == SessionTransport.COOKIE
+                ? AnonHttpClient.extractSetCookieValue(res.headers(), "as_refresh")
+                : null;
+        commitIfCurrent(startGen, out.principalId(), out.accessToken(), out.refreshToken(), newCookie, out.expiresAt());
         return out;
     }
 
@@ -629,15 +693,21 @@ public final class AnonSessionClient {
      */
     public void revoke() {
         Map<String, Object> body = new LinkedHashMap<>();
-        if (transport == SessionTransport.BEARER) {
-            String rt = storage.getItem(storageKey);
-            if (rt != null && !rt.isEmpty()) {
-                body.put("refresh_token", rt);
+        Map<String, String> extraHeaders;
+        synchronized (lock) {
+            if (transport == SessionTransport.BEARER) {
+                String rt = storage.getItem(storageKey);
+                if (rt != null && !rt.isEmpty()) {
+                    body.put("refresh_token", rt);
+                }
+                extraHeaders = null;
+            } else {
+                extraHeaders = cookieHeadersLocked();
             }
         }
 
         try {
-            http.request("POST", "/v1/sessions/revoke", body, Void.class, null);
+            http.request("POST", "/v1/sessions/revoke", body, Void.class, extraHeaders);
         } finally {
             synchronized (lock) {
                 generation++;
@@ -646,9 +716,10 @@ public final class AnonSessionClient {
                 accessToken = null;
                 expiresAt = 0L;
                 inflightSession = null;
-            }
-            if (transport == SessionTransport.BEARER) {
-                storage.removeItem(storageKey);
+                cookieRefreshToken = null;
+                if (transport == SessionTransport.BEARER) {
+                    storage.removeItem(storageKey);
+                }
             }
         }
     }
@@ -662,13 +733,19 @@ public final class AnonSessionClient {
     public RedirectClaimStarted startRedirectUpgrade() {
         ensureSession();
         Map<String, Object> body = new LinkedHashMap<>();
-        if (transport == SessionTransport.BEARER) {
-            String rt = storage.getItem(storageKey);
-            if (rt != null && !rt.isEmpty()) {
-                body.put("refresh_token", rt);
+        Map<String, String> extraHeaders;
+        synchronized (lock) {
+            if (transport == SessionTransport.BEARER) {
+                String rt = storage.getItem(storageKey);
+                if (rt != null && !rt.isEmpty()) {
+                    body.put("refresh_token", rt);
+                }
+                extraHeaders = null;
+            } else {
+                extraHeaders = cookieHeadersLocked();
             }
         }
-        return http.request("POST", "/v1/claims/redirect", body, RedirectClaimStarted.class, null).data();
+        return http.request("POST", "/v1/claims/redirect", body, RedirectClaimStarted.class, extraHeaders).data();
     }
 
     /**
@@ -679,26 +756,29 @@ public final class AnonSessionClient {
      */
     public ActiveHandoff startHandoff() {
         ensureSession();
-        long startGen;
-        synchronized (lock) {
-            startGen = generation;
-        }
-
         String[] pkce = generatePkcePair();
         String secret = pkce[0];
         String challengeHex = pkce[1];
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("code_challenge", challengeHex);
-        if (transport == SessionTransport.BEARER) {
-            String rt = storage.getItem(storageKey);
-            if (rt != null && !rt.isEmpty()) {
-                body.put("refresh_token", rt);
+        long startGen;
+        Map<String, String> extraHeaders;
+        synchronized (lock) {
+            startGen = generation;
+            if (transport == SessionTransport.BEARER) {
+                String rt = storage.getItem(storageKey);
+                if (rt != null && !rt.isEmpty()) {
+                    body.put("refresh_token", rt);
+                }
+                extraHeaders = null;
+            } else {
+                extraHeaders = cookieHeadersLocked();
             }
         }
 
         HandoffClaimStarted started = http
-                .request("POST", "/v1/claims/handoff", body, HandoffClaimStarted.class, null)
+                .request("POST", "/v1/claims/handoff", body, HandoffClaimStarted.class, extraHeaders)
                 .data();
 
         synchronized (lock) {
@@ -737,7 +817,6 @@ public final class AnonSessionClient {
                 .data();
 
         if (out.status() == HandoffStatus.REDEEMED && out.claim() != null) {
-            boolean clearStorage = false;
             synchronized (lock) {
                 if (expectedGen != null && generation == expectedGen) {
                     generation++;
@@ -748,11 +827,11 @@ public final class AnonSessionClient {
                     claimed = true;
                     claimOutcome = out.claim();
                     inflightSession = null;
-                    clearStorage = transport == SessionTransport.BEARER;
+                    cookieRefreshToken = null;
+                    if (transport == SessionTransport.BEARER) {
+                        storage.removeItem(storageKey);
+                    }
                 }
-            }
-            if (clearStorage) {
-                storage.removeItem(storageKey);
             }
         }
 

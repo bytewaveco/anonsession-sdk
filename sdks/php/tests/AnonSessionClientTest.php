@@ -474,4 +474,297 @@ final class AnonSessionClientTest extends TestCase
         self::assertSame('prn_fresh_2', $client->getPrincipalId());
         self::assertSame('asr_fresh_2', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
     }
+
+    public function testColdHydrateClearsPriorPersistedTokenAndInitialHydrateInvalidatesInflightMint(): void
+    {
+        $now = 1_700_000_000;
+        $storage = new MemoryTokenStorage();
+        $storage->setItem(AnonSessionClient::DEFAULT_STORAGE_KEY, 'asr_prior_process');
+
+        $noopTransport = new MockHttpTransport(
+            static fn (RecordedRequest $_req): HttpResponse => new HttpResponse(404, [], ''),
+        );
+        $coldClient = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            storage: $storage,
+            httpTransport: $noopTransport,
+            clock: static fn (): int => $now,
+        );
+
+        // Cold hydrate (principalId === null) without refreshToken MUST remove prior persisted refresh token
+        $coldClient->hydrate('prn_new', 'jwt_new', $now + 900, null);
+        self::assertSame('prn_new', $coldClient->getPrincipalId());
+        self::assertNull($storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+
+        // Re-hydrating the exact same non-empty principalId without refreshToken preserves stored token
+        $coldClient->hydrate('prn_new', 'jwt_new_2', $now + 900, 'asr_new');
+        self::assertSame('asr_new', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+        $coldClient->hydrate('prn_new', 'jwt_new_3', $now + 900, null);
+        self::assertSame('asr_new', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+
+        // Initial hydrate mid-flight during mint MUST increment generation and prevent stale mint commit
+        $storage2 = new MemoryTokenStorage();
+        /** @var ?AnonSessionClient $clientRef */
+        $clientRef = null;
+        $raceTransport = new MockHttpTransport(
+            static function (RecordedRequest $req) use (&$clientRef, $now): HttpResponse {
+                if ($clientRef instanceof AnonSessionClient && str_ends_with($req->url, '/v1/sessions')) {
+                    // Cold client (principalId === null) is hydrated before /v1/sessions returns
+                    $clientRef->hydrate('prn_hydrated', 'jwt_hydrated', $now + 900, 'asr_hydrated');
+                }
+
+                return MockHttpTransport::jsonResponse([
+                    'principal_id' => 'prn_stale_mint',
+                    'access_token' => 'jwt_stale_mint',
+                    'refresh_token' => 'asr_stale_mint',
+                    'token_type' => 'Bearer',
+                    'expires_in' => 900,
+                    'expires_at' => $now + 900,
+                    'alg' => 'ES256',
+                    'deduped' => false,
+                ]);
+            },
+        );
+        $raceClient = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            storage: $storage2,
+            httpTransport: $raceTransport,
+            clock: static fn (): int => $now,
+        );
+        $clientRef = $raceClient;
+
+        $raceClient->ensureSession();
+        self::assertSame('prn_hydrated', $raceClient->getPrincipalId());
+        self::assertSame('asr_hydrated', $storage2->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+        self::assertSame('jwt_hydrated', $raceClient->getAccessToken());
+    }
+
+    public function testCookieModeCommitsOnlyOnMatchingGenerationAndClearsOnResetRevokeAndHandoff(): void
+    {
+        $now = 1_700_000_000;
+        /** @var ?AnonSessionClient $clientRef */
+        $clientRef = null;
+        /** @var bool $triggerResetOnNextMint */
+        $triggerResetOnNextMint = true;
+
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $req) use (&$clientRef, &$triggerResetOnNextMint, $now): HttpResponse {
+                if (str_ends_with($req->url, '/v1/sessions/refresh')) {
+                    if ($req->getHeader('Cookie') === null) {
+                        return MockHttpTransport::jsonResponse(
+                            ['error' => ['code' => 'missing_refresh_token', 'message' => 'No cookie']],
+                            401,
+                        );
+                    }
+
+                    return MockHttpTransport::jsonResponse(
+                        [
+                            'principal_id' => 'prn_cookie_ok',
+                            'access_token' => 'jwt_cookie_ok',
+                            'token_type' => 'Bearer',
+                            'expires_in' => 900,
+                            'expires_at' => $now + 900,
+                            'alg' => 'ES256',
+                        ],
+                        200,
+                        [
+                            'Set-Cookie' => [
+                                'unrelated=skip_me; Path=/',
+                                'as_refresh=asr_cookie_rotated; HttpOnly; Path=/',
+                            ],
+                        ],
+                    );
+                }
+
+                if (str_ends_with($req->url, '/v1/sessions') || str_ends_with($req->url, '/api/anon/mint')) {
+                    if ($triggerResetOnNextMint && $clientRef instanceof AnonSessionClient) {
+                        $triggerResetOnNextMint = false;
+                        $clientRef->reset();
+
+                        return MockHttpTransport::jsonResponse(
+                            [
+                                'principal_id' => 'prn_stale_cookie',
+                                'access_token' => 'jwt_stale_cookie',
+                                'token_type' => 'Bearer',
+                                'expires_in' => 900,
+                                'expires_at' => $now + 900,
+                                'alg' => 'ES256',
+                                'deduped' => false,
+                            ],
+                            200,
+                            ['Set-Cookie' => ['as_refresh=asr_stale_must_not_commit; HttpOnly; Path=/']],
+                        );
+                    }
+
+                    return MockHttpTransport::jsonResponse(
+                        [
+                            'principal_id' => 'prn_cookie_ok',
+                            'access_token' => 'jwt_cookie_mint',
+                            'token_type' => 'Bearer',
+                            'expires_in' => 900,
+                            'expires_at' => $now + 900,
+                            'alg' => 'ES256',
+                            'deduped' => false,
+                        ],
+                        200,
+                        [
+                            'Set-Cookie' => [
+                                'theme=dark; Path=/',
+                                'as_refresh=asr_cookie_fresh; HttpOnly; Path=/',
+                            ],
+                        ],
+                    );
+                }
+
+                if (str_ends_with($req->url, '/v1/sessions/revoke')) {
+                    return new HttpResponse(204, [], '');
+                }
+
+                if (str_ends_with($req->url, '/v1/claims/handoff')) {
+                    return MockHttpTransport::jsonResponse([
+                        'handoff_id' => 'clm_cookie_1',
+                        'claim_code' => 'COOK-9999',
+                        'expires_at' => $now + 300,
+                    ]);
+                }
+
+                if (str_ends_with($req->url, '/v1/claims/handoff/poll')) {
+                    return MockHttpTransport::jsonResponse([
+                        'status' => 'redeemed',
+                        'claim' => [
+                            'outcome' => 'promoted',
+                            'principal_id' => 'prn_cookie_claimed',
+                            'merged_from_principal_id' => null,
+                            'provider' => 'workos',
+                            'provider_user_id' => 'usr_c',
+                            'context_json' => '{}',
+                            'should_write_external_id' => true,
+                            'idempotent_replay' => false,
+                        ],
+                    ]);
+                }
+
+                return new HttpResponse(404, [], '');
+            },
+        );
+
+        $client = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            transport: AnonSession::TRANSPORT_COOKIE,
+            mintEndpoint: 'https://app.example.test/api/anon/mint',
+            httpTransport: $transport,
+            clock: static fn (): int => $now,
+        );
+        $clientRef = $client;
+
+        // 1. Mid-flight reset() during mintEndpoint prevents stale Set-Cookie from committing
+        $client->ensureSession();
+        self::assertNull($client->getPrincipalId());
+
+        // 2. Subsequent ensureSession() sends NO Cookie header on refresh -> 401 -> mintEndpoint sets asr_cookie_fresh
+        $client->ensureSession();
+        self::assertNull($transport->requests[count($transport->requests) - 2]->getHeader('Cookie'));
+
+        // 3. Refresh sends ONLY as_refresh=asr_cookie_fresh (never theme=dark)
+        $client->refresh();
+        self::assertSame('as_refresh=asr_cookie_fresh', $transport->lastRequest()->getHeader('Cookie'));
+
+        // 4. Revoke sends as_refresh=asr_cookie_rotated and clears cookie state
+        $client->revoke();
+        self::assertSame('as_refresh=asr_cookie_rotated', $transport->lastRequest()->getHeader('Cookie'));
+        $client->ensureSession();
+        self::assertNull($transport->requests[count($transport->requests) - 2]->getHeader('Cookie'));
+
+        // 5. Redeemed pollHandoff clears cookie state immediately (even before reset())
+        $handoff = $client->startHandoff();
+        self::assertSame('as_refresh=asr_cookie_fresh', $transport->lastRequest()->getHeader('Cookie'));
+        $client->pollHandoff($handoff);
+        self::assertTrue($client->isClaimed());
+        $client->revoke();
+        self::assertNull($transport->lastRequest()->getHeader('Cookie'));
+        $client->reset();
+        $client->ensureSession();
+        self::assertNull($transport->requests[count($transport->requests) - 2]->getHeader('Cookie'));
+    }
+
+    public function testInternalCommitChangingPrincipalInvalidatesPriorHandoffs(): void
+    {
+        $now = 1_700_000_000;
+        $storage = new MemoryTokenStorage();
+
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $req) use (&$now): HttpResponse {
+                if (str_ends_with($req->url, '/v1/claims/handoff')) {
+                    return MockHttpTransport::jsonResponse([
+                        'handoff_id' => 'clm_old_a',
+                        'claim_code' => 'OLD1-AAAA',
+                        'expires_at' => $now + 300,
+                    ]);
+                }
+                if (str_ends_with($req->url, '/v1/sessions/refresh')) {
+                    return MockHttpTransport::jsonResponse(
+                        ['error' => ['code' => 'refresh_token_expired', 'message' => 'Expired']],
+                        401,
+                    );
+                }
+                if (str_ends_with($req->url, '/v1/sessions')) {
+                    return MockHttpTransport::jsonResponse([
+                        'principal_id' => 'prn_B',
+                        'access_token' => 'jwt_B',
+                        'refresh_token' => 'asr_B',
+                        'token_type' => 'Bearer',
+                        'expires_in' => 900,
+                        'expires_at' => $now + 900,
+                        'alg' => 'ES256',
+                        'deduped' => false,
+                    ]);
+                }
+                if (str_ends_with($req->url, '/v1/claims/handoff/poll')) {
+                    return MockHttpTransport::jsonResponse([
+                        'status' => 'redeemed',
+                        'claim' => [
+                            'outcome' => 'promoted',
+                            'principal_id' => 'prn_A',
+                            'merged_from_principal_id' => null,
+                            'provider' => 'workos',
+                            'provider_user_id' => 'usr_a',
+                            'context_json' => '{}',
+                            'should_write_external_id' => true,
+                            'idempotent_replay' => false,
+                        ],
+                    ]);
+                }
+
+                return new HttpResponse(404, [], '');
+            },
+        );
+
+        $client = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            storage: $storage,
+            httpTransport: $transport,
+            clock: static function () use (&$now): int {
+                return $now;
+            },
+        );
+
+        // Start handoff for Principal A
+        $client->hydrate('prn_A', 'jwt_A', $now + 60, 'asr_A');
+        $handoffA = $client->startHandoff();
+
+        // Advance past expiry: refresh fails 401 -> internal commit mints Principal B
+        $now += 120;
+        $sessionB = $client->ensureSession();
+        self::assertSame('prn_B', $sessionB->principalId);
+
+        // Polling Principal A's redeemed handoff MUST NOT claim Principal B!
+        $client->pollHandoff($handoffA);
+        self::assertFalse($client->isClaimed());
+        self::assertSame('prn_B', $client->getPrincipalId());
+        self::assertSame('asr_B', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+    }
 }

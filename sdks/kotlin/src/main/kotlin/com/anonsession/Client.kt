@@ -78,7 +78,7 @@ public class MemoryStorage : TokenStorage {
  * @property getTurnstileToken Optional suspending Cloudflare Turnstile token provider callback.
  * @property autoPow Automatically request and solve `POST /v1/challenges/pow` on `403 pow_required` / `403 challenge_required` (default: `true`).
  * @property mintEndpoint Optional host-backend proxy URL that mints sessions server-side with `sk_...` and returns a [MintSessionResponse] JSON body.
- * @property httpClient Optional custom JDK [HttpClient]. For [SessionTransport.BEARER], must not attach a `CookieHandler`; for [SessionTransport.COOKIE], defaults to a dedicated per-client `CookieManager`.
+ * @property httpClient Optional custom JDK [HttpClient]. Must not attach a `CookieHandler`; cookie-mode `as_refresh` tokens are managed explicitly inside [AnonSessionClient].
  * @property requestTimeout Per-request HTTP timeout (default: `30` seconds).
  */
 public data class ClientOptions(
@@ -149,7 +149,7 @@ public class AnonSessionClient(
         baseUrl = options.baseUrl,
         apiKey = options.publishableKey,
         httpClient = options.httpClient,
-        persistCookies = options.transport == SessionTransport.COOKIE,
+        persistCookies = false,
         requestTimeout = options.requestTimeout,
     )
     private val transport: SessionTransport = options.transport
@@ -178,6 +178,12 @@ public class AnonSessionClient(
     private var generation: Long = 0L
     private val handoffGenerations: MutableMap<String, Long> = mutableMapOf()
     private var inflightSession: CompletableDeferred<ActiveAnonSession>? = null
+    private var cookieRefreshToken: String? = null
+
+    private data class MintedResult(
+        val response: MintSessionResponse,
+        val cookieRefreshToken: String?,
+    )
 
     /**
      * Currently active or claimed canonical principal identifier (`prn_...`), or `null` when unloaded.
@@ -198,8 +204,8 @@ public class AnonSessionClient(
         get() = _claimOutcome
 
     /**
-     * Clears all local in-memory and persisted credentials (including terminal claimed state)
-     * so a fresh anonymous session may be started explicitly.
+     * Clears all local in-memory and persisted credentials (including terminal claimed state and
+     * any cookie-mode `as_refresh` token) so a fresh anonymous session may be started explicitly.
      */
     public suspend fun reset() {
         mutex.withLock {
@@ -211,9 +217,10 @@ public class AnonSessionClient(
             _claimed = false
             _claimOutcome = null
             inflightSession = null
-        }
-        if (transport == SessionTransport.BEARER) {
-            storage.removeItem(storageKey)
+            cookieRefreshToken = null
+            if (transport == SessionTransport.BEARER) {
+                storage.removeItem(storageKey)
+            }
         }
     }
 
@@ -231,8 +238,9 @@ public class AnonSessionClient(
     /**
      * Loads an externally minted or refreshed session into the client.
      *
-     * When switching to a different [principalId] with a `null`/blank [refreshToken] in bearer mode,
-     * any previously stored refresh token is removed so the old principal cannot overwrite the new one.
+     * Always invalidates any in-flight session acquisition and pending handoffs. When [refreshToken]
+     * is `null`/empty in bearer mode, any previously stored refresh token is removed unless the
+     * client already holds the exact same non-empty [principalId] in memory.
      *
      * @param principalId Canonical principal identifier (`prn_...`).
      * @param accessToken Short-lived signed Bearer JWT.
@@ -245,25 +253,25 @@ public class AnonSessionClient(
         refreshToken: String? = null,
         expiresAt: Long,
     ) {
-        val principalChanged = mutex.withLock {
-            val changed = _principalId != null && _principalId != principalId
-            if (changed || _claimed) {
-                generation++
-                handoffGenerations.clear()
-            }
+        mutex.withLock {
+            val samePrincipal = !_claimed && !_principalId.isNullOrEmpty() && _principalId == principalId
+            generation++
+            handoffGenerations.clear()
+            inflightSession = null
             _principalId = principalId
             this.accessToken = accessToken
             this.expiresAt = expiresAt
             _claimed = false
             _claimOutcome = null
-            changed
-        }
 
-        if (transport == SessionTransport.BEARER) {
-            if (!refreshToken.isNullOrEmpty()) {
-                storage.setItem(storageKey, refreshToken)
-            } else if (principalChanged) {
-                storage.removeItem(storageKey)
+            if (transport == SessionTransport.BEARER) {
+                if (!refreshToken.isNullOrEmpty()) {
+                    storage.setItem(storageKey, refreshToken)
+                } else if (!samePrincipal) {
+                    storage.removeItem(storageKey)
+                }
+            } else if (!samePrincipal) {
+                cookieRefreshToken = null
             }
         }
     }
@@ -273,32 +281,51 @@ public class AnonSessionClient(
         principalId: String,
         accessToken: String,
         refreshToken: String?,
+        newCookieRefreshToken: String?,
         expiresAt: Long,
     ) {
-        val (committed, principalChanged) = mutex.withLock {
+        mutex.withLock {
             if (_claimed) {
                 throw sessionAlreadyClaimedError()
             }
             if (generation != startGen) {
-                return@withLock false to false
+                return
             }
-            val changed = _principalId != null && _principalId != principalId
+            val principalChanged = !_principalId.isNullOrEmpty() && _principalId != principalId
+            if (principalChanged) {
+                generation++
+                handoffGenerations.clear()
+            }
             _principalId = principalId
             this.accessToken = accessToken
             this.expiresAt = expiresAt
-            true to changed
-        }
 
-        if (committed && transport == SessionTransport.BEARER) {
-            if (!refreshToken.isNullOrEmpty()) {
-                storage.setItem(storageKey, refreshToken)
-            } else if (principalChanged) {
-                storage.removeItem(storageKey)
+            if (transport == SessionTransport.BEARER) {
+                if (!refreshToken.isNullOrEmpty()) {
+                    storage.setItem(storageKey, refreshToken)
+                } else if (principalChanged) {
+                    storage.removeItem(storageKey)
+                }
+            } else {
+                if (newCookieRefreshToken != null) {
+                    cookieRefreshToken = newCookieRefreshToken.ifEmpty { null }
+                } else if (principalChanged) {
+                    cookieRefreshToken = null
+                }
             }
         }
     }
 
-    private suspend fun mintFreshSession(): MintSessionResponse {
+    private fun cookieHeadersLocked(): Map<String, String> {
+        val tok = cookieRefreshToken
+        return if (transport == SessionTransport.COOKIE && !tok.isNullOrEmpty()) {
+            mapOf("Cookie" to "as_refresh=$tok")
+        } else {
+            emptyMap()
+        }
+    }
+
+    private suspend fun mintFreshSession(): MintedResult {
         val endpoint = mintEndpoint
         if (!endpoint.isNullOrEmpty()) {
             val uri = try {
@@ -333,8 +360,8 @@ public class AnonSessionClient(
 
             val status = response.statusCode()
             val body = response.body() ?: ""
+            val headersMap = response.headers().map()
             if (status !in 200..299) {
-                val headersMap = response.headers().map()
                 val requestId = firstHeaderIgnoreCase(headersMap, "x-request-id")
                     ?: firstHeaderIgnoreCase(headersMap, "request-id")
                 val retryAfter = firstHeaderIgnoreCase(headersMap, "retry-after")?.trim()?.toLongOrNull()
@@ -346,7 +373,13 @@ public class AnonSessionClient(
                     retryAfter = retryAfter,
                 )
             }
-            return decodeBody(body, MintSessionResponse.serializer())
+            val decoded = decodeBody(body, MintSessionResponse.serializer())
+            val cookie = if (transport == SessionTransport.COOKIE) {
+                extractSetCookieValue(headersMap, "as_refresh")
+            } else {
+                null
+            }
+            return MintedResult(decoded, cookie)
         }
 
         val turnstileToken = getTurnstileToken?.invoke()?.takeIf { it.isNotEmpty() }
@@ -359,7 +392,12 @@ public class AnonSessionClient(
 
         return try {
             val res = http.request("POST", "/v1/sessions", body = body)
-            decodeBody(res.body, MintSessionResponse.serializer())
+            val cookie = if (transport == SessionTransport.COOKIE) {
+                extractSetCookieValue(res.headers, "as_refresh")
+            } else {
+                null
+            }
+            MintedResult(decodeBody(res.body, MintSessionResponse.serializer()), cookie)
         } catch (err: AnonSessionException) {
             if (
                 AnonSessionPolicy.shouldRetryWithPow(
@@ -379,7 +417,12 @@ public class AnonSessionClient(
                     put("pow_nonce", nonce)
                 }
                 val retryRes = http.request("POST", "/v1/sessions", body = retryBody)
-                decodeBody(retryRes.body, MintSessionResponse.serializer())
+                val retryCookie = if (transport == SessionTransport.COOKIE) {
+                    extractSetCookieValue(retryRes.headers, "as_refresh")
+                } else {
+                    null
+                }
+                MintedResult(decodeBody(retryRes.body, MintSessionResponse.serializer()), retryCookie)
             } else {
                 throw err
             }
@@ -461,13 +504,15 @@ public class AnonSessionClient(
     }
 
     private suspend fun acquireSession(startGen: Long): ActiveAnonSession {
-        val storedRefresh = if (transport == SessionTransport.BEARER) {
-            storage.getItem(storageKey)
-        } else {
-            null
+        val hasRefresh = mutex.withLock {
+            if (transport == SessionTransport.BEARER) {
+                !storage.getItem(storageKey).isNullOrEmpty()
+            } else {
+                !cookieRefreshToken.isNullOrEmpty()
+            }
         }
 
-        if (transport == SessionTransport.COOKIE || !storedRefresh.isNullOrEmpty()) {
+        if (hasRefresh) {
             try {
                 val refreshed = refreshForGeneration(startGen)
                 return ActiveAnonSession(
@@ -479,31 +524,36 @@ public class AnonSessionClient(
                 if (!AnonSessionPolicy.isDefinitiveRefreshAuthError(err.status, err.code)) {
                     throw err
                 }
-                val (claimedNow, genMatches) = mutex.withLock { _claimed to (generation == startGen) }
-                if (claimedNow) {
-                    throw sessionAlreadyClaimedError()
-                }
-                if (!genMatches) {
-                    throw err
-                }
-                if (transport == SessionTransport.BEARER) {
-                    storage.removeItem(storageKey)
+                mutex.withLock {
+                    if (_claimed) {
+                        throw sessionAlreadyClaimedError()
+                    }
+                    if (generation != startGen) {
+                        throw err
+                    }
+                    if (transport == SessionTransport.BEARER) {
+                        storage.removeItem(storageKey)
+                    } else {
+                        cookieRefreshToken = null
+                    }
                 }
             }
         }
 
         val minted = mintFreshSession()
+        val data = minted.response
         commitIfCurrent(
             startGen = startGen,
-            principalId = minted.principalId,
-            accessToken = minted.accessToken,
-            refreshToken = minted.refreshToken,
-            expiresAt = minted.expiresAt,
+            principalId = data.principalId,
+            accessToken = data.accessToken,
+            refreshToken = data.refreshToken,
+            newCookieRefreshToken = minted.cookieRefreshToken,
+            expiresAt = data.expiresAt,
         )
         return ActiveAnonSession(
-            principalId = minted.principalId,
-            accessToken = minted.accessToken,
-            expiresAt = minted.expiresAt,
+            principalId = data.principalId,
+            accessToken = data.accessToken,
+            expiresAt = data.expiresAt,
         )
     }
 
@@ -532,10 +582,12 @@ public class AnonSessionClient(
     }
 
     private suspend fun refreshForGeneration(startGen: Long): RefreshSessionResponse {
-        val storedRefresh = if (transport == SessionTransport.BEARER) {
-            storage.getItem(storageKey)
-        } else {
-            null
+        val (storedRefresh, extraHeaders) = mutex.withLock {
+            if (transport == SessionTransport.BEARER) {
+                storage.getItem(storageKey) to emptyMap()
+            } else {
+                null to cookieHeadersLocked()
+            }
         }
         val body = buildJsonObject {
             put("transport", transport.wireName)
@@ -543,13 +595,19 @@ public class AnonSessionClient(
                 put("refresh_token", storedRefresh)
             }
         }
-        val res = http.request("POST", "/v1/sessions/refresh", body = body)
+        val res = http.request("POST", "/v1/sessions/refresh", body = body, extraHeaders = extraHeaders)
         val out = decodeBody(res.body, RefreshSessionResponse.serializer())
+        val newCookie = if (transport == SessionTransport.COOKIE) {
+            extractSetCookieValue(res.headers, "as_refresh")
+        } else {
+            null
+        }
         commitIfCurrent(
             startGen = startGen,
             principalId = out.principalId,
             accessToken = out.accessToken,
             refreshToken = out.refreshToken,
+            newCookieRefreshToken = newCookie,
             expiresAt = out.expiresAt,
         )
         return out
@@ -563,10 +621,12 @@ public class AnonSessionClient(
      * @throws AnonSessionException When the upstream revoke request fails.
      */
     public suspend fun revoke() {
-        val storedRefresh = if (transport == SessionTransport.BEARER) {
-            storage.getItem(storageKey)
-        } else {
-            null
+        val (storedRefresh, extraHeaders) = mutex.withLock {
+            if (transport == SessionTransport.BEARER) {
+                storage.getItem(storageKey) to emptyMap()
+            } else {
+                null to cookieHeadersLocked()
+            }
         }
         val body = buildJsonObject {
             if (!storedRefresh.isNullOrEmpty()) {
@@ -574,7 +634,7 @@ public class AnonSessionClient(
             }
         }
         try {
-            http.request("POST", "/v1/sessions/revoke", body = body)
+            http.request("POST", "/v1/sessions/revoke", body = body, extraHeaders = extraHeaders)
         } finally {
             withContext(NonCancellable) {
                 mutex.withLock {
@@ -583,9 +643,11 @@ public class AnonSessionClient(
                     _principalId = null
                     accessToken = null
                     expiresAt = 0L
-                }
-                if (transport == SessionTransport.BEARER) {
-                    storage.removeItem(storageKey)
+                    inflightSession = null
+                    cookieRefreshToken = null
+                    if (transport == SessionTransport.BEARER) {
+                        storage.removeItem(storageKey)
+                    }
                 }
             }
         }
@@ -599,17 +661,19 @@ public class AnonSessionClient(
      */
     public suspend fun startRedirectUpgrade(): RedirectClaimStarted {
         ensureSession()
-        val storedRefresh = if (transport == SessionTransport.BEARER) {
-            storage.getItem(storageKey)
-        } else {
-            null
+        val (storedRefresh, extraHeaders) = mutex.withLock {
+            if (transport == SessionTransport.BEARER) {
+                storage.getItem(storageKey) to emptyMap()
+            } else {
+                null to cookieHeadersLocked()
+            }
         }
         val body = buildJsonObject {
             if (!storedRefresh.isNullOrEmpty()) {
                 put("refresh_token", storedRefresh)
             }
         }
-        val res = http.request("POST", "/v1/claims/redirect", body = body)
+        val res = http.request("POST", "/v1/claims/redirect", body = body, extraHeaders = extraHeaders)
         return decodeBody(res.body, RedirectClaimStarted.serializer())
     }
 
@@ -629,12 +693,13 @@ public class AnonSessionClient(
      */
     public suspend fun startHandoff(): ActiveHandoff {
         ensureSession()
-        val startGen = mutex.withLock { generation }
         val (secret, challengeHex) = generatePkcePair()
-        val storedRefresh = if (transport == SessionTransport.BEARER) {
-            storage.getItem(storageKey)
-        } else {
-            null
+        val (startGen, storedRefresh, extraHeaders) = mutex.withLock {
+            if (transport == SessionTransport.BEARER) {
+                Triple(generation, storage.getItem(storageKey), emptyMap())
+            } else {
+                Triple(generation, null, cookieHeadersLocked())
+            }
         }
         val body = buildJsonObject {
             put("code_challenge", challengeHex)
@@ -642,7 +707,7 @@ public class AnonSessionClient(
                 put("refresh_token", storedRefresh)
             }
         }
-        val res = http.request("POST", "/v1/claims/handoff", body = body)
+        val res = http.request("POST", "/v1/claims/handoff", body = body, extraHeaders = extraHeaders)
         val started = decodeBody(res.body, HandoffClaimStarted.serializer())
 
         mutex.withLock {
@@ -681,7 +746,7 @@ public class AnonSessionClient(
 
         val claim = out.claim
         if (out.status == HandoffStatus.REDEEMED && claim != null) {
-            val clearStorage = mutex.withLock {
+            mutex.withLock {
                 if (expectedGen != null && generation == expectedGen) {
                     generation++
                     handoffGenerations.clear()
@@ -690,13 +755,12 @@ public class AnonSessionClient(
                     expiresAt = 0L
                     _claimed = true
                     _claimOutcome = claim
-                    transport == SessionTransport.BEARER
-                } else {
-                    false
+                    inflightSession = null
+                    cookieRefreshToken = null
+                    if (transport == SessionTransport.BEARER) {
+                        storage.removeItem(storageKey)
+                    }
                 }
-            }
-            if (clearStorage) {
-                storage.removeItem(storageKey)
             }
         }
 

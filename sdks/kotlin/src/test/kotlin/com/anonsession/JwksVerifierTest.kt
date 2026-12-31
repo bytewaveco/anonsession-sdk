@@ -202,10 +202,11 @@ class JwksVerifierTest {
             val esToken = signJwt("ES256", "k_es", esKp, anonPayload(iss))
             val esClaims = verifier.verifyAnonToken(esToken)
             assertEquals("prn_01950000", esClaims.sub)
+            assertEquals(listOf("prj_test"), esClaims.aud)
             assertEquals(true, esClaims.anon)
             assertEquals(JsonPrimitive("guest"), esClaims.ctx["plan"])
 
-            // RS256 with array aud
+            // RS256 with array aud (both verifyAnonToken and generic verify preserve full aud list)
             val rsPayload = buildJsonObject {
                 put("iss", iss)
                 put("sub", "prn_rsa")
@@ -220,6 +221,13 @@ class JwksVerifierTest {
             val rsToken = signJwt("RS256", "k_rs", rsKp, rsPayload)
             val rsClaims = verifier.verifyAnonToken(rsToken)
             assertEquals("prn_rsa", rsClaims.sub)
+            assertEquals(listOf("other", "prj_test"), rsClaims.aud)
+            val rsGenericClaims = verifier.verify(
+                rsToken,
+                AnonJwtClaims.serializer(),
+                VerifyJwtOptions(requireAnon = true, requireExp = true),
+            )
+            assertEquals(listOf("other", "prj_test"), rsGenericClaims.aud)
 
             // ML-DSA-44
             val pq44Token = signJwt("ML-DSA-44", "k_pq44", pq44Kp, anonPayload(iss, sub = "prn_pq44"))
@@ -333,10 +341,10 @@ class JwksVerifierTest {
             assertEquals("prn_01950000", verifier.verifyAnonToken(t1).sub)
             assertEquals(1, fetchCount.get())
 
-            // Rotate to k2 and fire 8 concurrent verifications for k2
+            // Rotate to k2 and fire 16 concurrent verifications for k2 (no false unknown_kid race)
             mode.set("rotated")
             val t2 = signJwt("ES256", "k2", kp2, anonPayload(iss, aud = "prj_rot", sub = "prn_rot2"))
-            val results = (1..8).map {
+            val results = (1..16).map {
                 async { verifier.verifyAnonToken(t2).sub }
             }.awaitAll()
             assertTrue(results.all { it == "prn_rot2" })
@@ -349,6 +357,39 @@ class JwksVerifierTest {
                 assertEquals("prn_rot2", verifier.verifyAnonToken(t2).sub)
             }
             assertEquals(3, fetchCount.get(), "Failure backoff must serve eligible stale keys without retrying every call")
+
+            // Unknown kid during failureBackoff must NOT trigger a forced upstream fetch
+            val unknownTok = signJwt("ES256", "k_unknown", kp1, anonPayload(iss, aud = "prj_rot", sub = "prn_unk"))
+            val unkErr = assertThrows(AnonSessionException::class.java) {
+                runBlocking { verifier.verifyAnonToken(unknownTok) }
+            }
+            assertEquals("unknown_kid", unkErr.code)
+            assertEquals(3, fetchCount.get(), "Unknown kid must NOT bypass failureBackoff when eligible stale keys exist")
+
+            // Even with kidMissCooldownMs = 0, failureBackoff must suppress forced refresh on unknown kid
+            mode.set("k1")
+            val zeroCdVerifier = JwksVerifier(
+                JwksVerifierOptions(
+                    jwksUrl = "$baseUrl/jwks.json",
+                    expectedIssuer = iss,
+                    expectedAudience = "prj_rot",
+                    cacheTtlMs = 40L,
+                    maxStaleMs = 60_000L,
+                    kidMissCooldownMs = 0L,
+                    failureBackoffMs = 60_000L,
+                ),
+            )
+            assertEquals("prn_01950000", zeroCdVerifier.verifyAnonToken(t1).sub)
+            val beforeOutage = fetchCount.get()
+            delay(60)
+            mode.set("fail")
+            assertEquals("prn_01950000", zeroCdVerifier.verifyAnonToken(t1).sub)
+            assertEquals(beforeOutage + 1, fetchCount.get())
+            val zeroCdUnk = assertThrows(AnonSessionException::class.java) {
+                runBlocking { zeroCdVerifier.verifyAnonToken(unknownTok) }
+            }
+            assertEquals("unknown_kid", zeroCdUnk.code)
+            assertEquals(beforeOutage + 1, fetchCount.get(), "Unknown kid with kidMissCooldownMs=0 must still respect failureBackoff")
         } finally {
             server.stop(0)
         }

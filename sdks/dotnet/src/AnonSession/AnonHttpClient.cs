@@ -22,10 +22,17 @@ public sealed record HttpJsonResponse<T>
     public string? SetCookie { get; init; }
 
     /// <summary>
+    /// All <c>Set-Cookie</c> response header values, if present.
+    /// </summary>
+    public IReadOnlyList<string> SetCookies { get; init; } = [];
+
+    /// <summary>
     /// Response headers returned by the server.
     /// </summary>
     public required HttpResponseHeaders Headers { get; init; }
 }
+
+internal readonly record struct SetCookieRefreshUpdate(bool Present, string? Value);
 
 /// <summary>
 /// Authenticated HTTP client used internally by <see cref="AnonSessionClient"/> and <see cref="AnonSessionServer"/>.
@@ -67,21 +74,25 @@ public sealed class AnonHttpClient : IDisposable
     internal HttpClient RawHttpClient => _httpClient;
 
     /// <summary>
-    /// Creates an authenticated <see cref="AnonHttpClient"/>.
+    /// Creates an authenticated <see cref="AnonHttpClient"/> with guaranteed cookie isolation (<c>UseCookies = false</c>).
     /// </summary>
     /// <param name="baseUrl">Optional API base URL (defaults to <see cref="DefaultBaseUrl"/>).</param>
     /// <param name="apiKey">Publishable (<c>pk_...</c>) or secret (<c>sk_...</c>) API key.</param>
-    /// <param name="httpClient">Optional caller-managed <see cref="HttpClient"/>. Never disposed by this instance.</param>
-    /// <param name="persistCookies">
-    /// When <c>true</c> and <paramref name="httpClient"/> is <c>null</c>, creates a dedicated <see cref="CookieContainer"/>;
-    /// when <c>false</c>, disables cookie persistence (<c>UseCookies = false</c>) for strict cookie isolation.
+    /// <param name="httpMessageHandler">
+    /// Optional caller-managed <see cref="HttpMessageHandler"/>. Never disposed by this instance.
+    /// Must disable automatic cookie handling (<c>UseCookies = false</c>); passing an <see cref="HttpClientHandler"/>
+    /// or <see cref="SocketsHttpHandler"/> with <c>UseCookies = true</c> throws <see cref="ArgumentException"/>.
     /// </param>
     public AnonHttpClient(
         string? baseUrl,
         string apiKey,
-        HttpClient? httpClient = null,
-        bool persistCookies = false)
-        : this(baseUrl, apiKey, httpClient ?? CreateDefaultHttpClient(persistCookies), ownsHttpClient: httpClient is null, borrowedSentinel: 0)
+        HttpMessageHandler? httpMessageHandler = null)
+        : this(
+            baseUrl,
+            apiKey ?? throw new ArgumentNullException(nameof(apiKey)),
+            CreateIsolatedHttpClient(httpMessageHandler),
+            ownsHttpClient: true,
+            borrowedSentinel: 0)
     {
     }
 
@@ -109,25 +120,78 @@ public sealed class AnonHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Creates a hardened <see cref="HttpClient"/> with finite connect and request timeouts and explicit cookie policy.
+    /// Validates that a caller-supplied <see cref="HttpMessageHandler"/> (and any wrapped inner handlers)
+    /// disables automatic cookie handling (<c>UseCookies = false</c>).
     /// </summary>
-    /// <param name="persistCookies"><c>true</c> to enable a dedicated <see cref="CookieContainer"/>; <c>false</c> to disable cookie handling.</param>
-    /// <returns>A configured <see cref="HttpClient"/> instance.</returns>
-    public static HttpClient CreateDefaultHttpClient(bool persistCookies)
+    /// <param name="httpMessageHandler">Handler to validate.</param>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="httpMessageHandler"/> is <c>null</c>.</exception>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="httpMessageHandler"/> (or an inner handler in a <see cref="DelegatingHandler"/> chain)
+    /// is an <see cref="HttpClientHandler"/> or <see cref="SocketsHttpHandler"/> with <c>UseCookies == true</c>.
+    /// </exception>
+    public static void ValidateIsolatedHandler(HttpMessageHandler httpMessageHandler)
+    {
+        ArgumentNullException.ThrowIfNull(httpMessageHandler);
+
+        HttpMessageHandler? current = httpMessageHandler;
+        var visited = new HashSet<HttpMessageHandler>(ReferenceEqualityComparer.Instance);
+        while (current is not null && visited.Add(current))
+        {
+            if (current is HttpClientHandler { UseCookies: true })
+            {
+                throw new ArgumentException(
+                    "HttpMessageHandler must disable automatic cookie handling (UseCookies = false) to guarantee cross-visitor cookie isolation and generation-safe cookie management.",
+                    nameof(httpMessageHandler));
+            }
+
+            if (current is SocketsHttpHandler { UseCookies: true })
+            {
+                throw new ArgumentException(
+                    "HttpMessageHandler must disable automatic cookie handling (UseCookies = false) to guarantee cross-visitor cookie isolation and generation-safe cookie management.",
+                    nameof(httpMessageHandler));
+            }
+
+            current = current is DelegatingHandler delegating ? delegating.InnerHandler : null;
+        }
+    }
+
+    /// <summary>
+    /// Creates a hardened <see cref="HttpClient"/> with finite connect and request timeouts and <c>UseCookies = false</c>.
+    /// </summary>
+    /// <returns>A configured <see cref="HttpClient"/> instance with automatic cookie handling disabled.</returns>
+    public static HttpClient CreateDefaultHttpClient()
     {
         var handler = new SocketsHttpHandler
         {
             ConnectTimeout = DefaultConnectTimeout,
             PooledConnectionLifetime = TimeSpan.FromMinutes(2),
-            UseCookies = persistCookies,
+            UseCookies = false,
         };
 
-        if (persistCookies)
+        return new HttpClient(handler, disposeHandler: true)
         {
-            handler.CookieContainer = new CookieContainer();
+            Timeout = DefaultTimeout,
+        };
+    }
+
+    /// <summary>
+    /// Creates a hardened <see cref="HttpClient"/> backed by an optional validated <see cref="HttpMessageHandler"/>
+    /// (never disposing the caller-provided handler) or the default cookie-isolated <see cref="SocketsHttpHandler"/>.
+    /// </summary>
+    /// <param name="httpMessageHandler">Optional caller-managed handler with <c>UseCookies = false</c>.</param>
+    /// <returns>A configured <see cref="HttpClient"/> instance.</returns>
+    /// <exception cref="ArgumentException">
+    /// Thrown when <paramref name="httpMessageHandler"/> enables automatic cookie handling (<c>UseCookies == true</c>).
+    /// </exception>
+    public static HttpClient CreateIsolatedHttpClient(HttpMessageHandler? httpMessageHandler = null)
+    {
+        if (httpMessageHandler is null)
+        {
+            return CreateDefaultHttpClient();
         }
 
-        return new HttpClient(handler, disposeHandler: true)
+        ValidateIsolatedHandler(httpMessageHandler);
+        return new HttpClient(httpMessageHandler, disposeHandler: false)
         {
             Timeout = DefaultTimeout,
         };
@@ -184,10 +248,12 @@ public sealed class AnonHttpClient : IDisposable
                 ExtractHeaderValue(response.Headers, "X-Request-Id"));
         }
 
+        var setCookies = ExtractHeaderValues(response.Headers, "Set-Cookie");
         return new HttpJsonResponse<T>
         {
             Data = parsed,
-            SetCookie = ExtractHeaderValue(response.Headers, "Set-Cookie"),
+            SetCookie = setCookies.Count > 0 ? setCookies[0] : null,
+            SetCookies = setCookies,
             Headers = response.Headers,
         };
     }
@@ -348,6 +414,104 @@ public sealed class AnonHttpClient : IDisposable
         }
 
         return null;
+    }
+
+    internal static IReadOnlyList<string> ExtractHeaderValues(HttpResponseHeaders headers, string name)
+    {
+        if (headers.TryGetValues(name, out var values))
+        {
+            return [.. values];
+        }
+
+        return [];
+    }
+
+    internal static SetCookieRefreshUpdate ParseRefreshCookieUpdate(
+        HttpResponseHeaders headers,
+        DateTimeOffset now)
+    {
+        if (!headers.TryGetValues("Set-Cookie", out var setCookies))
+        {
+            return default;
+        }
+
+        return ParseRefreshCookieUpdate(setCookies, now);
+    }
+
+    internal static SetCookieRefreshUpdate ParseRefreshCookieUpdate(
+        IEnumerable<string> setCookies,
+        DateTimeOffset now)
+    {
+        var found = false;
+        string? latestValue = null;
+
+        foreach (var setCookie in setCookies)
+        {
+            if (string.IsNullOrWhiteSpace(setCookie))
+            {
+                continue;
+            }
+
+            var parts = setCookie.Split(';');
+            var pair = parts[0].Trim();
+            var eqIdx = pair.IndexOf('=');
+            if (eqIdx < 0)
+            {
+                continue;
+            }
+
+            var cookieName = pair[..eqIdx].Trim();
+            if (!string.Equals(cookieName, "as_refresh", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var cookieValue = pair[(eqIdx + 1)..].Trim();
+            var cleared = cookieValue.Length == 0;
+
+            for (var i = 1; i < parts.Length; i++)
+            {
+                var attr = parts[i].Trim();
+                var attrEq = attr.IndexOf('=');
+                if (attrEq < 0)
+                {
+                    continue;
+                }
+
+                var attrName = attr[..attrEq].Trim();
+                var attrVal = attr[(attrEq + 1)..].Trim();
+
+                if (string.Equals(attrName, "Max-Age", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (long.TryParse(
+                            attrVal,
+                            System.Globalization.NumberStyles.Integer,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            out var maxAge) &&
+                        maxAge <= 0)
+                    {
+                        cleared = true;
+                    }
+                }
+                else if (string.Equals(attrName, "Expires", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (DateTimeOffset.TryParse(
+                            attrVal,
+                            System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.AssumeUniversal | System.Globalization.DateTimeStyles.AdjustToUniversal,
+                            out var expiresAt) &&
+                        expiresAt <= now)
+                    {
+                        cleared = true;
+                    }
+                }
+            }
+
+            found = true;
+            latestValue = cleared ? null : cookieValue;
+        }
+
+        return new SetCookieRefreshUpdate(found, latestValue);
     }
 
     internal static int? ExtractRetryAfterSeconds(HttpResponseHeaders headers)
@@ -513,8 +677,8 @@ public sealed class AnonHttpClient : IDisposable
     }
 
     /// <summary>
-    /// Disposes the underlying <see cref="HttpClient"/> only if it was created internally by this instance.
-    /// Caller-provided <see cref="HttpClient"/> instances are never disposed.
+    /// Disposes the underlying <see cref="HttpClient"/> if owned by this instance.
+    /// Caller-provided <see cref="HttpMessageHandler"/> instances are never disposed.
     /// </summary>
     public void Dispose()
     {

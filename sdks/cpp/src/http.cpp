@@ -245,63 +245,16 @@ HttpResponse CurlHttpTransport::send(const HttpRequest& request) {
 }
 
 void CookieJar::store_from_headers(const HttpHeaders& response_headers) {
+  const SetCookieUpdate update = extract_set_cookie_from_headers(response_headers, "as_refresh");
+  if (update.action == SetCookieUpdate::Action::Unchanged) {
+    return;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
-  for (const auto& [name, value] : response_headers) {
-    if (!ascii_iequals(name, "Set-Cookie")) {
-      continue;
-    }
-
-    std::string_view raw(value);
-    const std::size_t semi = raw.find(';');
-    std::string_view pair = trim_ascii(semi == std::string_view::npos ? raw : raw.substr(0, semi));
-    const std::size_t eq = pair.find('=');
-    if (eq == std::string_view::npos || eq == 0) {
-      continue;
-    }
-
-    std::string cookie_name(trim_ascii(pair.substr(0, eq)));
-    std::string cookie_val(trim_ascii(pair.substr(eq + 1)));
-
-    bool expired = cookie_val.empty();
-    if (!expired && semi != std::string_view::npos) {
-      std::string_view attrs = raw.substr(semi + 1);
-      while (!attrs.empty()) {
-        const std::size_t next_semi = attrs.find(';');
-        std::string_view attr = trim_ascii(
-            next_semi == std::string_view::npos ? attrs : attrs.substr(0, next_semi));
-        if (next_semi == std::string_view::npos) {
-          attrs = {};
-        } else {
-          attrs.remove_prefix(next_semi + 1);
-        }
-
-        const std::size_t attr_eq = attr.find('=');
-        if (attr_eq == std::string_view::npos) {
-          continue;
-        }
-        std::string_view attr_key = trim_ascii(attr.substr(0, attr_eq));
-        std::string_view attr_val = trim_ascii(attr.substr(attr_eq + 1));
-
-        if (ascii_iequals(attr_key, "Max-Age")) {
-          std::int64_t max_age = 0;
-          auto [ptr, ec] =
-              std::from_chars(attr_val.data(), attr_val.data() + attr_val.size(), max_age);
-          if (ec == std::errc{} && ptr == attr_val.data() + attr_val.size() && max_age <= 0) {
-            expired = true;
-          }
-        } else if (ascii_iequals(attr_key, "Expires")) {
-          if (attr_val.find("1970") != std::string_view::npos) {
-            expired = true;
-          }
-        }
-      }
-    }
-
-    if (expired) {
-      cookies_.erase(cookie_name);
-    } else {
-      cookies_[std::move(cookie_name)] = std::move(cookie_val);
-    }
+  if (update.action == SetCookieUpdate::Action::Delete) {
+    cookies_.erase("as_refresh");
+  } else if (update.action == SetCookieUpdate::Action::Set && update.value.has_value()) {
+    cookies_["as_refresh"] = *update.value;
   }
 }
 
@@ -408,7 +361,8 @@ JsonHttpResponse AnonHttpClient::request_json(
     }
   }
 
-  return {std::move(parsed), std::move(res.headers)};
+  SetCookieUpdate refresh_cookie = extract_set_cookie_from_headers(res.headers, "as_refresh");
+  return {std::move(parsed), std::move(res.headers), std::move(refresh_cookie)};
 }
 
 HttpHeaders AnonHttpClient::request_empty(
@@ -493,6 +447,80 @@ std::optional<std::string> extract_cookie_from_headers(
     }
   }
   return std::nullopt;
+}
+
+SetCookieUpdate extract_set_cookie_from_headers(
+    const HttpHeaders& headers,
+    std::string_view name) {
+  if (name.empty()) {
+    name = "as_refresh";
+  }
+
+  SetCookieUpdate result;
+  for (const auto& [header_name, value] : headers) {
+    if (!ascii_iequals(header_name, "Set-Cookie")) {
+      continue;
+    }
+
+    std::string_view raw(value);
+    const std::size_t semi = raw.find(';');
+    std::string_view pair = trim_ascii(semi == std::string_view::npos ? raw : raw.substr(0, semi));
+    const std::size_t eq = pair.find('=');
+    if (eq == std::string_view::npos || eq == 0) {
+      continue;
+    }
+
+    std::string_view cookie_name = trim_ascii(pair.substr(0, eq));
+    if (cookie_name != name) {
+      continue;
+    }
+
+    std::string_view cookie_val = trim_ascii(pair.substr(eq + 1));
+    bool expired = cookie_val.empty();
+    if (!expired && semi != std::string_view::npos) {
+      std::string_view attrs = raw.substr(semi + 1);
+      while (!attrs.empty()) {
+        const std::size_t next_semi = attrs.find(';');
+        std::string_view attr = trim_ascii(
+            next_semi == std::string_view::npos ? attrs : attrs.substr(0, next_semi));
+        if (next_semi == std::string_view::npos) {
+          attrs = {};
+        } else {
+          attrs.remove_prefix(next_semi + 1);
+        }
+
+        const std::size_t attr_eq = attr.find('=');
+        if (attr_eq == std::string_view::npos) {
+          continue;
+        }
+        std::string_view attr_key = trim_ascii(attr.substr(0, attr_eq));
+        std::string_view attr_val = trim_ascii(attr.substr(attr_eq + 1));
+
+        if (ascii_iequals(attr_key, "Max-Age")) {
+          std::int64_t max_age = 0;
+          auto [ptr, ec] =
+              std::from_chars(attr_val.data(), attr_val.data() + attr_val.size(), max_age);
+          if (ec == std::errc{} && ptr == attr_val.data() + attr_val.size() && max_age <= 0) {
+            expired = true;
+          }
+        } else if (ascii_iequals(attr_key, "Expires")) {
+          if (attr_val.find("1970") != std::string_view::npos) {
+            expired = true;
+          }
+        }
+      }
+    }
+
+    if (expired) {
+      result.action = SetCookieUpdate::Action::Delete;
+      result.value.reset();
+    } else {
+      result.action = SetCookieUpdate::Action::Set;
+      result.value = std::string(cookie_val);
+    }
+  }
+
+  return result;
 }
 
 std::optional<std::string> extract_bearer_from_headers(const HttpHeaders& headers) {

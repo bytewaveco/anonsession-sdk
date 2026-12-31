@@ -506,5 +506,392 @@ void main() {
       await client.pollHandoff(handoff);
       expect(client.isClaimed, isFalse);
     });
+
+    test(
+        'cold hydrate without refreshToken clears prior persisted bearer token',
+        () async {
+      final storage = MemorySessionStorage()
+        ..setItem('anonsession.refresh_token', 'asr_from_prior_launch');
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: MockClient((_) async => http.Response('{}', 200)),
+      );
+
+      // Cold hydrate (no principalId in memory) without refreshToken clears storage
+      await client.hydrate(
+        principalId: 'prn_cold_new',
+        accessToken: 'jwt_cold_new',
+        expiresAt: 3000,
+      );
+      expect(storage.getItem('anonsession.refresh_token'), isNull);
+
+      // Warm hydrate for the exact same principal preserves its refresh token
+      await client.hydrate(
+        principalId: 'prn_cold_new',
+        accessToken: 'jwt_same_1',
+        refreshToken: 'asr_same_1',
+        expiresAt: 3000,
+      );
+      await client.hydrate(
+        principalId: 'prn_cold_new',
+        accessToken: 'jwt_same_2',
+        expiresAt: 4000,
+      );
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_same_1');
+    });
+
+    test(
+        'cookie-mode reset, stale in-flight cookie race, and mintEndpoint cookie capture',
+        () async {
+      final mintGate = Completer<void>();
+      final seenRefreshCookies = <String?>[];
+
+      final mock = MockClient((request) async {
+        if (request.url.toString() == 'https://app.example.com/api/anon/mint') {
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_proxy_cookie',
+                accessToken: 'jwt_proxy_1',
+                refreshToken: null,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie':
+                  'unrelated=ignore; Path=/, as_refresh=proxy_cookie_1; HttpOnly; Path=/',
+            },
+          );
+        }
+        if (request.url.path == '/v1/sessions/refresh') {
+          seenRefreshCookies.add(request.headers['cookie']);
+          final cookie = request.headers['cookie'];
+          if (cookie == null) {
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'code': 'missing_refresh_token',
+                'message': 'No cookie',
+              }),
+              401,
+            );
+          }
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_refreshed_$cookie',
+                accessToken: 'jwt_refreshed',
+                refreshToken: null,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie': 'as_refresh=proxy_cookie_2; HttpOnly; Path=/',
+            },
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          await mintGate.future;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_stale_cookie',
+                refreshToken: null,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie': 'as_refresh=stale_cookie_val; HttpOnly; Path=/',
+            },
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      // 1. Stale in-flight mint Set-Cookie racing with reset() must NOT persist
+      final racingClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        transport: SessionTransport.cookie,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      final racingFuture = racingClient.ensureSession();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await racingClient.reset();
+      mintGate.complete();
+      await racingFuture;
+
+      expect(racingClient.principalId, isNull);
+      await expectLater(
+        () => racingClient.refresh(),
+        throwsA(
+          isA<AnonSessionException>().having((e) => e.status, 'status', 401),
+        ),
+      );
+      expect(seenRefreshCookies.last, isNull);
+
+      // 2. mintEndpoint captures ONLY as_refresh, replays it on refresh, clears on reset()
+      final proxyClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        transport: SessionTransport.cookie,
+        mintEndpoint: 'https://app.example.com/api/anon/mint',
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      final minted = await proxyClient.ensureSession();
+      expect(minted.principalId, 'prn_proxy_cookie');
+
+      final refreshed = await proxyClient.refresh();
+      expect(refreshed.principalId, 'prn_refreshed_as_refresh=proxy_cookie_1');
+      expect(seenRefreshCookies.last, 'as_refresh=proxy_cookie_1');
+
+      await proxyClient.reset();
+      await expectLater(
+        () => proxyClient.refresh(),
+        throwsA(
+          isA<AnonSessionException>().having((e) => e.status, 'status', 401),
+        ),
+      );
+      expect(seenRefreshCookies.last, isNull);
+    });
+
+    test('serialized async storage writes cannot race out of order with reset',
+        () async {
+      final storage = _GatedSessionStorage();
+      final mock = MockClient((_) async {
+        return http.Response(
+          jsonEncode(
+            sessionJson(
+              principalId: 'prn_slow_write',
+              refreshToken: 'asr_slow_write',
+            ),
+          ),
+          200,
+        );
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      storage.pauseNextSetItem();
+      final ensureFuture = client.ensureSession();
+      await storage.waitUntilSetItemEntered();
+
+      final resetFuture = client.reset();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      storage.resumeSetItem();
+      await ensureFuture;
+      await resetFuture;
+
+      expect(client.principalId, isNull);
+      expect(await storage.getItem('anonsession.refresh_token'), isNull);
+    });
+
+    test('post-revoke ensureSession does not join revoked in-flight session',
+        () async {
+      final firstMintGate = Completer<void>();
+      var mintCount = 0;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/revoke') {
+          return http.Response('{}', 200);
+        }
+        if (request.url.path == '/v1/sessions') {
+          mintCount++;
+          if (mintCount == 1) {
+            await firstMintGate.future;
+            return http.Response(
+              jsonEncode(
+                sessionJson(
+                  principalId: 'prn_revoked_flight',
+                  refreshToken: 'asr_revoked_flight',
+                ),
+              ),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_post_revoke_fresh',
+                refreshToken: 'asr_post_revoke_fresh',
+              ),
+            ),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final storage = MemorySessionStorage();
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      final oldFlight = client.ensureSession();
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      await client.revoke();
+
+      final fresh = await client.ensureSession();
+      expect(fresh.principalId, 'prn_post_revoke_fresh');
+
+      firstMintGate.complete();
+      await oldFlight;
+
+      expect(client.principalId, 'prn_post_revoke_fresh');
+      expect(
+        storage.getItem('anonsession.refresh_token'),
+        'asr_post_revoke_fresh',
+      );
+    });
+
+    test('principal change on fallback mint invalidates old handoff', () async {
+      var nowSec = 1000;
+      var mintCount = 0;
+      final storage = MemorySessionStorage();
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions') {
+          mintCount++;
+          if (mintCount == 1) {
+            return http.Response(
+              jsonEncode(
+                sessionJson(
+                  principalId: 'prn_A',
+                  accessToken: 'jwt_A',
+                  refreshToken: 'asr_A',
+                  expiresAt: 1600,
+                ),
+              ),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_B',
+                accessToken: 'jwt_B',
+                refreshToken: 'asr_B',
+                expiresAt: 2600,
+              ),
+            ),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/sessions/refresh') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'code': 'refresh_token_revoked',
+              'message': 'Revoked',
+            }),
+            401,
+          );
+        }
+        if (request.url.path == '/v1/claims/handoff') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'handoff_id': 'clm_for_A',
+              'claim_code': 'AAAA-1111',
+              'expires_at': 2000,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/claims/handoff/poll') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'status': 'redeemed',
+              'claim': <String, Object?>{
+                'outcome': 'promoted',
+                'principal_id': 'prn_A',
+                'merged_from_principal_id': null,
+                'provider': 'workos',
+                'provider_user_id': 'usr_A',
+                'context_json': '{}',
+                'should_write_external_id': true,
+                'idempotent_replay': false,
+              },
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(nowSec * 1000),
+      );
+
+      final handoffA = await client.startHandoff();
+      expect(client.principalId, 'prn_A');
+
+      // Expire principal A's token -> 401 refresh -> fallback mints principal B
+      nowSec = 1700;
+      final sessionB = await client.ensureSession();
+      expect(sessionB.principalId, 'prn_B');
+
+      // Polling principal A's old handoff must NOT claim principal B!
+      final pollRes = await client.pollHandoff(handoffA);
+      expect(pollRes.status, HandoffStatus.redeemed);
+      expect(client.isClaimed, isFalse);
+      expect(client.principalId, 'prn_B');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_B');
+    });
   });
+}
+
+final class _GatedSessionStorage implements SessionStorage {
+  final Map<String, String> _store = <String, String>{};
+  bool _pauseNextSet = false;
+  Completer<void>? _entered;
+  Completer<void>? _gate;
+
+  void pauseNextSetItem() {
+    _pauseNextSet = true;
+    _entered = Completer<void>();
+    _gate = Completer<void>();
+  }
+
+  Future<void> waitUntilSetItemEntered() => _entered!.future;
+
+  void resumeSetItem() {
+    _pauseNextSet = false;
+    _gate?.complete();
+  }
+
+  @override
+  Future<String?> getItem(String key) async => _store[key];
+
+  @override
+  Future<void> setItem(String key, String value) async {
+    if (_pauseNextSet) {
+      _entered?.complete();
+      await _gate?.future;
+    }
+    _store[key] = value;
+  }
+
+  @override
+  Future<void> removeItem(String key) async {
+    _store.remove(key);
+  }
 }

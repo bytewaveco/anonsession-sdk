@@ -98,6 +98,19 @@ defmodule AnonSession.JwksVerifierTest do
 
     assert {:error, %Error{status: 401, code: "token_expired"}} =
              JwksVerifier.verify_anon_token(verifier, exp_tok)
+
+    # Mandatory anonymous JWT checks cannot be disabled via opts
+    non_anon_payload = Map.put(base_payload, "anon", false)
+    non_anon_tok = TestCryptoHelper.make_jwt(es_hdr, non_anon_payload, es_sign)
+
+    assert {:error, %Error{status: 401, code: "not_anonymous"}} =
+             JwksVerifier.verify_anon_token(verifier, non_anon_tok, require_anon: false)
+
+    no_exp_payload = Map.delete(base_payload, "exp")
+    no_exp_tok = TestCryptoHelper.make_jwt(es_hdr, no_exp_payload, es_sign)
+
+    assert {:error, %Error{status: 401, code: "missing_exp"}} =
+             JwksVerifier.verify_anon_token(verifier, no_exp_tok, require_exp: false)
   end
 
   test "supports RFC 9964 ML-DSA-44 and ML-DSA-65 via verify_algorithm and returns 501 otherwise" do
@@ -259,5 +272,35 @@ defmodule AnonSession.JwksVerifierTest do
 
     after_fetches = Agent.get(mock_state, & &1.fetches)
     assert after_fetches - before_fetches == 1
+
+    # Unknown kid during failure_backoff must NOT hammer failing upstream even with cooldown 0
+    backoff_opts = [
+      jwks_url: @jwks_url,
+      cache_ttl_ms: 20,
+      max_stale_ms: 60_000,
+      kid_miss_cooldown_ms: 0,
+      failure_backoff_ms: 5_000,
+      http_client: http_client
+    ]
+
+    Agent.update(mock_state, fn st -> %{st | keys: [es1], fail_upstream: false} end)
+    backoff_spec = %{id: :backoff_kid_miss, start: {JwksVerifier, :start_link, [backoff_opts]}}
+    {:ok, backoff_verifier} = start_supervised(backoff_spec)
+
+    assert {:ok, %{"sub" => "prn_1"}} = JwksVerifier.verify_anon_token(backoff_verifier, tok1)
+
+    Agent.update(mock_state, fn st -> %{st | fail_upstream: true} end)
+    Process.sleep(30)
+
+    # First call after TTL attempts refresh, fails, enters failure_backoff, serves stale kid-1
+    fetches_before_outage = Agent.get(mock_state, & &1.fetches)
+    assert {:ok, %{"sub" => "prn_1"}} = JwksVerifier.verify_anon_token(backoff_verifier, tok1)
+    assert Agent.get(mock_state, & &1.fetches) == fetches_before_outage + 1
+
+    # Unknown kid-2 during failure_backoff must fail locally with unknown_kid and ZERO fetches
+    assert {:error, %Error{status: 401, code: "unknown_kid"}} =
+             JwksVerifier.verify_anon_token(backoff_verifier, tok2)
+
+    assert Agent.get(mock_state, & &1.fetches) == fetches_before_outage + 1
   end
 end

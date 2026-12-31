@@ -312,6 +312,35 @@ TEST_CASE(stale_cache_and_failure_backoff) {
   REQUIRE_EQ(verifier.verify_anon_token(jwt, now).sub, "prn_s");
   REQUIRE_EQ(verifier.verify_anon_token(jwt, now).sub, "prn_s");
   REQUIRE_EQ(transport->request_count(), 2U);
+
+  // Unknown kid during failure_backoff MUST also respect failure_backoff even with kid_miss_cooldown disabled!
+  JwksVerifier no_cooldown_verifier({
+      .jwks_url = iss + "/.well-known/jwks.json",
+      .expected_issuer = iss,
+      .expected_audience = "prj_stale",
+      .cache_ttl_ms = 20,
+      .max_stale_ms = 10'000,
+      .kid_miss_cooldown_ms = -1,
+      .failure_backoff_ms = 5'000,
+      .transport = transport,
+  });
+
+  fail_upstream.store(false);
+  REQUIRE_EQ(no_cooldown_verifier.verify_anon_token(jwt, now).sub, "prn_s");
+  const auto reqs_after_prime = transport->request_count();
+
+  fail_upstream.store(true);
+  std::this_thread::sleep_for(std::chrono::milliseconds(35));
+
+  // Trigger failed refresh -> enters failure_backoff while serving eligible stale key
+  REQUIRE_EQ(no_cooldown_verifier.verify_anon_token(jwt, now).sub, "prn_s");
+  REQUIRE_EQ(transport->request_count(), reqs_after_prime + 1U);
+
+  // Unknown kid during failure_backoff must fail locally with unknown_kid and ZERO extra fetches
+  const std::string unknown_jwt =
+      sign_jwt(key1, make_anon_payload(iss, "prj_stale", "prn_u", now + 300), "ES256", "kid-missing");
+  REQUIRE_ERROR(no_cooldown_verifier.verify_anon_token(unknown_jwt, now), 401, "unknown_kid");
+  REQUIRE_EQ(transport->request_count(), reqs_after_prime + 1U);
 }
 
 int main() {

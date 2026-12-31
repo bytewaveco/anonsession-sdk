@@ -48,6 +48,7 @@ class JwksVerifierTest {
 
                 AnonJwtClaims verified = verifier.verifyAnonToken(token);
                 assertEquals("prn_" + bundle.jwk().kid(), verified.sub());
+                assertEquals(List.of(projectId), verified.aud());
                 assertTrue(verified.anon());
                 assertEquals("guest", verified.ctx().get("role"));
 
@@ -195,16 +196,84 @@ class JwksVerifierTest {
             assertEquals("prn_v1", verifier.verifyAnonToken(tokV1).sub());
             assertEquals(3, fetchCount.get());
 
-            // Within failureBackoffMs (15s), should NOT hit upstream again
+            // Within failureBackoffMs (15s), should NOT hit upstream again (for known OR unknown kid)
             clock.advanceMillis(5_000L);
             assertEquals("prn_v1", verifier.verifyAnonToken(tokV1).sub());
             assertEquals(3, fetchCount.get(), "Failure backoff should suppress repeated upstream calls");
+
+            String tokUnknown = TestFixtures.signJwt("ES256", "kid-never-seen",
+                    TestFixtures.defaultAnonClaims(issuer, projectId, "prn_unk", nowSec), key1.signer());
+            AnonSessionException unkErr = assertThrows(
+                    AnonSessionException.class, () -> verifier.verifyAnonToken(tokUnknown));
+            assertEquals("unknown_kid", unkErr.getCode());
+            assertEquals(3, fetchCount.get(),
+                    "Failure backoff must NOT be bypassed by unknown kid when eligible stale keys exist");
+
+            // Also verify failureBackoff is respected on unknown kid even when kidMissCooldownMs == 0
+            JwksVerifier zeroCooldownVerifier = JwksVerifier.builder(server.baseUrl() + jwksPath)
+                    .expectedIssuer(issuer)
+                    .expectedAudience(projectId)
+                    .cacheTtlMs(10_000L)
+                    .maxStaleMs(60_000L)
+                    .kidMissCooldownMs(0L)
+                    .failureBackoffMs(15_000L)
+                    .clock(clock)
+                    .build();
+            failUpstream.set(false);
+            assertEquals("prn_v1", zeroCooldownVerifier.verifyAnonToken(tokV1).sub());
+            int countBeforeOutage = fetchCount.get();
+            failUpstream.set(true);
+            clock.advanceMillis(11_000L);
+            assertEquals("prn_v1", zeroCooldownVerifier.verifyAnonToken(tokV1).sub());
+            assertEquals(countBeforeOutage + 1, fetchCount.get());
+            AnonSessionException zeroCdUnk = assertThrows(
+                    AnonSessionException.class, () -> zeroCooldownVerifier.verifyAnonToken(tokUnknown));
+            assertEquals("unknown_kid", zeroCdUnk.getCode());
+            assertEquals(countBeforeOutage + 1, fetchCount.get(),
+                    "Unknown kid with kidMissCooldownMs=0 must still respect failureBackoff");
 
             // Advance past maxStaleMs (60s) -> must now fail with jwks_fetch_failed
             clock.advanceMillis(60_000L);
             AnonSessionException staleErr = assertThrows(
                     AnonSessionException.class, () -> verifier.verifyAnonToken(tokV1));
             assertEquals("jwks_fetch_failed", staleErr.getCode());
+        }
+    }
+
+    @Test
+    void decodesStringAndArrayAudClaimsWithoutMalformedJwt() throws Exception {
+        var es = TestFixtures.generateEs256("kid-aud");
+        long nowSec = 1_750_000_000L;
+        var clock = new TestFixtures.MutableClock(nowSec * 1000L);
+
+        try (var server = new TestFixtures.MockServer()) {
+            String projectId = "prj_aud_test";
+            String issuer = server.baseUrl() + "/v1/projects/" + projectId;
+            String jwksPath = "/v1/projects/" + projectId + "/.well-known/jwks.json";
+            server.handle(jwksPath, ex -> TestFixtures.sendJson(
+                    ex, 200, new JwksDocument(List.of(es.jwk()))));
+
+            JwksVerifier verifier = JwksVerifier.builder(server.baseUrl() + jwksPath)
+                    .expectedIssuer(issuer)
+                    .expectedAudience(projectId)
+                    .clock(clock)
+                    .build();
+
+            Map<String, Object> arrayAudClaims = TestFixtures.defaultAnonClaims(issuer, projectId, "prn_arr_aud", nowSec);
+            arrayAudClaims.put("aud", List.of("other_service", projectId));
+            String arrayAudToken = TestFixtures.signJwt("ES256", "kid-aud", arrayAudClaims, es.signer());
+
+            AnonJwtClaims verified = verifier.verifyAnonToken(arrayAudToken);
+            assertEquals("prn_arr_aud", verified.sub());
+            assertEquals(List.of("other_service", projectId), verified.aud());
+
+            // Non-string element inside aud array must still be rejected as malformed_jwt
+            Map<String, Object> badAudClaims = TestFixtures.defaultAnonClaims(issuer, projectId, "prn_bad_aud", nowSec);
+            badAudClaims.put("aud", List.of(projectId, 42));
+            String badAudToken = TestFixtures.signJwt("ES256", "kid-aud", badAudClaims, es.signer());
+            AnonSessionException badAudErr = assertThrows(
+                    AnonSessionException.class, () -> verifier.verifyAnonToken(badAudToken));
+            assertEquals("malformed_jwt", badAudErr.getCode());
         }
     }
 

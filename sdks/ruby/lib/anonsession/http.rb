@@ -59,17 +59,33 @@ module AnonSession
       nil
     end
 
-    # Updates the jar from one or more `Set-Cookie` response header values.
+    # Sets or clears the stored `as_refresh` cookie value directly.
     #
-    # Unrelated cookies are ignored via {Policy.safe_cookie_forward?}. Empty values,
-    # `Max-Age <= 0`, or past `Expires` directives clear the stored cookie.
+    # @param value [String, nil] Cookie value to store, or `nil`/empty string to clear.
+    # @return [void]
+    def set_refresh_cookie(value)
+      @mutex.synchronize do
+        @refresh_cookie = value.nil? || value.empty? ? nil : value.to_s
+      end
+      nil
+    end
+
+    # Parses one or more `Set-Cookie` response header values and extracts any update strictly for
+    # the `as_refresh` cookie.
+    #
+    # Unrelated cookies are ignored via {Policy.safe_cookie_forward?}. Returns `[present, value]`
+    # where `present` is `true` when `as_refresh` appeared in `Set-Cookie` (`value` is `nil` when
+    # cleared via empty value, `Max-Age <= 0`, or past `Expires`), or `[false, nil]` when absent.
     #
     # @param set_cookie_headers [Array<String>, String, nil] `Set-Cookie` header value(s).
-    # @return [void]
-    def update_from_set_cookie(set_cookie_headers)
-      return if set_cookie_headers.nil?
+    # @return [Array(Boolean, String, nil)] Two-element array `[present, value]`.
+    def self.extract_refresh_cookie_update(set_cookie_headers)
+      return [false, nil] if set_cookie_headers.nil?
 
       headers = set_cookie_headers.is_a?(Array) ? set_cookie_headers : [set_cookie_headers]
+      present = false
+      value = nil
+
       headers.each do |raw|
         next unless raw.is_a?(String) && !raw.empty?
 
@@ -81,18 +97,29 @@ module AnonSession
         name = first[0...eq_idx].strip
         next unless Policy.safe_cookie_forward?(name)
 
-        value = first[(eq_idx + 1)..].to_s.strip
-        expired = value.empty? || cookie_expired?(parts)
-        @mutex.synchronize do
-          @refresh_cookie = expired ? nil : value
-        end
+        present = true
+        parsed_val = first[(eq_idx + 1)..].to_s.strip
+        expired = parsed_val.empty? || cookie_expired?(parts)
+        value = expired ? nil : parsed_val
       end
+
+      [present, value]
+    end
+
+    # Updates the jar from one or more `Set-Cookie` response header values.
+    #
+    # Unrelated cookies are ignored via {Policy.safe_cookie_forward?}. Empty values,
+    # `Max-Age <= 0`, or past `Expires` directives clear the stored cookie.
+    #
+    # @param set_cookie_headers [Array<String>, String, nil] `Set-Cookie` header value(s).
+    # @return [void]
+    def update_from_set_cookie(set_cookie_headers)
+      present, value = self.class.extract_refresh_cookie_update(set_cookie_headers)
+      set_refresh_cookie(value) if present
       nil
     end
 
-    private
-
-    def cookie_expired?(attributes)
+    def self.cookie_expired?(attributes)
       attributes.each do |attr|
         key, val = attr.split("=", 2)
         next unless key
@@ -110,6 +137,7 @@ module AnonSession
       end
       false
     end
+    private_class_method :cookie_expired?
   end
 
   # Utility methods for extracting headers, Bearer tokens, and cookies from Rack/Rails/Net::HTTP inputs.
@@ -340,8 +368,10 @@ module AnonSession
       req["Accept"] = "application/json"
 
       if @persist_cookies && @cookie_jar
-        cookie_hdr = @cookie_jar.cookie_header
-        req["Cookie"] = cookie_hdr if cookie_hdr
+        unless req["Cookie"]
+          cookie_hdr = @cookie_jar.cookie_header
+          req["Cookie"] = cookie_hdr if cookie_hdr
+        end
       else
         req.delete("Cookie")
       end
@@ -354,7 +384,11 @@ module AnonSession
       response = execute_http(uri, req)
       headers = normalize_response_headers(response)
       set_cookies = headers["set-cookie"] || []
-      @cookie_jar.update_from_set_cookie(set_cookies) if @persist_cookies && @cookie_jar
+      refresh_cookie_present, refresh_cookie = if @persist_cookies
+                                                 CookieJar.extract_refresh_cookie_update(set_cookies)
+                                               else
+                                                 [false, nil]
+                                               end
 
       status = response.code.to_i
       raw_body = response.body.to_s
@@ -376,7 +410,9 @@ module AnonSession
       {
         data: parsed,
         headers: headers,
-        set_cookie: set_cookies.first
+        set_cookie: set_cookies.first,
+        refresh_cookie: refresh_cookie,
+        refresh_cookie_present: refresh_cookie_present
       }
     end
 

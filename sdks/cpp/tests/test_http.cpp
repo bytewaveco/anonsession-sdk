@@ -29,25 +29,38 @@ TEST_CASE(header_and_cookie_extraction) {
 TEST_CASE(cookie_jar_persistence_and_expiration) {
   CookieJar jar;
   jar.store_from_headers({
+      {"Set-Cookie", "app_session=secret_app; Path=/; HttpOnly"},
+      {"Set-Cookie", "csrf=tok_csrf; Path=/"},
       {"Set-Cookie", "as_refresh=asr_v1; Path=/; HttpOnly; Secure; SameSite=Lax"},
       {"Set-Cookie", "aux=hello; Path=/"},
   });
 
   REQUIRE_EQ(*jar.get("as_refresh"), "asr_v1");
-  REQUIRE_EQ(*jar.get("aux"), "hello");
+  REQUIRE(!jar.get("app_session").has_value());
+  REQUIRE(!jar.get("csrf").has_value());
+  REQUIRE(!jar.get("aux").has_value());
   auto hdr = jar.build_cookie_header();
   REQUIRE(hdr.has_value());
-  REQUIRE(hdr->find("as_refresh=asr_v1") != std::string::npos);
+  REQUIRE_EQ(*hdr, "as_refresh=asr_v1");
 
-  // Max-Age=0 deletes cookie
+  // Max-Age=0 deletes as_refresh
   jar.store_from_headers({{"Set-Cookie", "as_refresh=gone; Max-Age=0; Path=/"}});
   REQUIRE(!jar.get("as_refresh").has_value());
-  REQUIRE_EQ(*jar.get("aux"), "hello");
-
-  // Expires=1970 deletes cookie
-  jar.store_from_headers({{"Set-Cookie", "aux=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT"}});
-  REQUIRE(!jar.get("aux").has_value());
   REQUIRE(!jar.build_cookie_header().has_value());
+
+  // Expires=1970 deletes as_refresh
+  jar.store_from_headers({{"Set-Cookie", "as_refresh=asr_v2; Path=/"}});
+  REQUIRE_EQ(*jar.get("as_refresh"), "asr_v2");
+  jar.store_from_headers(
+      {{"Set-Cookie", "as_refresh=old; Expires=Thu, 01 Jan 1970 00:00:00 GMT"}});
+  REQUIRE(!jar.get("as_refresh").has_value());
+  REQUIRE(!jar.build_cookie_header().has_value());
+
+  // extract_set_cookie_from_headers ignores unrelated cookies
+  auto ignored = extract_set_cookie_from_headers(
+      {{"Set-Cookie", "app_session=xyz; Path=/"}, {"Set-Cookie", "csrf=abc"}});
+  REQUIRE(ignored.action == SetCookieUpdate::Action::Unchanged);
+  REQUIRE(!ignored.value.has_value());
 }
 
 TEST_CASE(stateless_vs_isolated_cookie_clients) {

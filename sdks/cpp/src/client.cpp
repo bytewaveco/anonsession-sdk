@@ -88,7 +88,7 @@ AnonSessionClient::AnonSessionClient(ClientOptions opts)
           .base_url = std::move(opts.base_url),
           .api_key = std::move(opts.publishable_key),
           .transport = std::move(opts.http_transport),
-          .persist_cookies = (opts.transport == SessionTransport::Cookie),
+          .persist_cookies = false,
       }),
       transport_(opts.transport),
       storage_(opts.storage ? std::move(opts.storage) : std::make_shared<MemoryStorage>()),
@@ -98,6 +98,14 @@ AnonSessionClient::AnonSessionClient(ClientOptions opts)
       get_turnstile_token_(std::move(opts.get_turnstile_token)),
       auto_pow_(opts.auto_pow),
       mint_endpoint_(std::move(opts.mint_endpoint)) {}
+
+HttpHeaders AnonSessionClient::build_cookie_headers(
+    const std::optional<std::string>& cookie_token) const {
+  if (transport_ == SessionTransport::Cookie && cookie_token.has_value() && !cookie_token->empty()) {
+    return {{"Cookie", "as_refresh=" + *cookie_token}};
+  }
+  return {};
+}
 
 std::optional<std::string> AnonSessionClient::principal_id() const {
   std::lock_guard<std::mutex> lock(mutex_);
@@ -115,22 +123,19 @@ std::optional<ClaimOutcome> AnonSessionClient::claim_outcome() const {
 }
 
 void AnonSessionClient::reset() {
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    ++generation_;
-    handoff_generations_.clear();
-    principal_id_.reset();
-    access_token_.reset();
-    expires_at_ = 0;
-    claimed_ = false;
-    claim_outcome_.reset();
-    inflight_.reset();
-  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  ++generation_;
+  handoff_generations_.clear();
+  principal_id_.reset();
+  access_token_.reset();
+  expires_at_ = 0;
+  cookie_refresh_token_.reset();
+  claimed_ = false;
+  claim_outcome_.reset();
+  inflight_.reset();
 
   if (transport_ == SessionTransport::Bearer) {
     storage_->remove_item(storage_key_);
-  } else {
-    http_.clear_cookies();
   }
 }
 
@@ -144,27 +149,26 @@ void AnonSessionClient::hydrate(
     std::string access_token,
     std::optional<std::string> refresh_token,
     std::int64_t expires_at) {
-  bool principal_changed = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    principal_changed = principal_id_.has_value() && *principal_id_ != principal_id;
-    if (principal_changed || claimed_) {
-      ++generation_;
-      handoff_generations_.clear();
-    }
-    principal_id_ = std::move(principal_id);
-    access_token_ = std::move(access_token);
-    expires_at_ = expires_at;
-    claimed_ = false;
-    claim_outcome_.reset();
-  }
+  std::lock_guard<std::mutex> lock(mutex_);
+  const bool same_principal =
+      principal_id_.has_value() && !principal_id_->empty() && *principal_id_ == principal_id;
+  ++generation_;
+  handoff_generations_.clear();
+  inflight_.reset();
+  principal_id_ = std::move(principal_id);
+  access_token_ = std::move(access_token);
+  expires_at_ = expires_at;
+  claimed_ = false;
+  claim_outcome_.reset();
 
   if (transport_ == SessionTransport::Bearer) {
     if (refresh_token.has_value() && !refresh_token->empty()) {
       storage_->set_item(storage_key_, *refresh_token);
-    } else if (principal_changed) {
+    } else if (!same_principal) {
       storage_->remove_item(storage_key_);
     }
+  } else if (!same_principal) {
+    cookie_refresh_token_.reset();
   }
 }
 
@@ -173,21 +177,24 @@ void AnonSessionClient::commit_if_current(
     const std::string& principal_id,
     const std::string& access_token,
     const std::optional<std::string>& refresh_token,
-    std::int64_t expires_at) {
-  bool principal_changed = false;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (claimed_) {
-      throw already_claimed_error();
-    }
-    if (generation_ != start_gen) {
-      return;
-    }
-    principal_changed = principal_id_.has_value() && *principal_id_ != principal_id;
-    principal_id_ = principal_id;
-    access_token_ = access_token;
-    expires_at_ = expires_at;
+    std::int64_t expires_at,
+    const SetCookieUpdate& cookie_update) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (claimed_) {
+    throw already_claimed_error();
   }
+  if (generation_ != start_gen) {
+    return;
+  }
+  const bool principal_changed =
+      principal_id_.has_value() && !principal_id_->empty() && *principal_id_ != principal_id;
+  if (principal_changed) {
+    ++generation_;
+    handoff_generations_.clear();
+  }
+  principal_id_ = principal_id;
+  access_token_ = access_token;
+  expires_at_ = expires_at;
 
   if (transport_ == SessionTransport::Bearer) {
     if (refresh_token.has_value() && !refresh_token->empty()) {
@@ -195,14 +202,26 @@ void AnonSessionClient::commit_if_current(
     } else if (principal_changed) {
       storage_->remove_item(storage_key_);
     }
+  } else if (transport_ == SessionTransport::Cookie) {
+    if (cookie_update.action == SetCookieUpdate::Action::Set && cookie_update.value.has_value()) {
+      cookie_refresh_token_ = *cookie_update.value;
+    } else if (cookie_update.action == SetCookieUpdate::Action::Delete) {
+      cookie_refresh_token_.reset();
+    } else if (principal_changed) {
+      cookie_refresh_token_.reset();
+    }
   }
 }
 
-MintSessionResponse AnonSessionClient::mint_fresh_session() {
+AnonSessionClient::MintOutcome AnonSessionClient::mint_fresh_session(
+    const std::optional<std::string>& cookie_token) {
+  const HttpHeaders cookie_headers = build_cookie_headers(cookie_token);
+
   if (mint_endpoint_.has_value() && !mint_endpoint_->empty()) {
     HttpRequest req;
     req.method = "POST";
     req.url = *mint_endpoint_;
+    req.headers = cookie_headers;
     req.headers.emplace_back("Content-Type", "application/json");
     req.headers.emplace_back("Accept", "application/json");
     req.body = JsonValue{{"transport", to_string(transport_)}}.dump();
@@ -221,7 +240,14 @@ MintSessionResponse AnonSessionClient::mint_fresh_session() {
     if (parsed.is_discarded()) {
       throw AnonSessionError(502, "invalid_response", "Invalid mintEndpoint JSON");
     }
-    return parse_mint_session_response(parsed);
+    SetCookieUpdate cookie_update;
+    if (transport_ == SessionTransport::Cookie) {
+      cookie_update = extract_set_cookie_from_headers(res.headers, "as_refresh");
+    }
+    return MintOutcome{
+        .session = parse_mint_session_response(parsed),
+        .cookie_update = std::move(cookie_update),
+    };
   }
 
   std::optional<std::string> turnstile_token;
@@ -236,8 +262,13 @@ MintSessionResponse AnonSessionClient::mint_fresh_session() {
   }
 
   try {
-    auto res = http_.request_json("POST", "/v1/sessions", body);
-    return parse_mint_session_response(res.data);
+    auto res = http_.request_json("POST", "/v1/sessions", body, cookie_headers);
+    SetCookieUpdate cookie_update =
+        transport_ == SessionTransport::Cookie ? std::move(res.refresh_cookie) : SetCookieUpdate{};
+    return MintOutcome{
+        .session = parse_mint_session_response(res.data),
+        .cookie_update = std::move(cookie_update),
+    };
   } catch (const AnonSessionError& err) {
     if (policy::should_retry_with_pow(policy::AutoPowRetryContext{
             .auto_pow = auto_pow_,
@@ -252,8 +283,14 @@ MintSessionResponse AnonSessionClient::mint_fresh_session() {
           {"pow_challenge", challenge.challenge},
           {"pow_nonce", nonce},
       };
-      auto retry_res = http_.request_json("POST", "/v1/sessions", retry_body);
-      return parse_mint_session_response(retry_res.data);
+      auto retry_res = http_.request_json("POST", "/v1/sessions", retry_body, cookie_headers);
+      SetCookieUpdate cookie_update = transport_ == SessionTransport::Cookie
+                                          ? std::move(retry_res.refresh_cookie)
+                                          : SetCookieUpdate{};
+      return MintOutcome{
+          .session = parse_mint_session_response(retry_res.data),
+          .cookie_update = std::move(cookie_update),
+      };
     }
     throw;
   }
@@ -331,8 +368,14 @@ ActiveAnonSession AnonSessionClient::ensure_session() {
 
 ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
   std::optional<std::string> stored_refresh;
-  if (transport_ == SessionTransport::Bearer) {
-    stored_refresh = storage_->get_item(storage_key_);
+  std::optional<std::string> cookie_token;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_ == SessionTransport::Bearer) {
+      stored_refresh = storage_->get_item(storage_key_);
+    } else {
+      cookie_token = cookie_refresh_token_;
+    }
   }
 
   if (transport_ == SessionTransport::Cookie ||
@@ -349,32 +392,36 @@ ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
         throw;
       }
 
-      bool claimed = false;
-      bool gen_matches = false;
       {
         std::lock_guard<std::mutex> lock(mutex_);
-        claimed = claimed_;
-        gen_matches = (generation_ == start_gen);
+        if (claimed_) {
+          throw already_claimed_error();
+        }
+        if (generation_ != start_gen) {
+          throw;
+        }
+        if (transport_ == SessionTransport::Bearer) {
+          storage_->remove_item(storage_key_);
+        } else {
+          cookie_refresh_token_.reset();
+        }
       }
-      if (claimed) {
-        throw already_claimed_error();
-      }
-      if (!gen_matches) {
-        throw;
-      }
-      if (transport_ == SessionTransport::Bearer) {
-        storage_->remove_item(storage_key_);
-      }
+      cookie_token.reset();
     }
   }
 
-  const auto minted = mint_fresh_session();
+  const auto minted = mint_fresh_session(cookie_token);
   commit_if_current(
-      start_gen, minted.principal_id, minted.access_token, minted.refresh_token, minted.expires_at);
+      start_gen,
+      minted.session.principal_id,
+      minted.session.access_token,
+      minted.session.refresh_token,
+      minted.session.expires_at,
+      minted.cookie_update);
   return ActiveAnonSession{
-      .principal_id = minted.principal_id,
-      .access_token = minted.access_token,
-      .expires_at = minted.expires_at,
+      .principal_id = minted.session.principal_id,
+      .access_token = minted.session.access_token,
+      .expires_at = minted.session.expires_at,
   };
 }
 
@@ -395,29 +442,60 @@ RefreshSessionResponse AnonSessionClient::refresh() {
 }
 
 RefreshSessionResponse AnonSessionClient::refresh_for_generation(std::uint64_t start_gen) {
-  JsonValue body = {{"transport", to_string(transport_)}};
-  if (transport_ == SessionTransport::Bearer) {
-    if (auto rt = storage_->get_item(storage_key_); rt.has_value() && !rt->empty()) {
-      body["refresh_token"] = *rt;
+  std::optional<std::string> stored_refresh;
+  std::optional<std::string> cookie_token;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_ == SessionTransport::Bearer) {
+      stored_refresh = storage_->get_item(storage_key_);
+    } else {
+      cookie_token = cookie_refresh_token_;
     }
   }
-  auto res = http_.request_json("POST", "/v1/sessions/refresh", body);
+
+  JsonValue body = {{"transport", to_string(transport_)}};
+  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
+      !stored_refresh->empty()) {
+    body["refresh_token"] = *stored_refresh;
+  }
+
+  auto res =
+      http_.request_json("POST", "/v1/sessions/refresh", body, build_cookie_headers(cookie_token));
   auto out = parse_refresh_session_response(res.data);
-  commit_if_current(start_gen, out.principal_id, out.access_token, out.refresh_token, out.expires_at);
+  SetCookieUpdate cookie_update =
+      transport_ == SessionTransport::Cookie ? std::move(res.refresh_cookie) : SetCookieUpdate{};
+  commit_if_current(
+      start_gen,
+      out.principal_id,
+      out.access_token,
+      out.refresh_token,
+      out.expires_at,
+      cookie_update);
   return out;
 }
 
 void AnonSessionClient::revoke() {
-  JsonValue body = JsonValue::object();
-  if (transport_ == SessionTransport::Bearer) {
-    if (auto rt = storage_->get_item(storage_key_); rt.has_value() && !rt->empty()) {
-      body["refresh_token"] = *rt;
+  std::optional<std::string> stored_refresh;
+  std::optional<std::string> cookie_token;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_ == SessionTransport::Bearer) {
+      stored_refresh = storage_->get_item(storage_key_);
+    } else {
+      cookie_token = cookie_refresh_token_;
     }
+  }
+
+  JsonValue body = JsonValue::object();
+  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
+      !stored_refresh->empty()) {
+    body["refresh_token"] = *stored_refresh;
   }
 
   std::exception_ptr req_err;
   try {
-    (void)http_.request_empty("POST", "/v1/sessions/revoke", body);
+    (void)http_.request_empty(
+        "POST", "/v1/sessions/revoke", body, build_cookie_headers(cookie_token));
   } catch (...) {
     req_err = std::current_exception();
   }
@@ -426,14 +504,14 @@ void AnonSessionClient::revoke() {
     std::lock_guard<std::mutex> lock(mutex_);
     ++generation_;
     handoff_generations_.clear();
+    inflight_.reset();
     principal_id_.reset();
     access_token_.reset();
     expires_at_ = 0;
-  }
-  if (transport_ == SessionTransport::Bearer) {
-    storage_->remove_item(storage_key_);
-  } else {
-    http_.clear_cookies();
+    cookie_refresh_token_.reset();
+    if (transport_ == SessionTransport::Bearer) {
+      storage_->remove_item(storage_key_);
+    }
   }
 
   if (req_err) {
@@ -443,33 +521,51 @@ void AnonSessionClient::revoke() {
 
 RedirectClaimStarted AnonSessionClient::start_redirect_upgrade() {
   (void)ensure_session();
-  JsonValue body = JsonValue::object();
-  if (transport_ == SessionTransport::Bearer) {
-    if (auto rt = storage_->get_item(storage_key_); rt.has_value() && !rt->empty()) {
-      body["refresh_token"] = *rt;
+  std::optional<std::string> stored_refresh;
+  std::optional<std::string> cookie_token;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (transport_ == SessionTransport::Bearer) {
+      stored_refresh = storage_->get_item(storage_key_);
+    } else {
+      cookie_token = cookie_refresh_token_;
     }
   }
-  auto res = http_.request_json("POST", "/v1/claims/redirect", body);
+
+  JsonValue body = JsonValue::object();
+  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
+      !stored_refresh->empty()) {
+    body["refresh_token"] = *stored_refresh;
+  }
+  auto res =
+      http_.request_json("POST", "/v1/claims/redirect", body, build_cookie_headers(cookie_token));
   return parse_redirect_claim_started(res.data);
 }
 
 ActiveHandoff AnonSessionClient::start_handoff() {
   (void)ensure_session();
   std::uint64_t start_gen = 0;
+  std::optional<std::string> stored_refresh;
+  std::optional<std::string> cookie_token;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     start_gen = generation_;
+    if (transport_ == SessionTransport::Bearer) {
+      stored_refresh = storage_->get_item(storage_key_);
+    } else {
+      cookie_token = cookie_refresh_token_;
+    }
   }
 
   auto pkce = generate_pkce_pair();
   JsonValue body = {{"code_challenge", pkce.challenge_hex}};
-  if (transport_ == SessionTransport::Bearer) {
-    if (auto rt = storage_->get_item(storage_key_); rt.has_value() && !rt->empty()) {
-      body["refresh_token"] = *rt;
-    }
+  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
+      !stored_refresh->empty()) {
+    body["refresh_token"] = *stored_refresh;
   }
 
-  auto res = http_.request_json("POST", "/v1/claims/handoff", body);
+  auto res =
+      http_.request_json("POST", "/v1/claims/handoff", body, build_cookie_headers(cookie_token));
   auto started = parse_handoff_claim_started(res.data);
 
   {
@@ -505,26 +601,20 @@ HandoffPollResponse AnonSessionClient::poll_handoff(const ActiveHandoff& handoff
   auto out = parse_handoff_poll_response(res.data);
 
   if (out.status == HandoffStatus::Redeemed && out.claim.has_value()) {
-    bool clear_storage = false;
-    bool clear_cookies = false;
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      if (expected_gen.has_value() && generation_ == *expected_gen) {
-        ++generation_;
-        handoff_generations_.clear();
-        principal_id_ = out.claim->principal_id;
-        access_token_.reset();
-        expires_at_ = 0;
-        claimed_ = true;
-        claim_outcome_ = out.claim;
-        clear_storage = (transport_ == SessionTransport::Bearer);
-        clear_cookies = (transport_ == SessionTransport::Cookie);
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (expected_gen.has_value() && generation_ == *expected_gen) {
+      ++generation_;
+      handoff_generations_.clear();
+      inflight_.reset();
+      principal_id_ = out.claim->principal_id;
+      access_token_.reset();
+      expires_at_ = 0;
+      claimed_ = true;
+      claim_outcome_ = out.claim;
+      cookie_refresh_token_.reset();
+      if (transport_ == SessionTransport::Bearer) {
+        storage_->remove_item(storage_key_);
       }
-    }
-    if (clear_storage) {
-      storage_->remove_item(storage_key_);
-    } else if (clear_cookies) {
-      http_.clear_cookies();
     }
   }
 

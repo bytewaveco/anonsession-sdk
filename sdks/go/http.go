@@ -8,7 +8,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/http/cookiejar"
 	"strings"
 	"time"
 )
@@ -22,7 +21,7 @@ const DefaultHTTPTimeout = 30 * time.Second
 // DefaultDialTimeout is the default TCP dial timeout applied to SDK-created *http.Client instances.
 const DefaultDialTimeout = 10 * time.Second
 
-func buildDefaultHTTPClient(withCookieJar bool) *http.Client {
+func buildDefaultHTTPClient() *http.Client {
 	transport := &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
 		DialContext: (&net.Dialer{
@@ -35,26 +34,47 @@ func buildDefaultHTTPClient(withCookieJar bool) *http.Client {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
-	client := &http.Client{
+	return &http.Client{
 		Timeout:   DefaultHTTPTimeout,
 		Transport: transport,
 	}
-	if withCookieJar {
-		jar, _ := cookiejar.New(nil)
-		client.Jar = jar
-	}
-	return client
 }
 
-// cloneWithoutCookieJar returns a shallow copy of client with Jar cleared so shared server
-// or bearer HTTP clients can never persist or replay one visitor's cookies on another request.
+// cloneWithoutCookieJar returns a shallow copy of client with Jar cleared so shared server,
+// bearer, or injected HTTP clients can never persist or replay one session's cookies onto another.
 func cloneWithoutCookieJar(client *http.Client) *http.Client {
 	if client == nil {
-		return buildDefaultHTTPClient(false)
+		return buildDefaultHTTPClient()
 	}
 	cp := *client
 	cp.Jar = nil
 	return &cp
+}
+
+// parseRefreshCookieFromSetCookie extracts any Set-Cookie update strictly for the as_refresh cookie.
+// Unrelated cookies are ignored. Returns (value, true) when Set-Cookie sets or clears as_refresh
+// (with value == "" when cleared via empty value, Max-Age<=0, or past Expires), or ("", false)
+// when no as_refresh Set-Cookie header was present.
+func parseRefreshCookieFromSetCookie(headers http.Header) (string, bool) {
+	if headers == nil {
+		return "", false
+	}
+	resp := &http.Response{Header: headers}
+	var value string
+	var present bool
+	now := time.Now()
+	for _, cookie := range resp.Cookies() {
+		if cookie.Name != "as_refresh" {
+			continue
+		}
+		present = true
+		if cookie.Value == "" || cookie.MaxAge < 0 || (!cookie.Expires.IsZero() && !cookie.Expires.After(now)) {
+			value = ""
+		} else {
+			value = cookie.Value
+		}
+	}
+	return value, present
 }
 
 // AnonHttpClient is the authenticated HTTP client used internally by AnonSessionClient and AnonSessionServer.
@@ -68,28 +88,19 @@ type AnonHttpClient struct {
 
 // NewHttpClient creates an authenticated AnonHttpClient.
 // If httpClient is nil, a default client with finite timeouts is created.
-// When persistCookies is false, the client does not retain or replay cookies across requests.
+// The underlying *http.Client is always cloned with Jar cleared so caller-supplied HTTP clients
+// never share or mutate cookie jars; cookie-mode as_refresh state is managed explicitly by AnonSessionClient.
 func NewHttpClient(baseURL, apiKey string, httpClient *http.Client, persistCookies bool) *AnonHttpClient {
+	_ = persistCookies
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
 
-	var c *http.Client
-	if persistCookies {
-		if httpClient != nil {
-			c = httpClient
-		} else {
-			c = buildDefaultHTTPClient(true)
-		}
-	} else {
-		c = cloneWithoutCookieJar(httpClient)
-	}
-
 	return &AnonHttpClient{
 		BaseURL: baseURL,
 		apiKey:  apiKey,
-		client:  c,
+		client:  cloneWithoutCookieJar(httpClient),
 	}
 }
 

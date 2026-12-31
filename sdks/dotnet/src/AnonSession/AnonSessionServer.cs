@@ -123,10 +123,14 @@ public sealed record AnonSessionServerOptions
     public bool RunHooksOnReplay { get; init; } = true;
 
     /// <summary>
-    /// Optional caller-managed <see cref="HttpClient"/>. Never disposed by <see cref="AnonSessionServer"/>.
-    /// When omitted, creates an isolated client with <c>UseCookies = false</c> and finite timeouts.
+    /// Optional caller-managed <see cref="HttpMessageHandler"/> used for outbound API and JWKS requests.
+    /// Never disposed by <see cref="AnonSessionServer"/>.
+    /// Accepting <see cref="HttpMessageHandler"/> (rather than an opaque <see cref="HttpClient"/>) lets the SDK
+    /// enforce verifiable cookie isolation (<c>UseCookies = false</c>) and finite timeouts across visitors.
+    /// Passing an <see cref="HttpClientHandler"/> or <see cref="SocketsHttpHandler"/> with <c>UseCookies = true</c>
+    /// throws <see cref="ArgumentException"/>.
     /// </summary>
-    public HttpClient? HttpClient { get; init; }
+    public HttpMessageHandler? HttpMessageHandler { get; init; }
 
     /// <summary>
     /// Optional custom signature verification callback forwarded to the internal <see cref="JwksVerifier"/>.
@@ -377,17 +381,8 @@ public sealed class AnonSessionServer : IDisposable
             ? $"{baseUrl}/v1/projects/{options.ProjectId}"
             : options.ExpectedIssuer;
 
-        HttpClient sharedClient;
-        if (options.HttpClient is not null)
-        {
-            sharedClient = options.HttpClient;
-            _ownedHttpClient = null;
-        }
-        else
-        {
-            sharedClient = AnonHttpClient.CreateDefaultHttpClient(persistCookies: false);
-            _ownedHttpClient = sharedClient;
-        }
+        var sharedClient = AnonHttpClient.CreateIsolatedHttpClient(options.HttpMessageHandler);
+        _ownedHttpClient = sharedClient;
 
         _timeProvider = options.TimeProvider ?? TimeProvider.System;
         _http = AnonHttpClient.CreateBorrowed(baseUrl, options.SecretKey, sharedClient);
@@ -1068,7 +1063,7 @@ public sealed class AnonSessionServer : IDisposable
     }
 
     /// <summary>
-    /// Disposes internally created HTTP resources. Caller-provided <see cref="HttpClient"/> instances are never disposed.
+    /// Disposes internally created HTTP resources. Caller-provided <see cref="HttpMessageHandler"/> instances are never disposed.
     /// </summary>
     public void Dispose()
     {

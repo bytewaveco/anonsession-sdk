@@ -2,8 +2,6 @@ package com.anonsession;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import java.io.IOException;
-import java.net.CookieManager;
-import java.net.CookiePolicy;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpHeaders;
@@ -23,8 +21,9 @@ import java.util.Objects;
  * {@link AnonSessionServer}, built on JDK 17 {@link HttpClient}.
  *
  * <p>Applies finite connect ({@code 10s}) and request ({@code 30s}) timeouts by default, and
- * enforces strict cookie isolation: server and bearer clients never attach a {@link java.net.CookieHandler},
- * while cookie-transport clients receive a dedicated per-client {@link CookieManager}.
+ * enforces strict cookie isolation: underlying {@link HttpClient} instances never attach a
+ * {@link java.net.CookieHandler} (cookie-mode refresh tokens are managed explicitly inside
+ * {@link AnonSessionClient}).
  */
 public final class AnonHttpClient {
 
@@ -63,9 +62,9 @@ public final class AnonHttpClient {
      *
      * @param baseUrl API base URL (defaults to {@link #DEFAULT_BASE_URL} when {@code null} or blank).
      * @param apiKey publishable ({@code pk_...}) or secret ({@code sk_...}) API key.
-     * @param customClient optional caller-supplied {@link HttpClient}; when {@code persistCookies} is {@code false}, this client must not have a {@link java.net.CookieHandler} attached.
-     * @param persistCookies {@code true} for cookie-transport clients (attaches a dedicated per-client {@link CookieManager} when {@code customClient == null}); {@code false} for strict cookie isolation.
-     * @throws IllegalArgumentException when {@code persistCookies} is {@code false} and {@code customClient} has a {@link java.net.CookieHandler} configured.
+     * @param customClient optional caller-supplied {@link HttpClient}; must not have a {@link java.net.CookieHandler} attached.
+     * @param persistCookies retained for signature compatibility; underlying HTTP clients are always cookie-isolated.
+     * @throws IllegalArgumentException when {@code customClient} has a {@link java.net.CookieHandler} configured.
      */
     public AnonHttpClient(String baseUrl, String apiKey, HttpClient customClient, boolean persistCookies) {
         this(baseUrl, apiKey, customClient, persistCookies, DEFAULT_REQUEST_TIMEOUT);
@@ -76,10 +75,10 @@ public final class AnonHttpClient {
      *
      * @param baseUrl API base URL (defaults to {@link #DEFAULT_BASE_URL} when {@code null} or blank).
      * @param apiKey publishable ({@code pk_...}) or secret ({@code sk_...}) API key.
-     * @param customClient optional caller-supplied {@link HttpClient}; when {@code persistCookies} is {@code false}, must not configure a {@link java.net.CookieHandler}.
-     * @param persistCookies {@code true} for cookie-transport clients, {@code false} for strict cookie isolation.
+     * @param customClient optional caller-supplied {@link HttpClient}; must not configure a {@link java.net.CookieHandler}.
+     * @param persistCookies retained for signature compatibility; underlying HTTP clients are always cookie-isolated.
      * @param requestTimeout per-request timeout (defaults to {@link #DEFAULT_REQUEST_TIMEOUT} when {@code null} or non-positive).
-     * @throws IllegalArgumentException when {@code persistCookies} is {@code false} and {@code customClient} has a {@link java.net.CookieHandler} configured.
+     * @throws IllegalArgumentException when {@code customClient} has a {@link java.net.CookieHandler} configured.
      */
     public AnonHttpClient(
             String baseUrl,
@@ -101,18 +100,15 @@ public final class AnonHttpClient {
 
     static HttpClient resolveHttpClient(HttpClient customClient, boolean persistCookies) {
         if (customClient != null) {
-            if (!persistCookies && customClient.cookieHandler().isPresent()) {
+            if (customClient.cookieHandler().isPresent()) {
                 throw new IllegalArgumentException(
-                        "Server and bearer HTTP clients must not attach a CookieHandler to prevent cross-visitor cookie leakage");
+                        "AnonSession HTTP clients must not attach a CookieHandler to prevent unguarded or cross-visitor cookie leakage");
             }
             return customClient;
         }
-        HttpClient.Builder builder = HttpClient.newBuilder()
-                .connectTimeout(DEFAULT_CONNECT_TIMEOUT);
-        if (persistCookies) {
-            builder.cookieHandler(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
-        }
-        return builder.build();
+        return HttpClient.newBuilder()
+                .connectTimeout(DEFAULT_CONNECT_TIMEOUT)
+                .build();
     }
 
     /**
@@ -377,6 +373,68 @@ public final class AnonHttpClient {
         }
         String token = trimmed.substring(6).trim();
         return token.isEmpty() ? null : token;
+    }
+
+    static String extractSetCookieValue(HttpHeaders headers, String name) {
+        if (headers == null) {
+            return null;
+        }
+        return extractSetCookieValue(headers.map(), name);
+    }
+
+    static String extractSetCookieValue(Map<String, List<String>> headers, String name) {
+        if (headers == null || headers.isEmpty()) {
+            return null;
+        }
+        String target = (name == null || name.isEmpty()) ? "as_refresh" : name;
+        String matched = null;
+
+        for (Map.Entry<String, List<String>> entry : headers.entrySet()) {
+            if (entry.getKey() == null || !entry.getKey().equalsIgnoreCase("set-cookie")) {
+                continue;
+            }
+            List<String> values = entry.getValue();
+            if (values == null) {
+                continue;
+            }
+            for (String raw : values) {
+                if (raw == null || raw.isBlank()) {
+                    continue;
+                }
+                String[] parts = raw.split(";");
+                if (parts.length == 0) {
+                    continue;
+                }
+                String nameVal = parts[0].trim();
+                int eq = nameVal.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String cookieName = nameVal.substring(0, eq).trim();
+                if (!cookieName.equals(target)) {
+                    continue;
+                }
+                String cookieVal = nameVal.substring(eq + 1).trim();
+                boolean expired = cookieVal.isEmpty();
+                if (!expired) {
+                    for (int i = 1; i < parts.length; i++) {
+                        String attr = parts[i].trim();
+                        if (attr.length() > 8 && attr.regionMatches(true, 0, "max-age=", 0, 8)) {
+                            try {
+                                long maxAge = Long.parseLong(attr.substring(8).trim());
+                                if (maxAge <= 0L) {
+                                    expired = true;
+                                }
+                            } catch (NumberFormatException ignored) {
+                                // Ignore unparseable Max-Age attribute
+                            }
+                        }
+                    }
+                }
+                matched = expired ? "" : cookieVal;
+            }
+        }
+        return matched;
     }
 
     static String firstHeaderValue(Map<String, List<String>> headers, String targetName) {

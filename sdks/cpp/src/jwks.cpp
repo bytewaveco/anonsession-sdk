@@ -666,31 +666,63 @@ void JwksVerifier::refresh_keys() {
 }
 
 std::optional<JwkKey> JwksVerifier::get_key(const std::string& kid) {
-  bool has_keys = false;
-  bool stale = true;
-  bool in_failure_backoff = false;
-  std::shared_ptr<InflightRefresh> observed_flight;
+  std::shared_ptr<InflightRefresh> stale_wait_flight;
+  std::shared_ptr<InflightRefresh> stale_lead_flight;
+  std::shared_ptr<InflightRefresh> kid_miss_wait_flight;
+  std::shared_ptr<InflightRefresh> kid_miss_lead_flight;
 
   {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto now = std::chrono::steady_clock::now();
-    has_keys = !cached_keys_.empty();
-    const auto age = has_cached_at_ ? (now - cached_at_) : std::chrono::steady_clock::duration::max();
-    stale = !has_cached_at_ || age > cache_ttl_;
-    in_failure_backoff = has_keys && has_cached_at_ && age <= max_stale_ &&
-                         has_last_failed_refresh_ && (now - last_failed_refresh_) < failure_backoff_;
-    observed_flight = inflight_;
+    const bool has_keys = !cached_keys_.empty();
+    const auto age =
+        has_cached_at_ ? (now - cached_at_) : std::chrono::steady_clock::duration::max();
+    const bool stale = !has_cached_at_ || age > cache_ttl_;
+    const bool within_max_stale = has_cached_at_ && age <= max_stale_;
+    const bool in_failure_backoff = has_keys && within_max_stale && has_last_failed_refresh_ &&
+                                    (now - last_failed_refresh_) < failure_backoff_;
 
     if (has_keys && (!stale || in_failure_backoff)) {
       if (auto it = cached_keys_.find(kid); it != cached_keys_.end()) {
         return it->second;
       }
     }
+
+    if ((!has_keys || stale) && !in_failure_backoff) {
+      if (inflight_) {
+        stale_wait_flight = inflight_;
+      } else {
+        stale_lead_flight = std::make_shared<InflightRefresh>();
+        inflight_ = stale_lead_flight;
+      }
+    } else if (inflight_) {
+      kid_miss_wait_flight = inflight_;
+    } else {
+      const bool can_force =
+          !in_failure_backoff &&
+          (!has_last_forced_refresh_ || (now - last_forced_refresh_) >= kid_miss_cooldown_);
+      if (can_force) {
+        last_forced_refresh_ = now;
+        has_last_forced_refresh_ = true;
+        kid_miss_lead_flight = std::make_shared<InflightRefresh>();
+        inflight_ = kid_miss_lead_flight;
+      } else {
+        return std::nullopt;
+      }
+    }
   }
 
-  if ((!has_keys || stale) && !in_failure_backoff) {
+  if (stale_lead_flight || stale_wait_flight) {
     try {
-      refresh_keys();
+      if (stale_lead_flight) {
+        complete_inflight_refresh(std::move(stale_lead_flight));
+      } else {
+        std::unique_lock<std::mutex> flight_lock(stale_wait_flight->mutex);
+        stale_wait_flight->cv.wait(flight_lock, [&]() { return stale_wait_flight->done; });
+        if (stale_wait_flight->error) {
+          std::rethrow_exception(stale_wait_flight->error);
+        }
+      }
     } catch (...) {
       bool eligible_stale = false;
       {
@@ -703,49 +735,7 @@ std::optional<JwkKey> JwksVerifier::get_key(const std::string& kid) {
         throw;
       }
     }
-  }
 
-  std::shared_ptr<InflightRefresh> active_flight;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = cached_keys_.find(kid); it != cached_keys_.end()) {
-      return it->second;
-    }
-    active_flight = inflight_ ? inflight_ : observed_flight;
-  }
-
-  // Wait for any active refresh before applying kid-miss cooldown so concurrent
-  // callers verifying a newly rotated key don't falsely receive unknown_kid.
-  if (active_flight) {
-    std::unique_lock<std::mutex> flight_lock(active_flight->mutex);
-    active_flight->cv.wait(flight_lock, [&]() { return active_flight->done; });
-  }
-
-  std::shared_ptr<InflightRefresh> flight_to_wait;
-  std::shared_ptr<InflightRefresh> flight_to_lead;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (auto it = cached_keys_.find(kid); it != cached_keys_.end()) {
-      return it->second;
-    }
-    if (inflight_) {
-      flight_to_wait = inflight_;
-    } else {
-      const auto now = std::chrono::steady_clock::now();
-      const bool can_force =
-          !has_last_forced_refresh_ || (now - last_forced_refresh_) >= kid_miss_cooldown_;
-      if (can_force) {
-        last_forced_refresh_ = now;
-        has_last_forced_refresh_ = true;
-        flight_to_lead = std::make_shared<InflightRefresh>();
-        inflight_ = flight_to_lead;
-      }
-    }
-  }
-
-  if (flight_to_wait) {
-    std::unique_lock<std::mutex> flight_lock(flight_to_wait->mutex);
-    flight_to_wait->cv.wait(flight_lock, [&]() { return flight_to_wait->done; });
     std::lock_guard<std::mutex> lock(mutex_);
     if (auto it = cached_keys_.find(kid); it != cached_keys_.end()) {
       return it->second;
@@ -753,9 +743,19 @@ std::optional<JwkKey> JwksVerifier::get_key(const std::string& kid) {
     return std::nullopt;
   }
 
-  if (flight_to_lead) {
+  if (kid_miss_wait_flight) {
+    std::unique_lock<std::mutex> flight_lock(kid_miss_wait_flight->mutex);
+    kid_miss_wait_flight->cv.wait(flight_lock, [&]() { return kid_miss_wait_flight->done; });
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (auto it = cached_keys_.find(kid); it != cached_keys_.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+
+  if (kid_miss_lead_flight) {
     try {
-      complete_inflight_refresh(std::move(flight_to_lead));
+      complete_inflight_refresh(std::move(kid_miss_lead_flight));
     } catch (...) {
       return std::nullopt;
     }

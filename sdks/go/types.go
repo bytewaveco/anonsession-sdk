@@ -1,7 +1,66 @@
 package anonsession
 
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
+
 // JsonObject represents a JSON object map used for JWT claims (ctx) and principal context payloads.
 type JsonObject map[string]any
+
+// JwtAudience represents a JWT aud claim, which RFC 7519 allows to be either a single
+// string ("prj_1") or an array of strings (["prj_1", "extra"]).
+type JwtAudience []string
+
+// Contains reports whether a contains target.
+func (a JwtAudience) Contains(target string) bool {
+	for _, v := range a {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+// String returns the first audience string in a, or "" when empty.
+func (a JwtAudience) String() string {
+	if len(a) == 0 {
+		return ""
+	}
+	return a[0]
+}
+
+// UnmarshalJSON decodes either a JSON string or a JSON array of strings into JwtAudience.
+func (a *JwtAudience) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*a = nil
+		return nil
+	}
+	var single string
+	if err := json.Unmarshal(trimmed, &single); err == nil {
+		*a = JwtAudience{single}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err == nil {
+		*a = JwtAudience(list)
+		return nil
+	}
+	return fmt.Errorf("jwt aud claim must be a string or array of strings")
+}
+
+// MarshalJSON encodes a single-element JwtAudience as a JSON string, or a multi-element/empty slice as a JSON array.
+func (a JwtAudience) MarshalJSON() ([]byte, error) {
+	if a == nil {
+		return []byte("null"), nil
+	}
+	if len(a) == 1 {
+		return json.Marshal(a[0])
+	}
+	return json.Marshal([]string(a))
+}
 
 // SigningAlg identifies a JWT signing algorithm supported by AnonSession JWKS verification and key rotation.
 type SigningAlg string
@@ -91,8 +150,8 @@ type AnonJwtClaims struct {
 	Iss string `json:"iss"`
 	// Sub is the stable canonical principal identifier (prn_..., 36-char UUIDv7).
 	Sub string `json:"sub"`
-	// Aud is the target project identifier (prj_...).
-	Aud string `json:"aud"`
+	// Aud is the target project identifier(s) (prj_...), decoded from a JSON string or array of strings.
+	Aud JwtAudience `json:"aud"`
 	// Iat is the issued-at Unix timestamp in seconds.
 	Iat int64 `json:"iat"`
 	// Exp is the expiration Unix timestamp in seconds.
