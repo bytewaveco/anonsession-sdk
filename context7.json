@@ -1,7 +1,7 @@
 {
   "$schema": "https://context7.com/schema/context7.json",
-  "projectTitle": "AnonSession SDKs",
-  "description": "Official AnonSession (Anon Session) SDKs across 13 languages for anonymous guest sessions, local JWKS verification (ES256, RS256, ML-DSA), PKCE human claim handoffs, and atomic account upgrades alongside WorkOS, Clerk, Auth0, Auth.js, Better Auth, Supabase, or no auth.",
+  "projectTitle": "AnonSession (Anon Session) SDKs",
+  "description": "Anonymous authentication and guest sessions for any app, from AnonSession (Anon Session). SDKs for 13 languages create anonymous users, verify guest JWTs on your server and link a guest to a full account after sign-up, so guest data is kept. Use it for anonymous sign-in, guest users, guest checkout and AI agents with WorkOS, Clerk, Auth0, Auth.js, Better Auth, Supabase or your own auth.",
   "branch": "main",
   "folders": [],
   "excludeFolders": [

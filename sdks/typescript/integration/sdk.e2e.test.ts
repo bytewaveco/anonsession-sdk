@@ -433,7 +433,7 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     const cardRes = await fetch(`${BASE_URL}/.well-known/agent-card.json`)
     assert.equal(cardRes.status, 200)
     const card = (await cardRes.json()) as { name: string; skills: Array<{ id: string }> }
-    assert.equal(idx.discovery.mcp, 'https://billing.anonsession.com/mcp')
+    assert.equal(idx.discovery.mcp, 'https://manage.anonsession.com/mcp')
     assert.equal(idx.discovery.workos_agent_auth, 'https://anonsession.com/auth.md')
     assert.equal(
       idx.discovery.oauth_protected_resource,
