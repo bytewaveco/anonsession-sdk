@@ -505,6 +505,12 @@ public class AnonSessionClient(
 
     private suspend fun acquireSession(startGen: Long): ActiveAnonSession {
         val hasRefresh = mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError()
+            }
             if (transport == SessionTransport.BEARER) {
                 !storage.getItem(storageKey).isNullOrEmpty()
             } else {
@@ -540,6 +546,15 @@ public class AnonSessionClient(
             }
         }
 
+        mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError()
+            }
+        }
+
         val minted = mintFreshSession()
         val data = minted.response
         commitIfCurrent(
@@ -572,26 +587,45 @@ public class AnonSessionClient(
      * @throws AnonSessionException When the session is already claimed or the refresh token is rejected.
      */
     public suspend fun refresh(): RefreshSessionResponse {
-        val startGen = mutex.withLock {
+        val (startGen, storedRefresh, extraHeaders) = mutex.withLock {
             if (_claimed) {
                 throw sessionAlreadyClaimedError()
             }
-            generation
+            val startGen = generation
+            if (transport == SessionTransport.BEARER) {
+                Triple(startGen, storage.getItem(storageKey), emptyMap())
+            } else {
+                Triple(startGen, null, cookieHeadersLocked())
+            }
         }
-        return refreshForGeneration(startGen)
+        return executeRefresh(startGen, storedRefresh, extraHeaders)
     }
 
     private suspend fun refreshForGeneration(startGen: Long): RefreshSessionResponse {
         val (storedRefresh, extraHeaders) = mutex.withLock {
+            if (_claimed) {
+                throw sessionAlreadyClaimedError()
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError()
+            }
             if (transport == SessionTransport.BEARER) {
                 storage.getItem(storageKey) to emptyMap()
             } else {
                 null to cookieHeadersLocked()
             }
         }
+        return executeRefresh(startGen, storedRefresh, extraHeaders)
+    }
+
+    private suspend fun executeRefresh(
+        startGen: Long,
+        storedRefresh: String?,
+        extraHeaders: Map<String, String>,
+    ): RefreshSessionResponse {
         val body = buildJsonObject {
             put("transport", transport.wireName)
-            if (!storedRefresh.isNullOrEmpty()) {
+            if (transport == SessionTransport.BEARER && !storedRefresh.isNullOrEmpty()) {
                 put("refresh_token", storedRefresh)
             }
         }
@@ -622,35 +656,31 @@ public class AnonSessionClient(
      */
     public suspend fun revoke() {
         val (storedRefresh, extraHeaders) = mutex.withLock {
-            if (transport == SessionTransport.BEARER) {
+            val snapshot = if (transport == SessionTransport.BEARER) {
                 storage.getItem(storageKey) to emptyMap()
             } else {
                 null to cookieHeadersLocked()
             }
+            generation++
+            handoffGenerations.clear()
+            _principalId = null
+            accessToken = null
+            expiresAt = 0L
+            inflightSession = null
+            cookieRefreshToken = null
+            if (transport == SessionTransport.BEARER) {
+                withContext(NonCancellable) {
+                    storage.removeItem(storageKey)
+                }
+            }
+            snapshot
         }
         val body = buildJsonObject {
             if (!storedRefresh.isNullOrEmpty()) {
                 put("refresh_token", storedRefresh)
             }
         }
-        try {
-            http.request("POST", "/v1/sessions/revoke", body = body, extraHeaders = extraHeaders)
-        } finally {
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    generation++
-                    handoffGenerations.clear()
-                    _principalId = null
-                    accessToken = null
-                    expiresAt = 0L
-                    inflightSession = null
-                    cookieRefreshToken = null
-                    if (transport == SessionTransport.BEARER) {
-                        storage.removeItem(storageKey)
-                    }
-                }
-            }
-        }
+        http.request("POST", "/v1/sessions/revoke", body = body, extraHeaders = extraHeaders)
     }
 
     /**
@@ -803,5 +833,11 @@ public class AnonSessionClient(
         status = 409,
         code = "session_already_claimed",
         message = "Anonymous session has already been claimed; authenticate with your full account provider or call reset()",
+    )
+
+    private fun staleSessionOperationError(): AnonSessionException = AnonSessionException(
+        status = 409,
+        code = "stale_session_operation",
+        message = "Session state changed before this operation could complete",
     )
 }

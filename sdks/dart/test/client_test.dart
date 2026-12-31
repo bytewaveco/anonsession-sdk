@@ -856,6 +856,167 @@ void main() {
       expect(client.principalId, 'prn_B');
       expect(storage.getItem('anonsession.refresh_token'), 'asr_B');
     });
+
+    test('delayed revoke does not clear newer session minted in flight',
+        () async {
+      final storage = MemorySessionStorage();
+      final revokeEntered = Completer<void>();
+      final revokeGate = Completer<void>();
+      var mintCalls = 0;
+      String? revokedRefreshToken;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/revoke') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          revokedRefreshToken = body['refresh_token'] as String?;
+          revokeEntered.complete();
+          await revokeGate.future;
+          return http.Response('{}', 200);
+        }
+        if (request.url.path == '/v1/sessions') {
+          mintCalls++;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_new',
+                accessToken: 'jwt_new',
+                refreshToken: 'asr_new',
+                expiresAt: 3000,
+              ),
+            ),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      await client.hydrate(
+        principalId: 'prn_old',
+        accessToken: 'jwt_old',
+        refreshToken: 'asr_old',
+        expiresAt: 2000,
+      );
+
+      final revokeFuture = client.revoke();
+      await revokeEntered.future;
+
+      // Mint a newer session while POST /v1/sessions/revoke is still in flight
+      final minted = await client.ensureSession();
+      expect(minted.principalId, 'prn_new');
+
+      revokeGate.complete();
+      await revokeFuture;
+
+      expect(revokedRefreshToken, 'asr_old');
+      expect(client.principalId, 'prn_new');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_new');
+      final cached = await client.ensureSession();
+      expect(cached.principalId, 'prn_new');
+      expect(cached.accessToken, 'jwt_new');
+      expect(mintCalls, 1);
+    });
+
+    test('stale ensureSession does not send new session refresh token',
+        () async {
+      final storage = _GatedSessionStorage();
+      await storage.setItem('anonsession.refresh_token', 'asr_old');
+      var refreshCalls = 0;
+      var mintCalls = 0;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/refresh') {
+          refreshCalls++;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_unexpected',
+                accessToken: 'jwt_unexpected',
+                refreshToken: 'asr_unexpected',
+              ),
+            ),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          mintCalls++;
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      // 1. Stale ensureSession whose generation changes during storage.getItem
+      storage.pauseNextGetItem();
+      final staleEnsure = client.ensureSession();
+      await storage.waitUntilGetItemEntered();
+
+      final hydrateFuture = client.hydrate(
+        principalId: 'prn_new',
+        accessToken: 'jwt_new',
+        refreshToken: 'asr_new',
+        expiresAt: 3000,
+      );
+      expect(client.principalId, 'prn_new');
+
+      final staleEnsureCheck = expectLater(
+        staleEnsure,
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 409)
+              .having((e) => e.code, 'code', 'stale_session_operation'),
+        ),
+      );
+      storage.resumeGetItem();
+      await staleEnsureCheck;
+      await hydrateFuture;
+
+      expect(refreshCalls, 0);
+      expect(mintCalls, 0);
+      expect(await storage.getItem('anonsession.refresh_token'), 'asr_new');
+
+      // 2. Direct refresh() whose generation changes during storage.getItem
+      storage.pauseNextGetItem();
+      final staleRefresh = client.refresh();
+      await storage.waitUntilGetItemEntered();
+
+      final hydrate2Future = client.hydrate(
+        principalId: 'prn_newer',
+        accessToken: 'jwt_newer',
+        refreshToken: 'asr_newer',
+        expiresAt: 4000,
+      );
+      expect(client.principalId, 'prn_newer');
+
+      final staleRefreshCheck = expectLater(
+        staleRefresh,
+        throwsA(
+          isA<AnonSessionException>()
+              .having((e) => e.status, 'status', 409)
+              .having((e) => e.code, 'code', 'stale_session_operation'),
+        ),
+      );
+      storage.resumeGetItem();
+      await staleRefreshCheck;
+      await hydrate2Future;
+
+      expect(refreshCalls, 0);
+      expect(client.principalId, 'prn_newer');
+      expect(await storage.getItem('anonsession.refresh_token'), 'asr_newer');
+    });
   });
 }
 
@@ -864,6 +1025,9 @@ final class _GatedSessionStorage implements SessionStorage {
   bool _pauseNextSet = false;
   Completer<void>? _entered;
   Completer<void>? _gate;
+  bool _pauseNextGet = false;
+  Completer<void>? _getEntered;
+  Completer<void>? _getGate;
 
   void pauseNextSetItem() {
     _pauseNextSet = true;
@@ -878,8 +1042,28 @@ final class _GatedSessionStorage implements SessionStorage {
     _gate?.complete();
   }
 
+  void pauseNextGetItem() {
+    _pauseNextGet = true;
+    _getEntered = Completer<void>();
+    _getGate = Completer<void>();
+  }
+
+  Future<void> waitUntilGetItemEntered() => _getEntered!.future;
+
+  void resumeGetItem() {
+    _pauseNextGet = false;
+    _getGate?.complete();
+  }
+
   @override
-  Future<String?> getItem(String key) async => _store[key];
+  Future<String?> getItem(String key) async {
+    if (_pauseNextGet) {
+      _pauseNextGet = false;
+      _getEntered?.complete();
+      await _getGate?.future;
+    }
+    return _store[key];
+  }
 
   @override
   Future<void> setItem(String key, String value) async {

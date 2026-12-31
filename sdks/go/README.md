@@ -6,7 +6,7 @@ Verifies anonymous JWTs locally with zero network hops across `ES256`, `RS256`, 
 
 ## Install
 
-Requires Go 1.24+.
+Requires Go 1.25+.
 
 ```sh
 go get github.com/bytewaveco/anonsession-sdk/sdks/go

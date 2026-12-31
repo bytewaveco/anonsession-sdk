@@ -944,6 +944,179 @@ final class ClientTests: XCTestCase {
         let storedToken = await storage.getItem("anonsession.refresh_token")
         XCTAssertEqual(storedToken, "asr_B")
     }
+
+    func testDelayedRevokeDoesNotClearNewerSession() async throws {
+        let clock = TestClock(initialMs: 1_700_000_000_000)
+        let storage = MemoryTokenStorage()
+        let revokeEntered = AsyncGate()
+        let revokeGate = AsyncGate()
+        let mintCounter = PollCounter()
+
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/sessions/revoke" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                XCTAssertEqual(body["refresh_token"]?.stringValue, "asr_old")
+                await revokeEntered.open()
+                await revokeGate.wait()
+                return AnonSessionHTTPResponse(statusCode: 200, body: Data("{}".utf8))
+            }
+            if request.url.path == "/v1/sessions" {
+                _ = await mintCounter.increment()
+                return MockHTTPTransport.encodableResponse(
+                    value: MintSessionResponse(
+                        principalId: "prn_new",
+                        accessToken: "jwt_new",
+                        refreshToken: "asr_new",
+                        expiresIn: 600,
+                        expiresAt: 1_700_001_600,
+                        alg: .es256
+                    )
+                )
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let client = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                storage: storage,
+                transportLayer: transport,
+                nowSec: { clock.nowSec() }
+            )
+        )
+
+        await client.hydrate(
+            principalId: "prn_old",
+            accessToken: "jwt_old",
+            refreshToken: "asr_old",
+            expiresAt: 1_700_000_600
+        )
+
+        let revokeTask = Task { try await client.revoke() }
+        await revokeEntered.wait()
+
+        // Mint a newer session while POST /v1/sessions/revoke is still in flight
+        let minted = try await client.ensureSession()
+        XCTAssertEqual(minted.principalId, "prn_new")
+
+        await revokeGate.open()
+        try await revokeTask.value
+
+        let principalAfter = await client.getPrincipalId()
+        XCTAssertEqual(principalAfter, "prn_new")
+        let storedAfter = await storage.getItem("anonsession.refresh_token")
+        XCTAssertEqual(storedAfter, "asr_new")
+        let cached = try await client.ensureSession()
+        XCTAssertEqual(cached.principalId, "prn_new")
+        XCTAssertEqual(cached.accessToken, "jwt_new")
+        let mints = await mintCounter.value()
+        XCTAssertEqual(mints, 1)
+    }
+
+    func testStaleEnsureSessionDoesNotSendNewSessionRefreshToken() async throws {
+        let clock = TestClock(initialMs: 1_700_000_000_000)
+        let storage = GatedTokenStorage()
+        await storage.setItem("anonsession.refresh_token", value: "asr_old")
+        let refreshCounter = PollCounter()
+        let mintCounter = PollCounter()
+
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/sessions/refresh" {
+                _ = await refreshCounter.increment()
+                return MockHTTPTransport.encodableResponse(
+                    value: RefreshSessionResponse(
+                        principalId: "prn_unexpected",
+                        accessToken: "jwt_unexpected",
+                        refreshToken: "asr_unexpected",
+                        expiresIn: 600,
+                        expiresAt: 1_700_000_600,
+                        alg: .es256
+                    )
+                )
+            }
+            if request.url.path == "/v1/sessions" {
+                _ = await mintCounter.increment()
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let client = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                storage: storage,
+                transportLayer: transport,
+                nowSec: { clock.nowSec() }
+            )
+        )
+
+        // 1. Stale ensureSession whose generation advances during storage.getItem
+        await storage.pauseNextGetItem()
+        let staleEnsure = Task { try await client.ensureSession() }
+        await storage.waitUntilGetItemEntered()
+
+        let hydrateTask = Task {
+            await client.hydrate(
+                principalId: "prn_new",
+                accessToken: "jwt_new",
+                refreshToken: "asr_new",
+                expiresAt: 1_700_001_600
+            )
+        }
+        while await client.getPrincipalId() != "prn_new" {
+            await Task.yield()
+        }
+
+        await storage.resumeGetItem()
+        do {
+            _ = try await staleEnsure.value
+            XCTFail("Expected 409 stale_session_operation")
+        } catch let error as AnonSessionError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertEqual(error.code, "stale_session_operation")
+        }
+        await hydrateTask.value
+
+        let refreshCallsAfterEnsure = await refreshCounter.value()
+        XCTAssertEqual(refreshCallsAfterEnsure, 0)
+        let mintCallsAfterEnsure = await mintCounter.value()
+        XCTAssertEqual(mintCallsAfterEnsure, 0)
+        let storedNew = await storage.getItem("anonsession.refresh_token")
+        XCTAssertEqual(storedNew, "asr_new")
+
+        // 2. Direct refresh() whose generation advances during storage.getItem
+        await storage.pauseNextGetItem()
+        let staleRefresh = Task { try await client.refresh() }
+        await storage.waitUntilGetItemEntered()
+
+        let hydrate2Task = Task {
+            await client.hydrate(
+                principalId: "prn_newer",
+                accessToken: "jwt_newer",
+                refreshToken: "asr_newer",
+                expiresAt: 1_700_002_600
+            )
+        }
+        while await client.getPrincipalId() != "prn_newer" {
+            await Task.yield()
+        }
+
+        await storage.resumeGetItem()
+        do {
+            _ = try await staleRefresh.value
+            XCTFail("Expected 409 stale_session_operation")
+        } catch let error as AnonSessionError {
+            XCTAssertEqual(error.status, 409)
+            XCTAssertEqual(error.code, "stale_session_operation")
+        }
+        await hydrate2Task.value
+
+        let totalRefreshCalls = await refreshCounter.value()
+        XCTAssertEqual(totalRefreshCalls, 0)
+        let principalFinal = await client.getPrincipalId()
+        XCTAssertEqual(principalFinal, "prn_newer")
+        let storedFinal = await storage.getItem("anonsession.refresh_token")
+        XCTAssertEqual(storedFinal, "asr_newer")
+    }
 }
 
 private actor PollCounter {
@@ -951,6 +1124,10 @@ private actor PollCounter {
     func increment() -> Int {
         count += 1
         return count
+    }
+
+    func value() -> Int {
+        count
     }
 }
 
@@ -993,6 +1170,11 @@ private actor GatedTokenStorage: TokenStorage {
     private var setItemEntered = false
     private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
     private var resumeWaiters: [CheckedContinuation<Void, Never>] = []
+    private var shouldPauseGetItem = false
+    private var getItemEntered = false
+    private var getItemResumed = false
+    private var getEnteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var getResumeWaiters: [CheckedContinuation<Void, Never>] = []
 
     func pauseNextSetItem() {
         shouldPauseSetItem = true
@@ -1015,8 +1197,45 @@ private actor GatedTokenStorage: TokenStorage {
         }
     }
 
+    func pauseNextGetItem() {
+        shouldPauseGetItem = true
+        getItemEntered = false
+        getItemResumed = false
+    }
+
+    func waitUntilGetItemEntered() async {
+        if getItemEntered { return }
+        await withCheckedContinuation { continuation in
+            getEnteredWaiters.append(continuation)
+        }
+    }
+
+    func resumeGetItem() {
+        shouldPauseGetItem = false
+        getItemResumed = true
+        let pending = getResumeWaiters
+        getResumeWaiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+
     func getItem(_ key: String) async -> String? {
-        values[key]
+        if shouldPauseGetItem {
+            shouldPauseGetItem = false
+            getItemEntered = true
+            let waiters = getEnteredWaiters
+            getEnteredWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            if !getItemResumed {
+                await withCheckedContinuation { continuation in
+                    getResumeWaiters.append(continuation)
+                }
+            }
+        }
+        return values[key]
     }
 
     func setItem(_ key: String, value: String) async {

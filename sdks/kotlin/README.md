@@ -1,6 +1,6 @@
 # AnonSession Kotlin SDK
 
-**Non-invasive anonymous sessions and progressive account upgrades for Kotlin/JVM backends (Ktor, Spring Boot, Micronaut), Android apps, CLIs, and AI agents.**
+**Non-invasive anonymous sessions and progressive account upgrades for Kotlin/JVM backends (Ktor, Spring Boot, Micronaut), desktop apps, CLIs, and AI agents.**
 
 Verifies anonymous JWTs locally with zero network hops across `ES256`, `RS256`, and pure-JVM Post-Quantum FIPS 204 `ML-DSA-44` / `ML-DSA-65` (RFC 9964) via BouncyCastle — built on Kotlin Coroutines, `kotlinx.serialization`, and JDK 17 `java.net.http.HttpClient`.
 

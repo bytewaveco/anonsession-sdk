@@ -257,56 +257,8 @@ final class AnonSessionClient
         }
 
         $startGen = $this->generation;
-        $storedRefresh = $this->transport === AnonSession::TRANSPORT_BEARER
-            ? $this->storage->getItem($this->storageKey)
-            : null;
 
-        if (
-            $this->transport === AnonSession::TRANSPORT_COOKIE
-            || ($storedRefresh !== null && $storedRefresh !== '')
-        ) {
-            try {
-                return $this->refreshForGeneration($startGen);
-            } catch (AnonSessionException $err) {
-                if (!Policy::isDefinitiveRefreshAuthError($err->status, $err->errorCode)) {
-                    throw $err;
-                }
-
-                if ($this->claimed) {
-                    throw new AnonSessionException(
-                        409,
-                        'session_already_claimed',
-                        'Anonymous session has already been claimed; authenticate with your full account provider or call reset()',
-                        previous: $err,
-                    );
-                }
-
-                if ($this->generation !== $startGen) {
-                    throw $err;
-                }
-
-                if ($this->transport === AnonSession::TRANSPORT_BEARER) {
-                    $this->storage->removeItem($this->storageKey);
-                } else {
-                    $this->refreshCookie = null;
-                    $this->http->clearCookies();
-                }
-            }
-        }
-
-        $minted = $this->mintFreshSession();
-        $session = $minted['session'];
-        $this->commitIfCurrent(
-            $startGen,
-            $session->principalId,
-            $session->accessToken,
-            $session->expiresAt,
-            $session->refreshToken,
-            $minted['hasSetCookieRefreshToken'],
-            $minted['setCookieRefreshToken'],
-        );
-
-        return $session;
+        return $this->acquireSession($startGen);
     }
 
     /**
@@ -360,23 +312,18 @@ final class AnonSessionClient
 
         $this->generation++;
         $this->handoffGenerations = [];
+        $this->principalId = null;
+        $this->accessToken = null;
+        $this->expiresAt = 0;
+        $this->refreshCookie = null;
 
-        try {
-            $this->http->request('POST', '/v1/sessions/revoke', $body, $extraHeaders, ($this->clock)());
-        } finally {
-            $this->generation++;
-            $this->handoffGenerations = [];
-            $this->principalId = null;
-            $this->accessToken = null;
-            $this->expiresAt = 0;
-            $this->refreshCookie = null;
-
-            if ($this->transport === AnonSession::TRANSPORT_BEARER) {
-                $this->storage->removeItem($this->storageKey);
-            } else {
-                $this->http->clearCookies();
-            }
+        if ($this->transport === AnonSession::TRANSPORT_BEARER) {
+            $this->storage->removeItem($this->storageKey);
+        } else {
+            $this->http->clearCookies();
         }
+
+        $this->http->request('POST', '/v1/sessions/revoke', $body, $extraHeaders, ($this->clock)());
     }
 
     /**
@@ -613,21 +560,106 @@ final class AnonSessionClient
         }
     }
 
+    private function assertGenerationCurrent(int $startGen): void
+    {
+        if ($this->claimed) {
+            throw new AnonSessionException(
+                409,
+                'session_already_claimed',
+                'Anonymous session has already been claimed; authenticate with your full account provider or call reset()',
+            );
+        }
+
+        if ($this->generation !== $startGen) {
+            throw new AnonSessionException(
+                409,
+                'stale_session_operation',
+                'Anonymous session state changed while this operation was in progress',
+            );
+        }
+    }
+
+    private function acquireSession(int $startGen): SessionResult
+    {
+        $this->assertGenerationCurrent($startGen);
+
+        $storedRefresh = $this->transport === AnonSession::TRANSPORT_BEARER
+            ? $this->storage->getItem($this->storageKey)
+            : null;
+
+        $this->assertGenerationCurrent($startGen);
+
+        if (
+            $this->transport === AnonSession::TRANSPORT_COOKIE
+            || ($storedRefresh !== null && $storedRefresh !== '')
+        ) {
+            try {
+                return $this->refreshForGeneration($startGen);
+            } catch (AnonSessionException $err) {
+                if (!Policy::isDefinitiveRefreshAuthError($err->status, $err->errorCode)) {
+                    throw $err;
+                }
+
+                if ($this->claimed) {
+                    throw new AnonSessionException(
+                        409,
+                        'session_already_claimed',
+                        'Anonymous session has already been claimed; authenticate with your full account provider or call reset()',
+                        previous: $err,
+                    );
+                }
+
+                if ($this->generation !== $startGen) {
+                    throw $err;
+                }
+
+                if ($this->transport === AnonSession::TRANSPORT_BEARER) {
+                    $this->storage->removeItem($this->storageKey);
+                } else {
+                    $this->refreshCookie = null;
+                    $this->http->clearCookies();
+                }
+            }
+        }
+
+        $this->assertGenerationCurrent($startGen);
+
+        $minted = $this->mintFreshSession();
+        $session = $minted['session'];
+        $this->commitIfCurrent(
+            $startGen,
+            $session->principalId,
+            $session->accessToken,
+            $session->expiresAt,
+            $session->refreshToken,
+            $minted['hasSetCookieRefreshToken'],
+            $minted['setCookieRefreshToken'],
+        );
+
+        return $session;
+    }
+
     private function refreshForGeneration(int $startGen): SessionResult
     {
+        $this->assertGenerationCurrent($startGen);
+
         $body = ['transport' => $this->transport];
         if ($this->transport === AnonSession::TRANSPORT_BEARER) {
             $rt = $this->storage->getItem($this->storageKey);
+            $this->assertGenerationCurrent($startGen);
             if ($rt !== null && $rt !== '') {
                 $body['refresh_token'] = $rt;
             }
         }
 
+        $cookieHeaders = $this->cookieHeaders();
+        $this->assertGenerationCurrent($startGen);
+
         $res = $this->http->request(
             'POST',
             '/v1/sessions/refresh',
             $body,
-            $this->cookieHeaders(),
+            $cookieHeaders,
             ($this->clock)(),
         );
         if ($res['data'] === null) {

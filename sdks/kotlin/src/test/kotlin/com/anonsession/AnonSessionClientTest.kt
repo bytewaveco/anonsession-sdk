@@ -2,6 +2,7 @@ package com.anonsession
 
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
@@ -592,6 +593,116 @@ class AnonSessionClientTest {
             assertFalse(handoffClient.isClaimed)
             assertEquals("prn_B", handoffClient.principalId)
             assertEquals("asr_B", handoffStorage.getItem("anonsession.refresh_token"))
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `delayed revoke does not clear newer session and stale ensureSession does not send new refresh token`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        val enteredRevoke = CompletableDeferred<Unit>()
+        val releaseRevoke = CountDownLatch(1)
+        val revokedRefreshToken = AtomicReference<String?>(null)
+        val refreshCalls = AtomicInteger(0)
+        val mintCalls = AtomicInteger(0)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/sessions/revoke") { ex ->
+            val obj = AnonJson.parseToJsonElement(readBody(ex)).jsonObject
+            revokedRefreshToken.set(obj["refresh_token"]?.jsonPrimitive?.contentOrNull)
+            enteredRevoke.complete(Unit)
+            releaseRevoke.await(5, TimeUnit.SECONDS)
+            ex.sendResponseHeaders(204, -1)
+            ex.responseBody.close()
+        }
+        server.createContext("/v1/sessions/refresh") { ex ->
+            refreshCalls.incrementAndGet()
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_unexpected","access_token":"jwt_unexpected","refresh_token":"asr_unexpected","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256"}""",
+            )
+        }
+        server.createContext("/v1/sessions") { ex ->
+            mintCalls.incrementAndGet()
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_minted","access_token":"jwt_minted","refresh_token":"asr_minted","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
+            )
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+
+            // 1. Delayed revoke() must NOT wipe a newer session hydrated while /v1/sessions/revoke is in flight
+            val revokeStorage = MemoryStorage()
+            val revokeClient = AnonSessionClient(
+                ClientOptions(baseUrl = baseUrl, publishableKey = "pk_test", storage = revokeStorage),
+            )
+            revokeClient.hydrate("prn_old", "jwt_old", "asr_old", now + 600)
+
+            val revokeJob = async { revokeClient.revoke() }
+            withTimeout(5_000L) { enteredRevoke.await() }
+
+            assertNull(revokeClient.principalId)
+            assertNull(revokeStorage.getItem("anonsession.refresh_token"))
+
+            revokeClient.hydrate("prn_newer", "jwt_newer", "asr_newer", now + 600)
+            releaseRevoke.countDown()
+            revokeJob.await()
+
+            assertEquals("asr_old", revokedRefreshToken.get())
+            assertEquals("prn_newer", revokeClient.principalId)
+            assertEquals("jwt_newer", revokeClient.getAccessToken())
+            assertEquals("asr_newer", revokeStorage.getItem("anonsession.refresh_token"))
+
+            // 2. Stale ensureSession whose generation advances before refresh must NOT send the new session's refresh token
+            val backingStorage = MemoryStorage()
+            backingStorage.setItem("anonsession.refresh_token", "asr_stale_old")
+            val firstGetEntered = CompletableDeferred<Unit>()
+            val hydrateQueued = CompletableDeferred<Unit>()
+            val getCalls = AtomicInteger(0)
+            val racingStorage = object : TokenStorage {
+                override suspend fun getItem(key: String): String? {
+                    if (getCalls.incrementAndGet() == 1) {
+                        firstGetEntered.complete(Unit)
+                        hydrateQueued.await()
+                        delay(20)
+                    }
+                    return backingStorage.getItem(key)
+                }
+
+                override suspend fun setItem(key: String, value: String) = backingStorage.setItem(key, value)
+
+                override suspend fun removeItem(key: String) = backingStorage.removeItem(key)
+            }
+
+            val staleClient = AnonSessionClient(
+                ClientOptions(baseUrl = baseUrl, publishableKey = "pk_test", storage = racingStorage),
+            )
+
+            val staleJob = async { runCatching { staleClient.ensureSession() } }
+            withTimeout(5_000L) { firstGetEntered.await() }
+            val hydrateJob = async(start = CoroutineStart.UNDISPATCHED) {
+                hydrateQueued.complete(Unit)
+                staleClient.hydrate("prn_fresh_hydrated", "jwt_fresh_hydrated", "asr_fresh_hydrated", now + 600)
+            }
+
+            val staleResult = staleJob.await()
+            hydrateJob.await()
+
+            val staleErr = staleResult.exceptionOrNull() as? AnonSessionException
+            assertNotNull(staleErr)
+            assertEquals(409, staleErr!!.status)
+            assertEquals("stale_session_operation", staleErr.code)
+            assertEquals(0, refreshCalls.get(), "Stale ensureSession must NOT send /v1/sessions/refresh")
+            assertEquals(0, mintCalls.get(), "Stale ensureSession must NOT fall back to /v1/sessions")
+            assertEquals("prn_fresh_hydrated", staleClient.principalId)
+            assertEquals("asr_fresh_hydrated", backingStorage.getItem("anonsession.refresh_token"))
         } finally {
             server.stop(0)
         }

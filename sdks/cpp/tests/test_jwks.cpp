@@ -95,9 +95,10 @@ TEST_CASE(real_openssl_es256_and_rs256_verification) {
   REQUIRE_EQ(rs_claims.sub, "prn_rs1");
   REQUIRE_EQ(fetches.load(), 1);
 
-  // Tampered signature rejected
+  // Tampered signature rejected (flip a non-padding character in the 86-char base64url signature)
   std::string tampered = es_jwt;
-  tampered.back() = (tampered.back() == 'A') ? 'B' : 'A';
+  auto& flip_char = tampered[tampered.size() - 2];
+  flip_char = (flip_char == 'A') ? 'B' : 'A';
   REQUIRE_ERROR(verifier.verify_anon_token(tampered, now), 401, "invalid_signature");
 
   // Audience array match

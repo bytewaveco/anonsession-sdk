@@ -885,6 +885,133 @@ public sealed class ClientTests
         Assert.Equal("asr_b", await storage.GetItemAsync("anonsession.refresh_token"));
     }
 
+    [Fact]
+    public async Task DelayedRevokeDoesNotClearNewerHydratedSession()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var revokeInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRevoke = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        string? revokedRefreshToken = null;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/sessions/revoke")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                revokedRefreshToken = doc.RootElement.GetProperty("refresh_token").GetString();
+                revokeInFlight.TrySetResult();
+                await releaseRevoke.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var storage = new MemoryTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        await client.HydrateAsync("prn_old", "jwt_old", "asr_old", now.AddMinutes(5).ToUnixTimeSeconds());
+
+        var revokeTask = client.RevokeAsync();
+        await revokeInFlight.Task;
+
+        // Local credentials were already cleared before HTTP revoke returned
+        Assert.Null(client.PrincipalId);
+        Assert.Null(await storage.GetItemAsync("anonsession.refresh_token"));
+
+        // Hydrate a newer session while POST /v1/sessions/revoke is still in flight
+        await client.HydrateAsync("prn_new", "jwt_new", "asr_new", now.AddMinutes(5).ToUnixTimeSeconds());
+
+        releaseRevoke.SetResult();
+        await revokeTask;
+
+        Assert.Equal("asr_old", revokedRefreshToken);
+        Assert.Equal("prn_new", client.PrincipalId);
+        Assert.Equal("asr_new", await storage.GetItemAsync("anonsession.refresh_token"));
+
+        var active = await client.EnsureSessionAsync();
+        Assert.Equal("prn_new", active.PrincipalId);
+        Assert.Equal("jwt_new", active.AccessToken);
+    }
+
+    [Fact]
+    public async Task StaleEnsureSessionDoesNotSendNewSessionsRefreshToken()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var refreshCallCount = 0;
+        var mintCallCount = 0;
+
+        var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath == "/v1/sessions/refresh")
+            {
+                Interlocked.Increment(ref refreshCallCount);
+            }
+            else if (req.RequestUri.AbsolutePath == "/v1/sessions")
+            {
+                Interlocked.Increment(ref mintCallCount);
+            }
+
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError));
+        });
+
+        var storage = new PausableRemoveTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        // 1. Stale EnsureSessionAsync queued behind HydrateAsync must abort before refresh/mint
+        await client.HydrateAsync("prn_old", "jwt_old", "asr_old", now.AddMinutes(5).ToUnixTimeSeconds());
+        var (removeStarted1, releaseRemove1) = storage.ArmNextRemovePause();
+        var resetTask1 = client.ResetAsync();
+        await removeStarted1.Task;
+
+        var hydrateTask1 = client.HydrateAsync("prn_new", "jwt_new", "asr_new", now.AddMinutes(5).ToUnixTimeSeconds());
+        var staleEnsureTask = client.EnsureSessionAsync();
+
+        releaseRemove1.SetResult();
+        await Task.WhenAll(resetTask1, hydrateTask1);
+
+        var staleEnsureErr = await Assert.ThrowsAsync<AnonSessionException>(() => staleEnsureTask);
+        Assert.Equal(409, staleEnsureErr.Status);
+        Assert.Equal("stale_session_operation", staleEnsureErr.Code);
+
+        // 2. Stale RefreshAsync queued behind HydrateAsync must also abort inside RefreshForGenerationAsync
+        var (removeStarted2, releaseRemove2) = storage.ArmNextRemovePause();
+        var resetTask2 = client.ResetAsync();
+        await removeStarted2.Task;
+
+        var hydrateTask2 = client.HydrateAsync("prn_new_2", "jwt_new_2", "asr_new_2", now.AddMinutes(5).ToUnixTimeSeconds());
+        var staleRefreshTask = client.RefreshAsync();
+
+        releaseRemove2.SetResult();
+        await Task.WhenAll(resetTask2, hydrateTask2);
+
+        var staleRefreshErr = await Assert.ThrowsAsync<AnonSessionException>(() => staleRefreshTask);
+        Assert.Equal(409, staleRefreshErr.Status);
+        Assert.Equal("stale_session_operation", staleRefreshErr.Code);
+
+        Assert.Equal(0, refreshCallCount);
+        Assert.Equal(0, mintCallCount);
+        Assert.Equal("prn_new_2", client.PrincipalId);
+        Assert.Equal("asr_new_2", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
     private sealed class PassthroughDelegatingHandler : DelegatingHandler
     {
         public PassthroughDelegatingHandler(HttpMessageHandler inner)
@@ -917,5 +1044,39 @@ public sealed class ClientTests
 
         public ValueTask RemoveItemAsync(string key, CancellationToken cancellationToken = default) =>
             _inner.RemoveItemAsync(key, cancellationToken);
+    }
+
+    private sealed class PausableRemoveTokenStorage : ITokenStorage
+    {
+        private readonly MemoryTokenStorage _inner = new();
+        private (TaskCompletionSource Started, TaskCompletionSource Release)? _pendingPause;
+
+        public (TaskCompletionSource Started, TaskCompletionSource Release) ArmNextRemovePause()
+        {
+            var gate = (
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            _pendingPause = gate;
+            return gate;
+        }
+
+        public ValueTask<string?> GetItemAsync(string key, CancellationToken cancellationToken = default) =>
+            _inner.GetItemAsync(key, cancellationToken);
+
+        public ValueTask SetItemAsync(string key, string value, CancellationToken cancellationToken = default) =>
+            _inner.SetItemAsync(key, value, cancellationToken);
+
+        public async ValueTask RemoveItemAsync(string key, CancellationToken cancellationToken = default)
+        {
+            var gate = _pendingPause;
+            _pendingPause = null;
+            if (gate is not null)
+            {
+                gate.Value.Started.TrySetResult();
+                await gate.Value.Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await _inner.RemoveItemAsync(key, cancellationToken).ConfigureAwait(false);
+        }
     }
 }

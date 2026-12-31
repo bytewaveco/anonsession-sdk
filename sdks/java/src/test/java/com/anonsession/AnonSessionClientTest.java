@@ -634,4 +634,123 @@ class AnonSessionClientTest {
             assertEquals("asr_m2", handoffStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
         }
     }
+
+    @Test
+    void delayedRevokeDoesNotClearNewerSessionAndStaleEnsureSessionDoesNotSendNewRefreshToken() throws Exception {
+        long nowSec = 1_750_000_000L;
+        var clock = new TestFixtures.MutableClock(nowSec * 1000L);
+        CountDownLatch enteredRevoke = new CountDownLatch(1);
+        CountDownLatch releaseRevoke = new CountDownLatch(1);
+        AtomicReference<String> revokedRefreshToken = new AtomicReference<>();
+        AtomicInteger refreshCalls = new AtomicInteger();
+        AtomicInteger mintCalls = new AtomicInteger();
+
+        try (var server = new TestFixtures.MockServer()) {
+            server.handle("/v1/sessions/revoke", ex -> {
+                Map<String, Object> body = TestFixtures.readJsonBody(ex);
+                revokedRefreshToken.set((String) body.get("refresh_token"));
+                enteredRevoke.countDown();
+                try {
+                    releaseRevoke.await(5, TimeUnit.SECONDS);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+                TestFixtures.sendJson(ex, 204, null);
+            });
+            server.handle("/v1/sessions/refresh", ex -> {
+                refreshCalls.incrementAndGet();
+                TestFixtures.sendJson(ex, 200, Map.of(
+                        "principal_id", "prn_unexpected_refresh",
+                        "access_token", "jwt_unexpected_refresh",
+                        "refresh_token", "asr_unexpected_refresh",
+                        "token_type", "Bearer",
+                        "expires_in", 600,
+                        "expires_at", nowSec + 600,
+                        "alg", "ES256"));
+            });
+            server.handle("/v1/sessions", ex -> {
+                mintCalls.incrementAndGet();
+                TestFixtures.sendJson(ex, 200, Map.of(
+                        "principal_id", "prn_minted_after_revoke",
+                        "access_token", "jwt_minted_after_revoke",
+                        "refresh_token", "asr_minted_after_revoke",
+                        "token_type", "Bearer",
+                        "expires_in", 600,
+                        "expires_at", nowSec + 600,
+                        "alg", "ES256",
+                        "deduped", false));
+            });
+
+            // 1. Delayed revoke() must NOT wipe a newer session hydrated/minted while /v1/sessions/revoke is in flight
+            MemoryStorage revokeStorage = new MemoryStorage();
+            AnonSessionClient revokeClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .storage(revokeStorage)
+                    .clock(clock)
+                    .build();
+            revokeClient.hydrate("prn_old", "jwt_old", "asr_old", nowSec + 600);
+
+            ExecutorService pool = Executors.newSingleThreadExecutor();
+            try {
+                Future<?> revokeFuture = pool.submit(revokeClient::revoke);
+                assertTrue(enteredRevoke.await(5, TimeUnit.SECONDS));
+
+                // Credentials were already cleared before HTTP call; hydrate a newer session while revoke is blocked
+                assertNull(revokeClient.getPrincipalId());
+                assertNull(revokeStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+                revokeClient.hydrate("prn_newer", "jwt_newer", "asr_newer", nowSec + 600);
+
+                // Complete delayed revoke and verify the newer session remains intact
+                releaseRevoke.countDown();
+                revokeFuture.get(5, TimeUnit.SECONDS);
+
+                assertEquals("asr_old", revokedRefreshToken.get());
+                assertEquals("prn_newer", revokeClient.getPrincipalId());
+                assertEquals("jwt_newer", revokeClient.getAccessToken());
+                assertEquals("asr_newer", revokeStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+            } finally {
+                pool.shutdown();
+            }
+
+            // 2. Stale ensureSession whose generation advances before refresh must NOT send the new session's refresh token
+            MemoryStorage backingStorage = new MemoryStorage();
+            backingStorage.setItem(AnonSessionClient.DEFAULT_STORAGE_KEY, "asr_stale_old");
+            AtomicReference<AnonSessionClient> clientRef = new AtomicReference<>();
+            AtomicInteger getCalls = new AtomicInteger();
+            TokenStorage racingStorage = new TokenStorage() {
+                @Override
+                public String getItem(String key) {
+                    if (getCalls.incrementAndGet() == 1) {
+                        clientRef.get().hydrate("prn_fresh_hydrated", "jwt_fresh_hydrated", "asr_fresh_hydrated", nowSec + 600);
+                    }
+                    return backingStorage.getItem(key);
+                }
+
+                @Override
+                public void setItem(String key, String value) {
+                    backingStorage.setItem(key, value);
+                }
+
+                @Override
+                public void removeItem(String key) {
+                    backingStorage.removeItem(key);
+                }
+            };
+
+            AnonSessionClient staleClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .storage(racingStorage)
+                    .clock(clock)
+                    .build();
+            clientRef.set(staleClient);
+
+            AnonSessionException staleErr = assertThrows(AnonSessionException.class, staleClient::ensureSession);
+            assertEquals(409, staleErr.getStatus());
+            assertEquals("stale_session_operation", staleErr.getCode());
+            assertEquals(0, refreshCalls.get(), "Stale ensureSession must NOT send /v1/sessions/refresh");
+            assertEquals(0, mintCalls.get(), "Stale ensureSession must NOT fall back to /v1/sessions");
+            assertEquals("prn_fresh_hydrated", staleClient.getPrincipalId());
+            assertEquals("asr_fresh_hydrated", backingStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+        }
+    }
 }

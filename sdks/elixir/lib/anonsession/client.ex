@@ -124,9 +124,9 @@ defmodule AnonSession.Client do
   """
   @spec refresh(client()) :: {:ok, SessionResult.t()} | {:error, Error.t()}
   def refresh(client) do
-    with {:ok, snap} <- GenServer.call(client, :begin_refresh),
-         {:ok, session, cookie_upd} <- do_refresh_request(snap),
-         msg = {:commit_session, snap.generation, session, cookie_upd},
+    with {:ok, start_gen} <- GenServer.call(client, :begin_refresh),
+         {:ok, session, cookie_upd} <- refresh_for_generation(client, start_gen),
+         msg = {:commit_session, start_gen, session, cookie_upd},
          :ok <- GenServer.call(client, msg) do
       {:ok, session}
     end
@@ -138,10 +138,10 @@ defmodule AnonSession.Client do
   """
   @spec revoke(client()) :: :ok | {:error, Error.t()}
   def revoke(client) do
-    snap = GenServer.call(client, :snapshot)
+    snap = GenServer.call(client, :begin_revoke)
 
     body =
-      if snap.transport == :bearer and snap.refresh_token do
+      if snap.transport == :bearer and is_binary(snap.refresh_token) and snap.refresh_token != "" do
         %{refresh_token: snap.refresh_token}
       else
         %{}
@@ -149,14 +149,10 @@ defmodule AnonSession.Client do
 
     headers = cookie_headers_for_snapshot(snap)
 
-    result =
-      case api_post(snap, "/v1/sessions/revoke", body, headers) do
-        {:ok, _} -> :ok
-        {:error, err} -> {:error, err}
-      end
-
-    :ok = GenServer.call(client, :finish_revoke)
-    result
+    case api_post(snap, "/v1/sessions/revoke", body, headers) do
+      {:ok, _} -> :ok
+      {:error, err} -> {:error, err}
+    end
   end
 
   @doc """
@@ -413,14 +409,14 @@ defmodule AnonSession.Client do
         {:noreply, %{state | inflight_ensure: {pid, ref, start_gen, [from | waiters]}}}
 
       true ->
-        snap = build_snapshot(state)
+        start_gen = state.generation
         parent = self()
 
         {pid, ref} =
           spawn_monitor(fn ->
             res =
               try do
-                acquire_session(parent, snap)
+                acquire_session(parent, start_gen)
               rescue
                 e ->
                   {:error, Error.new(503, "network_error", Exception.message(e))}
@@ -429,7 +425,20 @@ defmodule AnonSession.Client do
             send(parent, {:ensure_done, self(), res})
           end)
 
-        {:noreply, %{state | inflight_ensure: {pid, ref, snap.generation, [from]}}}
+        {:noreply, %{state | inflight_ensure: {pid, ref, start_gen, [from]}}}
+    end
+  end
+
+  def handle_call({:snapshot_for_generation, start_gen}, _from, state) do
+    cond do
+      state.claimed ->
+        {:reply, {:error, claimed_error()}, state}
+
+      state.generation != start_gen ->
+        {:reply, {:error, stale_operation_error()}, state}
+
+      true ->
+        {:reply, {:ok, build_snapshot(state)}, state}
     end
   end
 
@@ -439,12 +448,12 @@ defmodule AnonSession.Client do
         {:reply, {:error, claimed_error()}, state}
 
       state.generation != start_gen ->
-        {:reply, :stale, state}
+        {:reply, {:error, stale_operation_error()}, state}
 
       true ->
         delete_storage_token(state.transport, state.storage)
         next = %{state | refresh_token: nil, cookie_refresh_token: nil}
-        {:reply, :proceed, next}
+        {:reply, {:ok, build_snapshot(next)}, next}
     end
   end
 
@@ -452,7 +461,7 @@ defmodule AnonSession.Client do
     if state.claimed do
       {:reply, {:error, claimed_error()}, state}
     else
-      {:reply, {:ok, build_snapshot(state)}, state}
+      {:reply, {:ok, state.generation}, state}
     end
   end
 
@@ -463,7 +472,8 @@ defmodule AnonSession.Client do
     end
   end
 
-  def handle_call(:finish_revoke, _from, state) do
+  def handle_call(:begin_revoke, _from, state) do
+    snap = build_snapshot(state)
     delete_storage_token(state.transport, state.storage)
     state = detach_inflight_as_stale(state)
 
@@ -478,7 +488,7 @@ defmodule AnonSession.Client do
         cookie_refresh_token: nil
     }
 
-    {:reply, :ok, next}
+    {:reply, snap, next}
   end
 
   def handle_call({:register_handoff, start_gen, handoff_id}, _from, state) do
@@ -658,28 +668,59 @@ defmodule AnonSession.Client do
     {:ok, next}
   end
 
-  defp acquire_session(parent, snap) do
-    should_try_refresh =
-      snap.transport == :cookie or (is_binary(snap.refresh_token) and snap.refresh_token != "")
+  defp acquire_session(parent, start_gen) do
+    with {:ok, snap} <- snapshot_credentials_for_generation(parent, start_gen) do
+      should_try_refresh =
+        snap.transport == :cookie or (is_binary(snap.refresh_token) and snap.refresh_token != "")
 
-    if should_try_refresh do
-      case do_refresh_request(snap) do
-        {:ok, session, cookie_update} ->
-          {:ok, session, cookie_update}
+      if should_try_refresh do
+        case refresh_for_generation(parent, start_gen) do
+          {:ok, session, cookie_update} ->
+            {:ok, session, cookie_update}
 
-        {:error, %Error{status: status, code: code} = err} ->
-          if Policy.definitive_refresh_auth_error?(status, code) do
-            case check_before_mint(parent, snap.generation) do
-              :proceed -> do_mint_fresh_session(%{snap | cookie_refresh_token: nil})
-              :stale -> {:error, err}
-              {:error, claimed_err} -> {:error, claimed_err}
+          {:error, %Error{status: status, code: code} = err} ->
+            if Policy.definitive_refresh_auth_error?(status, code) do
+              case check_before_mint(parent, start_gen) do
+                {:ok, mint_snap} -> do_mint_fresh_session(mint_snap)
+                {:error, guard_err} -> {:error, guard_err}
+              end
+            else
+              {:error, err}
             end
-          else
-            {:error, err}
-          end
+        end
+      else
+        with {:ok, mint_snap} <- snapshot_for_generation(parent, start_gen) do
+          do_mint_fresh_session(mint_snap)
+        end
       end
-    else
-      do_mint_fresh_session(snap)
+    end
+  end
+
+  defp refresh_for_generation(parent, start_gen) do
+    with {:ok, snap} <- snapshot_credentials_for_generation(parent, start_gen) do
+      do_refresh_request(snap)
+    end
+  end
+
+  defp snapshot_credentials_for_generation(parent, start_gen) do
+    with {:ok, snap} <- snapshot_for_generation(parent, start_gen) do
+      if snap.transport == :bearer and has_storage_get?(snap.storage) do
+        stored_rt = read_storage_token(:bearer, snap.storage)
+
+        with {:ok, confirmed_snap} <- snapshot_for_generation(parent, start_gen) do
+          {:ok, %{confirmed_snap | refresh_token: stored_rt}}
+        end
+      else
+        {:ok, snap}
+      end
+    end
+  end
+
+  defp snapshot_for_generation(parent, start_gen) do
+    try do
+      GenServer.call(parent, {:snapshot_for_generation, start_gen})
+    catch
+      :exit, _ -> {:error, stale_operation_error()}
     end
   end
 
@@ -687,9 +728,12 @@ defmodule AnonSession.Client do
     try do
       GenServer.call(parent, {:check_before_mint, start_gen})
     catch
-      :exit, _ -> :stale
+      :exit, _ -> {:error, stale_operation_error()}
     end
   end
+
+  defp has_storage_get?(%{get: get_fn}) when is_function(get_fn, 0), do: true
+  defp has_storage_get?(_), do: false
 
   defp do_refresh_request(snap) do
     base_body = %{transport: Atom.to_string(snap.transport)}
@@ -918,6 +962,7 @@ defmodule AnonSession.Client do
       mint_endpoint: state.mint_endpoint,
       get_turnstile_token: state.get_turnstile_token,
       http_client: state.http_client,
+      storage: state.storage,
       refresh_token: state.refresh_token,
       cookie_refresh_token: state.cookie_refresh_token,
       generation: state.generation
@@ -983,6 +1028,14 @@ defmodule AnonSession.Client do
       409,
       "session_already_claimed",
       "Anonymous session has already been claimed; authenticate with your full account provider or call reset/1"
+    )
+  end
+
+  defp stale_operation_error do
+    Error.new(
+      409,
+      "stale_session_operation",
+      "Session state changed before this operation could complete"
     )
   end
 

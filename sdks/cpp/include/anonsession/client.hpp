@@ -227,6 +227,11 @@ class AnonSessionClient {
     SetCookieUpdate cookie_update;
   };
 
+  struct GenerationCredentials {
+    std::optional<std::string> refresh_token;
+    std::optional<std::string> cookie_token;
+  };
+
   [[nodiscard]] HttpHeaders build_cookie_headers(
       const std::optional<std::string>& cookie_token) const;
   void commit_if_current(
@@ -236,6 +241,7 @@ class AnonSessionClient {
       const std::optional<std::string>& refresh_token,
       std::int64_t expires_at,
       const SetCookieUpdate& cookie_update);
+  GenerationCredentials snapshot_credentials_for_generation(std::uint64_t start_gen);
   MintOutcome mint_fresh_session(const std::optional<std::string>& cookie_token);
   ActiveAnonSession acquire_session(std::uint64_t start_gen);
   RefreshSessionResponse refresh_for_generation(std::uint64_t start_gen);

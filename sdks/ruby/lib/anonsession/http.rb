@@ -356,11 +356,14 @@ module AnonSession
       uri = parse_uri(url)
       req = build_net_http_request(method, uri)
 
+      cookie_override = false
       if extra_headers.is_a?(Hash)
         extra_headers.each do |k, v|
+          key = k.to_s
+          cookie_override = true if key.casecmp?("cookie")
           next if v.nil?
 
-          req[k.to_s] = v.to_s
+          req[key] = v.to_s
         end
       end
 
@@ -368,7 +371,7 @@ module AnonSession
       req["Accept"] = "application/json"
 
       if @persist_cookies && @cookie_jar
-        unless req["Cookie"]
+        if !cookie_override && !req["Cookie"]
           cookie_hdr = @cookie_jar.cookie_header
           req["Cookie"] = cookie_hdr if cookie_hdr
         end

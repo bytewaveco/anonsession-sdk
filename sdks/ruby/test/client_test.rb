@@ -487,4 +487,228 @@ class ClientTest < Minitest::Test
       assert_equal ref.principal_id, c_handoff.principal_id
     end
   end
+
+  def test_delayed_revoke_does_not_clear_newer_hydrated_or_minted_session
+    mu = Mutex.new
+    mint_seq = 0
+    revoke_entered = Queue.new
+    revoke_release = Queue.new
+    revoked_tokens = []
+    revoked_cookies = []
+
+    handler = lambda do |req, res|
+      body = req.body && !req.body.empty? ? JSON.parse(req.body) : {}
+      res["Content-Type"] = "application/json"
+
+      case req.path
+      when "/v1/sessions"
+        n = mu.synchronize { mint_seq += 1 }
+        res.cookies << WEBrick::Cookie.new("as_refresh", "asr_cookie_#{n}")
+        res.body = JSON.generate(
+          principal_id: "prn_minted_#{n}",
+          access_token: "jwt_minted_#{n}",
+          refresh_token: "asr_minted_#{n}",
+          expires_at: Time.now.to_i + 600
+        )
+      when "/v1/sessions/refresh"
+        if req["Cookie"].nil? || req["Cookie"].empty?
+          res.status = 401
+          res.body = JSON.generate(error: { code: "missing_refresh_token", message: "missing" })
+          next
+        end
+        res.body = JSON.generate(
+          principal_id: "prn_cookie_ref",
+          access_token: "jwt_ref_#{req["Cookie"]}",
+          expires_at: Time.now.to_i + 600
+        )
+      when "/v1/sessions/revoke"
+        mu.synchronize do
+          revoked_tokens << body["refresh_token"]
+          revoked_cookies << req["Cookie"]
+        end
+        revoke_entered << true
+        revoke_release.pop
+        res.body = JSON.generate(ok: true)
+      else
+        res.status = 404
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      # 1. Bearer: Hydrate while /v1/sessions/revoke is blocked in flight
+      storage = AnonSession::MemoryStorage.new
+      client = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: storage)
+      client.hydrate(
+        principal_id: "prn_old",
+        access_token: "jwt_old",
+        refresh_token: "asr_old",
+        expires_at: Time.now.to_i + 600
+      )
+
+      t_revoke = Thread.new { client.revoke }
+      revoke_entered.pop
+
+      client.hydrate(
+        principal_id: "prn_hydrated_newer",
+        access_token: "jwt_hydrated_newer",
+        refresh_token: "asr_hydrated_newer",
+        expires_at: Time.now.to_i + 600
+      )
+      revoke_release << true
+      t_revoke.join
+
+      assert_equal "prn_hydrated_newer", client.principal_id
+      assert_equal "asr_hydrated_newer", storage.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+      assert_equal "jwt_hydrated_newer", client.ensure_session.access_token
+
+      # 2. Bearer: Mint a newer session while /v1/sessions/revoke is blocked in flight
+      t_revoke2 = Thread.new { client.revoke }
+      revoke_entered.pop
+
+      minted_newer = client.ensure_session
+      revoke_release << true
+      t_revoke2.join
+
+      assert_equal minted_newer.principal_id, client.principal_id
+      assert_equal "asr_minted_1", storage.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+      # 3. Cookie mode: Mint a newer cookie session while /v1/sessions/revoke is blocked in flight
+      cookie_client = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", transport: "cookie")
+      cookie_client.ensure_session
+
+      t_revoke_cookie = Thread.new { cookie_client.revoke }
+      revoke_entered.pop
+
+      newer_cookie_sess = cookie_client.ensure_session
+      revoke_release << true
+      t_revoke_cookie.join
+
+      assert_equal newer_cookie_sess.principal_id, cookie_client.principal_id
+      ref = cookie_client.refresh
+      assert_equal "jwt_ref_as_refresh=asr_cookie_3", ref.access_token
+
+      mu.synchronize do
+        assert_equal ["asr_old", "asr_hydrated_newer", nil], revoked_tokens
+        assert_equal [nil, nil, "as_refresh=asr_cookie_2"], revoked_cookies
+      end
+    end
+  end
+
+  def test_stale_ensure_session_does_not_refresh_newer_session_token
+    mu = Mutex.new
+    seen_refresh_tokens = []
+    mint_calls = 0
+
+    handler = lambda do |req, res|
+      body = req.body && !req.body.empty? ? JSON.parse(req.body) : {}
+      res["Content-Type"] = "application/json"
+
+      case req.path
+      when "/v1/sessions/refresh"
+        mu.synchronize { seen_refresh_tokens << body["refresh_token"] }
+        res.body = JSON.generate(
+          principal_id: "prn_ref",
+          access_token: "jwt_ref",
+          refresh_token: "asr_ref",
+          expires_at: Time.now.to_i + 600
+        )
+      when "/v1/sessions"
+        mu.synchronize { mint_calls += 1 }
+        res.body = JSON.generate(
+          principal_id: "prn_mint",
+          access_token: "jwt_mint",
+          refresh_token: "asr_mint",
+          expires_at: Time.now.to_i + 600
+        )
+      else
+        res.status = 404
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      # 1. Generation changes before refresh_for_generation reads credentials
+      storage = AnonSession::MemoryStorage.new
+      client = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: storage)
+      client.hydrate(
+        principal_id: "prn_old",
+        access_token: "jwt_expired",
+        refresh_token: "asr_old",
+        expires_at: Time.now.to_i - 10
+      )
+
+      entered = Queue.new
+      release = Queue.new
+      client.singleton_class.prepend(Module.new do
+        define_method(:refresh_for_generation) do |start_gen|
+          entered << true
+          release.pop
+          super(start_gen)
+        end
+      end)
+
+      t_stale = Thread.new do
+        client.ensure_session
+        nil
+      rescue AnonSession::Error => e
+        e
+      end
+
+      entered.pop
+      client.hydrate(
+        principal_id: "prn_new",
+        access_token: "jwt_new",
+        refresh_token: "asr_new",
+        expires_at: Time.now.to_i + 600
+      )
+      release << true
+
+      err = t_stale.value
+      assert_instance_of AnonSession::Error, err
+      assert_equal 409, err.status
+      assert_equal "stale_session_operation", err.code
+      assert_empty(mu.synchronize { seen_refresh_tokens })
+      assert_equal(0, mu.synchronize { mint_calls })
+      assert_equal "prn_new", client.principal_id
+      assert_equal "asr_new", storage.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+
+      # 2. Generation changes before acquire_session reads storage / mints
+      storage2 = AnonSession::MemoryStorage.new
+      client2 = AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", storage: storage2)
+
+      entered2 = Queue.new
+      release2 = Queue.new
+      client2.singleton_class.prepend(Module.new do
+        define_method(:acquire_session) do |start_gen|
+          entered2 << true
+          release2.pop
+          super(start_gen)
+        end
+      end)
+
+      t_stale2 = Thread.new do
+        client2.ensure_session
+        nil
+      rescue AnonSession::Error => e
+        e
+      end
+
+      entered2.pop
+      client2.hydrate(
+        principal_id: "prn_hydrated_early",
+        access_token: "jwt_hydrated_early",
+        refresh_token: "asr_hydrated_early",
+        expires_at: Time.now.to_i + 600
+      )
+      release2 << true
+
+      err2 = t_stale2.value
+      assert_instance_of AnonSession::Error, err2
+      assert_equal 409, err2.status
+      assert_equal "stale_session_operation", err2.code
+      assert_empty(mu.synchronize { seen_refresh_tokens })
+      assert_equal(0, mu.synchronize { mint_calls })
+      assert_equal "prn_hydrated_early", client2.principal_id
+      assert_equal "asr_hydrated_early", storage2.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
+    end
+  end
 end

@@ -587,8 +587,20 @@ public final class AnonSessionClient {
     private ActiveAnonSession acquireSession(long startGen) {
         boolean hasRefresh;
         synchronized (lock) {
+            if (claimed) {
+                throw sessionAlreadyClaimedError();
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError();
+            }
             if (transport == SessionTransport.BEARER) {
                 String storedRefresh = storage.getItem(storageKey);
+                if (claimed) {
+                    throw sessionAlreadyClaimedError();
+                }
+                if (generation != startGen) {
+                    throw staleSessionOperationError();
+                }
                 hasRefresh = storedRefresh != null && !storedRefresh.isEmpty();
             } else {
                 hasRefresh = cookieRefreshToken != null && !cookieRefreshToken.isEmpty();
@@ -622,6 +634,15 @@ public final class AnonSessionClient {
             }
         }
 
+        synchronized (lock) {
+            if (claimed) {
+                throw sessionAlreadyClaimedError();
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError();
+            }
+        }
+
         MintedResult minted = mintFreshSession();
         MintSessionResponse data = minted.response();
         commitIfCurrent(
@@ -652,29 +673,61 @@ public final class AnonSessionClient {
      */
     public RefreshSessionResponse refresh() {
         long startGen;
+        String refreshToken = null;
+        Map<String, String> extraHeaders = null;
         synchronized (lock) {
             if (claimed) {
                 throw sessionAlreadyClaimedError();
             }
             startGen = generation;
-        }
-        return refreshForGeneration(startGen);
-    }
-
-    private RefreshSessionResponse refreshForGeneration(long startGen) {
-        Map<String, Object> body = new LinkedHashMap<>();
-        body.put("transport", transport.getValue());
-        Map<String, String> extraHeaders;
-        synchronized (lock) {
             if (transport == SessionTransport.BEARER) {
-                String rt = storage.getItem(storageKey);
-                if (rt != null && !rt.isEmpty()) {
-                    body.put("refresh_token", rt);
+                refreshToken = storage.getItem(storageKey);
+                if (claimed) {
+                    throw sessionAlreadyClaimedError();
                 }
-                extraHeaders = null;
+                if (generation != startGen) {
+                    throw staleSessionOperationError();
+                }
             } else {
                 extraHeaders = cookieHeadersLocked();
             }
+        }
+        return executeRefresh(startGen, refreshToken, extraHeaders);
+    }
+
+    private RefreshSessionResponse refreshForGeneration(long startGen) {
+        String refreshToken = null;
+        Map<String, String> extraHeaders = null;
+        synchronized (lock) {
+            if (claimed) {
+                throw sessionAlreadyClaimedError();
+            }
+            if (generation != startGen) {
+                throw staleSessionOperationError();
+            }
+            if (transport == SessionTransport.BEARER) {
+                refreshToken = storage.getItem(storageKey);
+                if (claimed) {
+                    throw sessionAlreadyClaimedError();
+                }
+                if (generation != startGen) {
+                    throw staleSessionOperationError();
+                }
+            } else {
+                extraHeaders = cookieHeadersLocked();
+            }
+        }
+        return executeRefresh(startGen, refreshToken, extraHeaders);
+    }
+
+    private RefreshSessionResponse executeRefresh(
+            long startGen,
+            String refreshToken,
+            Map<String, String> extraHeaders) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("transport", transport.getValue());
+        if (transport == SessionTransport.BEARER && refreshToken != null && !refreshToken.isEmpty()) {
+            body.put("refresh_token", refreshToken);
         }
         AnonHttpClient.Response<RefreshSessionResponse> res = http
                 .request("POST", "/v1/sessions/refresh", body, RefreshSessionResponse.class, extraHeaders);
@@ -704,24 +757,19 @@ public final class AnonSessionClient {
             } else {
                 extraHeaders = cookieHeadersLocked();
             }
-        }
-
-        try {
-            http.request("POST", "/v1/sessions/revoke", body, Void.class, extraHeaders);
-        } finally {
-            synchronized (lock) {
-                generation++;
-                handoffGenerations = new HashMap<>();
-                principalId = null;
-                accessToken = null;
-                expiresAt = 0L;
-                inflightSession = null;
-                cookieRefreshToken = null;
-                if (transport == SessionTransport.BEARER) {
-                    storage.removeItem(storageKey);
-                }
+            generation++;
+            handoffGenerations = new HashMap<>();
+            principalId = null;
+            accessToken = null;
+            expiresAt = 0L;
+            inflightSession = null;
+            cookieRefreshToken = null;
+            if (transport == SessionTransport.BEARER) {
+                storage.removeItem(storageKey);
             }
         }
+
+        http.request("POST", "/v1/sessions/revoke", body, Void.class, extraHeaders);
     }
 
     /**
@@ -905,5 +953,12 @@ public final class AnonSessionClient {
                 409,
                 "session_already_claimed",
                 "Anonymous session has already been claimed; authenticate with your full account provider or call reset()");
+    }
+
+    private static AnonSessionException staleSessionOperationError() {
+        return new AnonSessionException(
+                409,
+                "stale_session_operation",
+                "Session state changed before this operation could complete");
     }
 }

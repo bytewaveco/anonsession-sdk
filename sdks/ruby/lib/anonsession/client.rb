@@ -332,17 +332,27 @@ module AnonSession
     # @return [RefreshSessionResponse] Freshly rotated session payload from `POST /v1/sessions/refresh`.
     # @raise [AnonSession::Error] When already claimed or refresh fails.
     def refresh
-      start_gen = @mutex.synchronize do
+      start_gen = 0
+      refresh_token = nil
+      extra_headers = nil
+      @mutex.synchronize do
         raise_claimed_error! if Policy.terminal_client_state?(@claimed)
-        @generation
+        start_gen = @generation
+        if @transport == "bearer"
+          refresh_token = @storage.get_item(@storage_key)
+        else
+          extra_headers = cookie_headers_locked
+        end
       end
-      refresh_for_generation(start_gen)
+      refresh_with_snapshot(start_gen, refresh_token: refresh_token, extra_headers: extra_headers)
     end
 
     # Revokes the active anonymous refresh-token family on the server and clears local credentials,
     # cookie state, pending handoffs, and any attached in-flight session acquisition.
     #
-    # Always clears local state and advances the generation counter even if the network call fails.
+    # Atomically snapshots active credentials, clears local state, and advances the generation
+    # counter before sending `POST /v1/sessions/revoke` so newer sessions hydrated or minted while
+    # the network request is in flight are never cleared.
     #
     # @return [void]
     def revoke
@@ -355,22 +365,18 @@ module AnonSession
         else
           extra_headers = cookie_headers_locked
         end
+
+        @generation += 1
+        @handoff_generations = {}
+        @principal_id = nil
+        @access_token = nil
+        @expires_at = 0
+        @inflight = nil
+        @storage.remove_item(@storage_key) if @transport == "bearer"
+        @http.cookie_jar&.clear
       end
 
-      begin
-        @http.request("POST", "/v1/sessions/revoke", body: body, extra_headers: extra_headers)
-      ensure
-        @mutex.synchronize do
-          @generation += 1
-          @handoff_generations = {}
-          @principal_id = nil
-          @access_token = nil
-          @expires_at = 0
-          @inflight = nil
-          @storage.remove_item(@storage_key) if @transport == "bearer"
-          @http.cookie_jar&.clear
-        end
-      end
+      @http.request("POST", "/v1/sessions/revoke", body: body, extra_headers: extra_headers)
       nil
     end
 
@@ -532,6 +538,14 @@ module AnonSession
       )
     end
 
+    def raise_stale_generation_error!
+      raise Error.new(
+        status: 409,
+        code: "stale_session_operation",
+        message: "Session changed while operation was in progress"
+      )
+    end
+
     def unpack_hydrate_args(session, principal_id, access_token, refresh_token, expires_at)
       if session.is_a?(MintSessionResponse) || session.is_a?(RefreshSessionResponse)
         [session.principal_id, session.access_token, session.refresh_token, session.expires_at]
@@ -551,8 +565,7 @@ module AnonSession
       return nil unless @transport == "cookie"
 
       cookie_hdr = @http.cookie_jar&.cookie_header
-      return nil if cookie_hdr.nil? || cookie_hdr.empty?
-
+      cookie_hdr = nil if cookie_hdr.nil? || cookie_hdr.empty?
       { "Cookie" => cookie_hdr }
     end
 
@@ -596,7 +609,13 @@ module AnonSession
     end
 
     def acquire_session(start_gen)
-      stored_refresh = (@mutex.synchronize { @storage.get_item(@storage_key) } if @transport == "bearer")
+      stored_refresh = nil
+      @mutex.synchronize do
+        raise_claimed_error! if Policy.terminal_client_state?(@claimed)
+        raise_stale_generation_error! unless @generation == start_gen
+
+        stored_refresh = @storage.get_item(@storage_key) if @transport == "bearer"
+      end
 
       if @transport == "cookie" || (stored_refresh && !stored_refresh.empty?)
         begin
@@ -620,8 +639,13 @@ module AnonSession
             end
           end
           raise_claimed_error! if claimed_now
-          raise e unless gen_matches
+          raise_stale_generation_error! unless gen_matches
         end
+      end
+
+      @mutex.synchronize do
+        raise_claimed_error! if Policy.terminal_client_state?(@claimed)
+        raise_stale_generation_error! unless @generation == start_gen
       end
 
       minted, refresh_cookie_present, refresh_cookie = mint_fresh_session
@@ -642,16 +666,25 @@ module AnonSession
     end
 
     def refresh_for_generation(start_gen)
-      body = { "transport" => @transport }
+      refresh_token = nil
       extra_headers = nil
       @mutex.synchronize do
+        raise_claimed_error! if Policy.terminal_client_state?(@claimed)
+        raise_stale_generation_error! unless @generation == start_gen
+
         if @transport == "bearer"
-          rt = @storage.get_item(@storage_key)
-          body["refresh_token"] = rt if rt && !rt.empty?
+          refresh_token = @storage.get_item(@storage_key)
         else
           extra_headers = cookie_headers_locked
         end
       end
+
+      refresh_with_snapshot(start_gen, refresh_token: refresh_token, extra_headers: extra_headers)
+    end
+
+    def refresh_with_snapshot(start_gen, refresh_token:, extra_headers:)
+      body = { "transport" => @transport }
+      body["refresh_token"] = refresh_token if @transport == "bearer" && refresh_token && !refresh_token.empty?
 
       res = @http.request("POST", "/v1/sessions/refresh", body: body, extra_headers: extra_headers)
       refreshed = RefreshSessionResponse.from_hash(res[:data] || {})

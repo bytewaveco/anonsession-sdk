@@ -934,6 +934,219 @@ TEST_CASE(cold_hydrate_initial_hydrate_revoke_detach_and_principal_change_handof
   }
 }
 
+TEST_CASE(delayed_revoke_does_not_clear_newer_session_and_stale_refresh_does_not_burn_new_token) {
+  const std::int64_t exp = now_unix_sec() + 900;
+
+  // 1. Delayed revoke blocked on /v1/sessions/revoke MUST NOT clear a newer hydrated or minted session
+  {
+    auto storage = std::make_shared<MemoryStorage>();
+    std::mutex gate_mu;
+    std::condition_variable gate_cv;
+    int revoke_entered = 0;
+    int release_up_to = 0;
+    std::vector<std::string> revoked_tokens;
+
+    auto transport = std::make_shared<MockHttpTransport>([&](const HttpRequest& req) -> HttpResponse {
+      if (req.url.ends_with("/v1/sessions/revoke")) {
+        auto body = JsonValue::parse(req.body);
+        int my_seq = 0;
+        {
+          std::lock_guard<std::mutex> lock(gate_mu);
+          revoked_tokens.push_back(body["refresh_token"].get<std::string>());
+          my_seq = ++revoke_entered;
+        }
+        gate_cv.notify_all();
+        {
+          std::unique_lock<std::mutex> lock(gate_mu);
+          gate_cv.wait(lock, [&]() { return release_up_to >= my_seq; });
+        }
+        return HttpResponse{.status = 200, .headers = {}, .body = "{}"};
+      }
+      if (req.url.ends_with("/v1/sessions")) {
+        return HttpResponse{
+            .status = 200,
+            .headers = {},
+            .body = JsonValue{
+                {"principal_id", "prn_minted_during_revoke"},
+                {"access_token", "jwt_minted_during_revoke"},
+                {"refresh_token", "asr_minted_during_revoke"},
+                {"token_type", "Bearer"},
+                {"expires_in", 900},
+                {"expires_at", exp},
+                {"alg", "ES256"},
+                {"deduped", false},
+            }.dump(),
+        };
+      }
+      return HttpResponse{.status = 404, .headers = {}, .body = "{}"};
+    });
+
+    AnonSessionClient client({
+        .base_url = "https://api.example.com",
+        .publishable_key = "pk_test",
+        .storage = storage,
+        .http_transport = transport,
+    });
+
+    // Sub-case A: hydrate newer session while revoke HTTP is in flight
+    client.hydrate("prn_old", "jwt_old", "asr_old", exp);
+    std::thread revoke_t1([&]() { client.revoke(); });
+    {
+      std::unique_lock<std::mutex> lock(gate_mu);
+      gate_cv.wait(lock, [&]() { return revoke_entered == 1; });
+    }
+
+    // Local state is already cleared before /v1/sessions/revoke returns
+    REQUIRE(!client.principal_id().has_value());
+    REQUIRE(!storage->get_item("anonsession.refresh_token").has_value());
+
+    client.hydrate("prn_newer", "jwt_newer", "asr_newer", exp);
+    {
+      std::lock_guard<std::mutex> lock(gate_mu);
+      release_up_to = 1;
+    }
+    gate_cv.notify_all();
+    revoke_t1.join();
+
+    REQUIRE_EQ(*client.principal_id(), "prn_newer");
+    REQUIRE_EQ(*storage->get_item("anonsession.refresh_token"), "asr_newer");
+    REQUIRE_EQ(client.ensure_session().principal_id, "prn_newer");
+
+    // Sub-case B: mint newer session via ensure_session while revoke HTTP is in flight
+    std::thread revoke_t2([&]() { client.revoke(); });
+    {
+      std::unique_lock<std::mutex> lock(gate_mu);
+      gate_cv.wait(lock, [&]() { return revoke_entered == 2; });
+    }
+
+    auto minted = client.ensure_session();
+    REQUIRE_EQ(minted.principal_id, "prn_minted_during_revoke");
+
+    {
+      std::lock_guard<std::mutex> lock(gate_mu);
+      release_up_to = 2;
+    }
+    gate_cv.notify_all();
+    revoke_t2.join();
+
+    REQUIRE_EQ(*client.principal_id(), "prn_minted_during_revoke");
+    REQUIRE_EQ(*storage->get_item("anonsession.refresh_token"), "asr_minted_during_revoke");
+    REQUIRE_EQ(revoked_tokens.size(), 2U);
+    REQUIRE_EQ(revoked_tokens[0], "asr_old");
+    REQUIRE_EQ(revoked_tokens[1], "asr_newer");
+  }
+
+  // 2. Stale ensure_session whose generation changes before refresh MUST NOT send the new refresh token
+  {
+    class GatedStorage final : public TokenStorage {
+     public:
+      void arm_gate_on_read(int read_number) {
+        std::lock_guard<std::mutex> lock(mu_);
+        reads_ = 0;
+        gate_on_read_ = read_number;
+        entered_ = false;
+        released_ = false;
+      }
+
+      void wait_until_entered() {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [&]() { return entered_; });
+      }
+
+      void release() {
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          released_ = true;
+        }
+        cv_.notify_all();
+      }
+
+      std::optional<std::string> get_item(const std::string& key) override {
+        bool should_gate = false;
+        {
+          std::lock_guard<std::mutex> lock(mu_);
+          ++reads_;
+          if (gate_on_read_ > 0 && reads_ == gate_on_read_) {
+            entered_ = true;
+            should_gate = true;
+          }
+        }
+        if (should_gate) {
+          cv_.notify_all();
+          std::unique_lock<std::mutex> lock(mu_);
+          cv_.wait(lock, [&]() { return released_; });
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = values_.find(key);
+        if (it == values_.end()) {
+          return std::nullopt;
+        }
+        return it->second;
+      }
+
+      void set_item(const std::string& key, const std::string& value) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        values_[key] = value;
+      }
+
+      void remove_item(const std::string& key) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        values_.erase(key);
+      }
+
+     private:
+      std::mutex mu_;
+      std::condition_variable cv_;
+      std::map<std::string, std::string> values_;
+      int reads_ = 0;
+      int gate_on_read_ = 0;
+      bool entered_ = false;
+      bool released_ = false;
+    };
+
+    auto storage = std::make_shared<GatedStorage>();
+    std::atomic<int> http_calls{0};
+    auto transport = std::make_shared<MockHttpTransport>([&](const HttpRequest&) -> HttpResponse {
+      http_calls.fetch_add(1);
+      return HttpResponse{.status = 500, .headers = {}, .body = "{}"};
+    });
+
+    AnonSessionClient client({
+        .base_url = "https://api.example.com",
+        .publishable_key = "pk_test",
+        .storage = storage,
+        .http_transport = transport,
+    });
+
+    // Hydrate expired session so ensure_session takes the refresh path, and gate read #2
+    // (inside refresh_for_generation after acquire_session decided to refresh)
+    client.hydrate("prn_old", "jwt_old_expired", "asr_old", now_unix_sec() - 10);
+    storage->arm_gate_on_read(2);
+
+    int caught_status = 0;
+    std::string caught_code;
+    std::thread stale_t([&]() {
+      try {
+        (void)client.ensure_session();
+      } catch (const AnonSessionError& err) {
+        caught_status = err.status();
+        caught_code = err.code();
+      }
+    });
+
+    storage->wait_until_entered();
+    client.hydrate("prn_new", "jwt_new", "asr_new", exp);
+    storage->release();
+    stale_t.join();
+
+    REQUIRE_EQ(caught_status, 409);
+    REQUIRE_EQ(caught_code, "stale_session_operation");
+    REQUIRE_EQ(http_calls.load(), 0);
+    REQUIRE_EQ(*client.principal_id(), "prn_new");
+    REQUIRE_EQ(*storage->get_item("anonsession.refresh_token"), "asr_new");
+  }
+}
+
 int main() {
   return anonsession::test::run_all_tests("client");
 }

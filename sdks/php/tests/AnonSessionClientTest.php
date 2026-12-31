@@ -12,6 +12,7 @@ use AnonSession\MemoryTokenStorage;
 use AnonSession\Pow;
 use AnonSession\Tests\Support\MockHttpTransport;
 use AnonSession\Tests\Support\RecordedRequest;
+use AnonSession\TokenStorageInterface;
 use PHPUnit\Framework\TestCase;
 
 final class AnonSessionClientTest extends TestCase
@@ -766,5 +767,157 @@ final class AnonSessionClientTest extends TestCase
         self::assertFalse($client->isClaimed());
         self::assertSame('prn_B', $client->getPrincipalId());
         self::assertSame('asr_B', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+    }
+
+    public function testReentrantRevokeDoesNotClearNewerHydratedSession(): void
+    {
+        $now = 1_700_000_000;
+        $storage = new MemoryTokenStorage();
+        /** @var ?AnonSessionClient $clientRef */
+        $clientRef = null;
+        /** @var ?string $revokedToken */
+        $revokedToken = null;
+
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $req) use (&$clientRef, &$revokedToken, $storage, $now): HttpResponse {
+                if (str_ends_with($req->url, '/v1/sessions/revoke')) {
+                    $body = $req->jsonBody();
+                    $revokedToken = is_string($body['refresh_token'] ?? null) ? $body['refresh_token'] : null;
+
+                    if ($clientRef instanceof AnonSessionClient) {
+                        // Credentials must already be cleared before the HTTP revoke returns
+                        self::assertNull($clientRef->getPrincipalId());
+                        self::assertNull($storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+
+                        // Hydrate a newer session while POST /v1/sessions/revoke is still in flight
+                        $clientRef->hydrate('prn_new', 'jwt_new', $now + 900, 'asr_new');
+                    }
+
+                    return new HttpResponse(204, [], '');
+                }
+
+                return new HttpResponse(404, [], '');
+            },
+        );
+
+        $client = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            storage: $storage,
+            httpTransport: $transport,
+            clock: static fn (): int => $now,
+        );
+        $clientRef = $client;
+
+        $client->hydrate('prn_old', 'jwt_old', $now + 900, 'asr_old');
+        $client->revoke();
+
+        self::assertSame('asr_old', $revokedToken);
+        self::assertSame('prn_new', $client->getPrincipalId());
+        self::assertSame('asr_new', $storage->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+
+        $active = $client->ensureSession();
+        self::assertSame('prn_new', $active->principalId);
+        self::assertSame('jwt_new', $active->accessToken);
+        self::assertCount(1, $transport->requests);
+    }
+
+    public function testStaleEnsureSessionDoesNotSendNewSessionsRefreshToken(): void
+    {
+        $now = 1_700_000_000;
+        $inner = new MemoryTokenStorage();
+
+        $storage = new class ($inner) implements TokenStorageInterface {
+            /**
+             * @var ?\Closure(): void
+             */
+            private ?\Closure $onGet = null;
+
+            private int $getCallsRemaining = 0;
+
+            public function __construct(
+                private readonly MemoryTokenStorage $inner,
+            ) {
+            }
+
+            /**
+             * @param \Closure(): void $hook
+             */
+            public function armGetHook(int $triggerOnCall, \Closure $hook): void
+            {
+                $this->getCallsRemaining = $triggerOnCall;
+                $this->onGet = $hook;
+            }
+
+            public function getItem(string $key): ?string
+            {
+                if ($this->onGet !== null && $this->getCallsRemaining > 0) {
+                    $this->getCallsRemaining--;
+                    if ($this->getCallsRemaining === 0) {
+                        $hook = $this->onGet;
+                        $this->onGet = null;
+                        $hook();
+                    }
+                }
+
+                return $this->inner->getItem($key);
+            }
+
+            public function setItem(string $key, string $value): void
+            {
+                $this->inner->setItem($key, $value);
+            }
+
+            public function removeItem(string $key): void
+            {
+                $this->inner->removeItem($key);
+            }
+        };
+
+        $transport = new MockHttpTransport(
+            static fn (RecordedRequest $_req): HttpResponse => new HttpResponse(500, [], ''),
+        );
+
+        $client = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            storage: $storage,
+            httpTransport: $transport,
+            clock: static fn (): int => $now,
+        );
+
+        // 1. Generation changes during acquireSession()'s stored-refresh read
+        $client->hydrate('prn_old_1', 'jwt_old_1', $now - 10, 'asr_old_1');
+        $storage->armGetHook(1, static function () use ($client, $now): void {
+            $client->hydrate('prn_new_1', 'jwt_new_1', $now + 900, 'asr_new_1');
+        });
+
+        try {
+            $client->ensureSession();
+            self::fail('Expected 409 stale_session_operation');
+        } catch (AnonSessionException $e) {
+            self::assertSame(409, $e->status);
+            self::assertSame('stale_session_operation', $e->errorCode);
+        }
+        self::assertCount(0, $transport->requests);
+        self::assertSame('prn_new_1', $client->getPrincipalId());
+        self::assertSame('asr_new_1', $inner->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
+
+        // 2. Generation changes during refreshForGeneration()'s refresh-token read (2nd getItem call)
+        $client->hydrate('prn_old_2', 'jwt_old_2', $now - 10, 'asr_old_2');
+        $storage->armGetHook(2, static function () use ($client, $now): void {
+            $client->hydrate('prn_new_2', 'jwt_new_2', $now + 900, 'asr_new_2');
+        });
+
+        try {
+            $client->ensureSession();
+            self::fail('Expected 409 stale_session_operation');
+        } catch (AnonSessionException $e) {
+            self::assertSame(409, $e->status);
+            self::assertSame('stale_session_operation', $e->errorCode);
+        }
+        self::assertCount(0, $transport->requests);
+        self::assertSame('prn_new_2', $client->getPrincipalId());
+        self::assertSame('asr_new_2', $inner->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
     }
 }

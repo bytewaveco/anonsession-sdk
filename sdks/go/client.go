@@ -272,6 +272,22 @@ func (c *AnonSessionClient) cookieHeadersLocked() http.Header {
 	return h
 }
 
+func claimedError() error {
+	return NewError(
+		409,
+		"session_already_claimed",
+		"Anonymous session has already been claimed; authenticate with your full account provider or call Reset()",
+	)
+}
+
+func staleGenerationError() error {
+	return NewError(
+		409,
+		"stale_session_operation",
+		"Session changed while operation was in progress",
+	)
+}
+
 func (c *AnonSessionClient) commitIfCurrent(
 	startGen uint64,
 	principalID, accessToken, refreshToken string,
@@ -283,11 +299,7 @@ func (c *AnonSessionClient) commitIfCurrent(
 	defer c.mu.Unlock()
 
 	if c.claimed {
-		return NewError(
-			409,
-			"session_already_claimed",
-			"Anonymous session has already been claimed; authenticate with your full account provider or call Reset()",
-		)
+		return claimedError()
 	}
 	if c.generation != startGen {
 		return nil
@@ -408,11 +420,7 @@ func (c *AnonSessionClient) EnsureSession(ctx context.Context) (ActiveAnonSessio
 	c.mu.Lock()
 	if c.claimed {
 		c.mu.Unlock()
-		return ActiveAnonSession{}, NewError(
-			409,
-			"session_already_claimed",
-			"Anonymous session has already been claimed; authenticate with your full account provider or call Reset()",
-		)
+		return ActiveAnonSession{}, claimedError()
 	}
 	nowSec := time.Now().Unix()
 	if !ShouldRefreshAccessToken(c.accessToken != "" && c.principalID != "", c.expiresAt, nowSec, c.refreshLeewaySec) {
@@ -456,11 +464,19 @@ func (c *AnonSessionClient) EnsureSession(ctx context.Context) (ActiveAnonSessio
 
 func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64) (ActiveAnonSession, error) {
 	var storedRefresh string
-	if c.transport == TransportBearer {
-		c.mu.Lock()
-		storedRefresh, _ = c.storage.GetItem(c.storageKey)
+	c.mu.Lock()
+	if c.claimed {
 		c.mu.Unlock()
+		return ActiveAnonSession{}, claimedError()
 	}
+	if c.generation != startGen {
+		c.mu.Unlock()
+		return ActiveAnonSession{}, staleGenerationError()
+	}
+	if c.transport == TransportBearer {
+		storedRefresh, _ = c.storage.GetItem(c.storageKey)
+	}
+	c.mu.Unlock()
 
 	if c.transport == TransportCookie || storedRefresh != "" {
 		refreshed, err := c.refreshForGeneration(ctx, startGen)
@@ -487,16 +503,23 @@ func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64)
 		}
 		c.mu.Unlock()
 		if claimed {
-			return ActiveAnonSession{}, NewError(
-				409,
-				"session_already_claimed",
-				"Anonymous session has already been claimed; authenticate with your full account provider or call Reset()",
-			)
+			return ActiveAnonSession{}, claimedError()
 		}
 		if !genMatches {
-			return ActiveAnonSession{}, err
+			return ActiveAnonSession{}, staleGenerationError()
 		}
 	}
+
+	c.mu.Lock()
+	if c.claimed {
+		c.mu.Unlock()
+		return ActiveAnonSession{}, claimedError()
+	}
+	if c.generation != startGen {
+		c.mu.Unlock()
+		return ActiveAnonSession{}, staleGenerationError()
+	}
+	c.mu.Unlock()
 
 	minted, refreshCookie, hasRefreshCookie, err := c.mintFreshSession(ctx)
 	if err != nil {
@@ -538,28 +561,49 @@ func (c *AnonSessionClient) Refresh(ctx context.Context) (*RefreshSessionRespons
 	c.mu.Lock()
 	if c.claimed {
 		c.mu.Unlock()
-		return nil, NewError(
-			409,
-			"session_already_claimed",
-			"Anonymous session has already been claimed; authenticate with your full account provider or call Reset()",
-		)
+		return nil, claimedError()
 	}
 	startGen := c.generation
-	c.mu.Unlock()
-
-	return c.refreshForGeneration(ctx, startGen)
-}
-
-func (c *AnonSessionClient) refreshForGeneration(ctx context.Context, startGen uint64) (*RefreshSessionResponse, error) {
-	body := map[string]any{"transport": c.transport}
-	c.mu.Lock()
+	var rt string
 	if c.transport == TransportBearer {
-		if rt, ok := c.storage.GetItem(c.storageKey); ok && rt != "" {
-			body["refresh_token"] = rt
-		}
+		rt, _ = c.storage.GetItem(c.storageKey)
 	}
 	extraHeaders := c.cookieHeadersLocked()
 	c.mu.Unlock()
+
+	return c.refreshWithSnapshot(ctx, startGen, rt, extraHeaders)
+}
+
+func (c *AnonSessionClient) refreshForGeneration(ctx context.Context, startGen uint64) (*RefreshSessionResponse, error) {
+	c.mu.Lock()
+	if c.claimed {
+		c.mu.Unlock()
+		return nil, claimedError()
+	}
+	if c.generation != startGen {
+		c.mu.Unlock()
+		return nil, staleGenerationError()
+	}
+	var rt string
+	if c.transport == TransportBearer {
+		rt, _ = c.storage.GetItem(c.storageKey)
+	}
+	extraHeaders := c.cookieHeadersLocked()
+	c.mu.Unlock()
+
+	return c.refreshWithSnapshot(ctx, startGen, rt, extraHeaders)
+}
+
+func (c *AnonSessionClient) refreshWithSnapshot(
+	ctx context.Context,
+	startGen uint64,
+	refreshToken string,
+	extraHeaders http.Header,
+) (*RefreshSessionResponse, error) {
+	body := map[string]any{"transport": c.transport}
+	if c.transport == TransportBearer && refreshToken != "" {
+		body["refresh_token"] = refreshToken
+	}
 
 	var out RefreshSessionResponse
 	headers, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/refresh", body, &out, extraHeaders)
@@ -596,11 +640,7 @@ func (c *AnonSessionClient) Revoke(ctx context.Context) error {
 		}
 	}
 	extraHeaders := c.cookieHeadersLocked()
-	c.mu.Unlock()
 
-	_, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/revoke", body, nil, extraHeaders)
-
-	c.mu.Lock()
 	c.generation++
 	c.handoffGenerations = make(map[string]uint64)
 	c.principalID = ""
@@ -612,6 +652,8 @@ func (c *AnonSessionClient) Revoke(ctx context.Context) error {
 		c.storage.RemoveItem(c.storageKey)
 	}
 	c.mu.Unlock()
+
+	_, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions/revoke", body, nil, extraHeaders)
 	return err
 }
 

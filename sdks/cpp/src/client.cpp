@@ -62,6 +62,13 @@ AnonSessionError already_claimed_error() {
       "Anonymous session has already been claimed; authenticate with your full account provider or call reset()");
 }
 
+AnonSessionError stale_operation_error() {
+  return AnonSessionError(
+      409,
+      "stale_session_operation",
+      "Session state changed before this operation could complete");
+}
+
 }  // namespace
 
 std::optional<std::string> MemoryStorage::get_item(const std::string& key) {
@@ -366,20 +373,43 @@ ActiveAnonSession AnonSessionClient::ensure_session() {
   return acquired;
 }
 
-ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
-  std::optional<std::string> stored_refresh;
-  std::optional<std::string> cookie_token;
+AnonSessionClient::GenerationCredentials AnonSessionClient::snapshot_credentials_for_generation(
+    std::uint64_t start_gen) {
+  GenerationCredentials creds;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (transport_ == SessionTransport::Bearer) {
-      stored_refresh = storage_->get_item(storage_key_);
-    } else {
-      cookie_token = cookie_refresh_token_;
+    if (claimed_) {
+      throw already_claimed_error();
+    }
+    if (generation_ != start_gen) {
+      throw stale_operation_error();
+    }
+    if (transport_ == SessionTransport::Cookie) {
+      creds.cookie_token = cookie_refresh_token_;
+      return creds;
     }
   }
 
+  creds.refresh_token = storage_->get_item(storage_key_);
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (claimed_) {
+      throw already_claimed_error();
+    }
+    if (generation_ != start_gen) {
+      throw stale_operation_error();
+    }
+  }
+  return creds;
+}
+
+ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
+  auto creds = snapshot_credentials_for_generation(start_gen);
+  std::optional<std::string> cookie_token = std::move(creds.cookie_token);
+
   if (transport_ == SessionTransport::Cookie ||
-      (stored_refresh.has_value() && !stored_refresh->empty())) {
+      (creds.refresh_token.has_value() && !creds.refresh_token->empty())) {
     try {
       const auto refreshed = refresh_for_generation(start_gen);
       return ActiveAnonSession{
@@ -398,7 +428,7 @@ ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
           throw already_claimed_error();
         }
         if (generation_ != start_gen) {
-          throw;
+          throw stale_operation_error();
         }
         if (transport_ == SessionTransport::Bearer) {
           storage_->remove_item(storage_key_);
@@ -407,6 +437,16 @@ ActiveAnonSession AnonSessionClient::acquire_session(std::uint64_t start_gen) {
         }
       }
       cookie_token.reset();
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (claimed_) {
+      throw already_claimed_error();
+    }
+    if (generation_ != start_gen) {
+      throw stale_operation_error();
     }
   }
 
@@ -442,25 +482,16 @@ RefreshSessionResponse AnonSessionClient::refresh() {
 }
 
 RefreshSessionResponse AnonSessionClient::refresh_for_generation(std::uint64_t start_gen) {
-  std::optional<std::string> stored_refresh;
-  std::optional<std::string> cookie_token;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (transport_ == SessionTransport::Bearer) {
-      stored_refresh = storage_->get_item(storage_key_);
-    } else {
-      cookie_token = cookie_refresh_token_;
-    }
-  }
+  const auto creds = snapshot_credentials_for_generation(start_gen);
 
   JsonValue body = {{"transport", to_string(transport_)}};
-  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
-      !stored_refresh->empty()) {
-    body["refresh_token"] = *stored_refresh;
+  if (transport_ == SessionTransport::Bearer && creds.refresh_token.has_value() &&
+      !creds.refresh_token->empty()) {
+    body["refresh_token"] = *creds.refresh_token;
   }
 
-  auto res =
-      http_.request_json("POST", "/v1/sessions/refresh", body, build_cookie_headers(cookie_token));
+  auto res = http_.request_json(
+      "POST", "/v1/sessions/refresh", body, build_cookie_headers(creds.cookie_token));
   auto out = parse_refresh_session_response(res.data);
   SetCookieUpdate cookie_update =
       transport_ == SessionTransport::Cookie ? std::move(res.refresh_cookie) : SetCookieUpdate{};
@@ -484,24 +515,6 @@ void AnonSessionClient::revoke() {
     } else {
       cookie_token = cookie_refresh_token_;
     }
-  }
-
-  JsonValue body = JsonValue::object();
-  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
-      !stored_refresh->empty()) {
-    body["refresh_token"] = *stored_refresh;
-  }
-
-  std::exception_ptr req_err;
-  try {
-    (void)http_.request_empty(
-        "POST", "/v1/sessions/revoke", body, build_cookie_headers(cookie_token));
-  } catch (...) {
-    req_err = std::current_exception();
-  }
-
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
     ++generation_;
     handoff_generations_.clear();
     inflight_.reset();
@@ -514,9 +527,14 @@ void AnonSessionClient::revoke() {
     }
   }
 
-  if (req_err) {
-    std::rethrow_exception(req_err);
+  JsonValue body = JsonValue::object();
+  if (transport_ == SessionTransport::Bearer && stored_refresh.has_value() &&
+      !stored_refresh->empty()) {
+    body["refresh_token"] = *stored_refresh;
   }
+
+  (void)http_.request_empty(
+      "POST", "/v1/sessions/revoke", body, build_cookie_headers(cookie_token));
 }
 
 RedirectClaimStarted AnonSessionClient::start_redirect_upgrade() {

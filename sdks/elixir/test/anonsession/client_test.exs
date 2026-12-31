@@ -737,4 +737,187 @@ defmodule AnonSession.ClientTest do
     refute Client.claimed?(client)
     assert Client.principal_id(client) == "prn_2"
   end
+
+  test "delayed revoke does not clear a newer session hydrated or minted while revoke is in flight" do
+    {:ok, storage_agent} = Agent.start_link(fn -> nil end)
+
+    storage = %{
+      get: fn -> Agent.get(storage_agent, & &1) end,
+      put: fn tok -> Agent.update(storage_agent, fn _ -> tok end) end,
+      delete: fn -> Agent.update(storage_agent, fn _ -> nil end) end
+    }
+
+    parent = self()
+    {:ok, revoked_tokens} = Agent.start_link(fn -> [] end)
+
+    http_client = fn %{url: url, body: raw_body} ->
+      path = URI.parse(url).path
+      body = if is_binary(raw_body) and raw_body != "", do: Jason.decode!(raw_body), else: %{}
+      now = System.system_time(:second)
+
+      case path do
+        "/v1/sessions/revoke" ->
+          Agent.update(revoked_tokens, fn toks -> [body["refresh_token"] | toks] end)
+          send(parent, {:revoke_entered, self()})
+
+          receive do
+            :release_revoke -> :ok
+          after
+            5_000 -> :ok
+          end
+
+          {:ok, %{status: 200, headers: [], body: ""}}
+
+        "/v1/sessions" ->
+          resp_body =
+            Jason.encode!(%{
+              "principal_id" => "prn_minted_during_revoke",
+              "access_token" => "jwt_minted_during_revoke",
+              "refresh_token" => "asr_minted_during_revoke",
+              "expires_at" => now + 600
+            })
+
+          {:ok, %{status: 200, headers: [], body: resp_body}}
+      end
+    end
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      storage: storage,
+      http_client: http_client
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :delayed_revoke_client, start: {Client, :start_link, [opts]}})
+
+    now = System.system_time(:second)
+
+    # 1. Newer session hydrated while revoke HTTP call is in flight survives revoke completion
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_old",
+        access_token: "jwt_old",
+        refresh_token: "asr_old",
+        expires_at: now + 600
+      })
+
+    revoke_task = Task.async(fn -> Client.revoke(client) end)
+    assert_receive {:revoke_entered, revoke_pid}, 1_000
+
+    # Local state is already cleared before the HTTP call finishes
+    assert Client.principal_id(client) == nil
+    assert storage.get.() == nil
+
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_newer",
+        access_token: "jwt_newer",
+        refresh_token: "asr_newer",
+        expires_at: now + 600
+      })
+
+    send(revoke_pid, :release_revoke)
+    assert :ok = Task.await(revoke_task, 5_000)
+
+    assert Client.principal_id(client) == "prn_newer"
+    assert storage.get.() == "asr_newer"
+    assert {:ok, %SessionResult{principal_id: "prn_newer"}} = Client.ensure_session(client)
+
+    # 2. Newer session minted via ensure_session while revoke is in flight survives completion
+    revoke_task2 = Task.async(fn -> Client.revoke(client) end)
+    assert_receive {:revoke_entered, revoke_pid2}, 1_000
+
+    assert {:ok, %SessionResult{principal_id: "prn_minted_during_revoke"}} =
+             Client.ensure_session(client)
+
+    send(revoke_pid2, :release_revoke)
+    assert :ok = Task.await(revoke_task2, 5_000)
+
+    assert Client.principal_id(client) == "prn_minted_during_revoke"
+    assert storage.get.() == "asr_minted_during_revoke"
+    assert Enum.reverse(Agent.get(revoked_tokens, & &1)) == ["asr_old", "asr_newer"]
+  end
+
+  test "stale ensure_session whose generation changes before refresh does not burn new refresh token" do
+    parent = self()
+    {:ok, storage_state} = Agent.start_link(fn -> %{token: nil, reads: 0, gate_on_read: nil} end)
+    {:ok, http_calls} = Agent.start_link(fn -> [] end)
+
+    storage = %{
+      get: fn ->
+        should_gate =
+          Agent.get_and_update(storage_state, fn st ->
+            next_reads = st.reads + 1
+            gate? = st.gate_on_read == next_reads
+            {gate?, %{st | reads: next_reads}}
+          end)
+
+        if should_gate do
+          send(parent, {:storage_get_entered, self()})
+
+          receive do
+            :release_get -> :ok
+          after
+            5_000 -> :ok
+          end
+        end
+
+        Agent.get(storage_state, & &1.token)
+      end,
+      put: fn tok -> Agent.update(storage_state, &%{&1 | token: tok}) end,
+      delete: fn -> Agent.update(storage_state, &%{&1 | token: nil}) end
+    }
+
+    http_client = fn %{url: url, body: raw_body} ->
+      path = URI.parse(url).path
+      Agent.update(http_calls, fn calls -> [{path, raw_body} | calls] end)
+      {:ok, %{status: 500, headers: [], body: "{}"}}
+    end
+
+    opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      storage: storage,
+      http_client: http_client
+    ]
+
+    {:ok, client} =
+      start_supervised(%{id: :stale_refresh_client, start: {Client, :start_link, [opts]}})
+
+    now = System.system_time(:second)
+
+    # Gate on read #2 (inside refresh_for_generation after acquire_session decided to refresh)
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_old",
+        access_token: "jwt_old_expired",
+        refresh_token: "asr_old",
+        expires_at: now - 10
+      })
+
+    Agent.update(storage_state, fn st -> %{st | reads: 0, gate_on_read: 2} end)
+
+    stale_task = Task.async(fn -> Client.ensure_session(client) end)
+    assert_receive {:storage_get_entered, worker_pid}, 1_000
+
+    # Hydrate a newer session while stale ensure_session is about to read credentials for refresh
+    :ok =
+      Client.hydrate(client, %{
+        principal_id: "prn_new",
+        access_token: "jwt_new",
+        refresh_token: "asr_new",
+        expires_at: now + 600
+      })
+
+    send(worker_pid, :release_get)
+
+    assert {:error, %Error{status: 409, code: "stale_session_operation"}} =
+             Task.await(stale_task, 5_000)
+
+    # Neither /v1/sessions/refresh nor /v1/sessions was called with the new session's credentials
+    assert Agent.get(http_calls, & &1) == []
+    assert Client.principal_id(client) == "prn_new"
+    assert Agent.get(storage_state, & &1.token) == "asr_new"
+  end
 end

@@ -520,10 +520,42 @@ final class AnonSessionClient {
     return flight;
   }
 
+  static const AnonSessionException _claimedException = AnonSessionException(
+    409,
+    'session_already_claimed',
+    'Anonymous session has already been claimed; authenticate with your '
+        'full account provider or call reset()',
+  );
+
+  static const AnonSessionException _staleOperationException =
+      AnonSessionException(
+    409,
+    'stale_session_operation',
+    'Session state changed while operation was in progress',
+  );
+
+  void _ensureCurrentGeneration(int startGen) {
+    if (_claimed) {
+      throw _claimedException;
+    }
+    if (_generation != startGen) {
+      throw _staleOperationException;
+    }
+  }
+
   Future<ActiveAnonSession> _acquireSession(int startGen) async {
-    final storedRefresh = transport == SessionTransport.bearer
-        ? await _withStorageLock(() => _storage.getItem(storageKey))
-        : null;
+    final String? storedRefresh;
+    if (transport == SessionTransport.bearer) {
+      storedRefresh = await _withStorageLock(() async {
+        _ensureCurrentGeneration(startGen);
+        final token = await _storage.getItem(storageKey);
+        _ensureCurrentGeneration(startGen);
+        return token;
+      });
+    } else {
+      _ensureCurrentGeneration(startGen);
+      storedRefresh = null;
+    }
 
     if (transport == SessionTransport.cookie ||
         (storedRefresh != null && storedRefresh.isNotEmpty)) {
@@ -542,12 +574,7 @@ final class AnonSessionClient {
           rethrow;
         }
         if (_claimed) {
-          throw const AnonSessionException(
-            409,
-            'session_already_claimed',
-            'Anonymous session has already been claimed; authenticate with '
-                'your full account provider or call reset()',
-          );
+          throw _claimedException;
         }
         if (_generation != startGen) {
           rethrow;
@@ -565,6 +592,7 @@ final class AnonSessionClient {
       }
     }
 
+    _ensureCurrentGeneration(startGen);
     final minted = await _mintFreshSession();
     await _commitIfCurrent(
       startGen,
@@ -590,32 +618,30 @@ final class AnonSessionClient {
   /// Rotates the opaque refresh token and updates the cached Bearer JWT.
   Future<RefreshSessionResponse> refresh() {
     if (_claimed) {
-      return Future<RefreshSessionResponse>.error(
-        const AnonSessionException(
-          409,
-          'session_already_claimed',
-          'Anonymous session has already been claimed; authenticate with your '
-              'full account provider or call reset()',
-        ),
-      );
+      return Future<RefreshSessionResponse>.error(_claimedException);
     }
     return _refreshForGeneration(_generation);
   }
 
   Future<RefreshSessionResponse> _refreshForGeneration(int startGen) async {
-    final body = <String, Object?>{'transport': transport.wireValue};
-    if (transport == SessionTransport.bearer) {
-      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
-      if (rt != null && rt.isNotEmpty) {
-        body['refresh_token'] = rt;
+    final snapshot = await _withStorageLock(() async {
+      _ensureCurrentGeneration(startGen);
+      final body = <String, Object?>{'transport': transport.wireValue};
+      if (transport == SessionTransport.bearer) {
+        final rt = await _storage.getItem(storageKey);
+        _ensureCurrentGeneration(startGen);
+        if (rt != null && rt.isNotEmpty) {
+          body['refresh_token'] = rt;
+        }
       }
-    }
+      return (body: body, headers: _cookieHeaders());
+    });
 
     final res = await _http.requestJson(
       'POST',
       '/v1/sessions/refresh',
-      body: body,
-      extraHeaders: _cookieHeaders(),
+      body: snapshot.body,
+      extraHeaders: snapshot.headers,
     );
     final refreshed = RefreshSessionResponse.fromJson(res.requireObject());
     await _commitIfCurrent(
@@ -632,27 +658,10 @@ final class AnonSessionClient {
   /// Revokes the active anonymous refresh-token family on the server and
   /// clears local credentials.
   Future<void> revoke() async {
-    final body = <String, Object?>{};
-    if (transport == SessionTransport.bearer) {
-      final rt = await _withStorageLock(() => _storage.getItem(storageKey));
-      if (rt != null && rt.isNotEmpty) {
-        body['refresh_token'] = rt;
-      }
-    }
-    final revokeCookieHeaders = _cookieHeaders();
+    final snapshot = await _withStorageLock(() async {
+      final body = <String, Object?>{};
+      final revokeCookieHeaders = _cookieHeaders();
 
-    _generation++;
-    _handoffGenerations.clear();
-    _inflightSession = null;
-
-    try {
-      await _http.requestJson(
-        'POST',
-        '/v1/sessions/revoke',
-        body: body,
-        extraHeaders: revokeCookieHeaders,
-      );
-    } finally {
       _generation++;
       _handoffGenerations.clear();
       _inflightSession = null;
@@ -661,10 +670,24 @@ final class AnonSessionClient {
       _expiresAt = 0;
       _refreshCookie = null;
       _http.clearCookies();
+
       if (transport == SessionTransport.bearer) {
-        await _withStorageLock(() => _storage.removeItem(storageKey));
+        final rt = await _storage.getItem(storageKey);
+        if (rt != null && rt.isNotEmpty) {
+          body['refresh_token'] = rt;
+        }
+        await _storage.removeItem(storageKey);
       }
-    }
+
+      return (body: body, headers: revokeCookieHeaders);
+    });
+
+    await _http.requestJson(
+      'POST',
+      '/v1/sessions/revoke',
+      body: snapshot.body,
+      extraHeaders: snapshot.headers,
+    );
   }
 
   /// Starts a same-browser OAuth redirect upgrade intent bound to the current

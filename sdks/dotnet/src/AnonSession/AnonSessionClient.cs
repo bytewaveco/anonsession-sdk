@@ -520,7 +520,16 @@ public sealed class AnonSessionClient : IDisposable
             {
                 _generation++;
                 _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
+                _principalId = null;
+                _accessToken = null;
+                _expiresAt = 0;
                 _inflightSession = null;
+                _refreshCookie = null;
+            }
+
+            if (IsBearerTransport)
+            {
+                await _storage.RemoveItemAsync(_storageKey, CancellationToken.None).ConfigureAwait(false);
             }
         }
         finally
@@ -528,42 +537,13 @@ public sealed class AnonSessionClient : IDisposable
             _lifecycleLock.Release();
         }
 
-        try
-        {
-            await _http.RequestNoContentAsync(
-                    HttpMethod.Post,
-                    "/v1/sessions/revoke",
-                    body,
-                    extraHeaders: cookieHeaders,
-                    cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-        }
-        finally
-        {
-            await _lifecycleLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
-            try
-            {
-                lock (_sync)
-                {
-                    _generation++;
-                    _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
-                    _principalId = null;
-                    _accessToken = null;
-                    _expiresAt = 0;
-                    _inflightSession = null;
-                    _refreshCookie = null;
-                }
-
-                if (IsBearerTransport)
-                {
-                    await _storage.RemoveItemAsync(_storageKey, CancellationToken.None).ConfigureAwait(false);
-                }
-            }
-            finally
-            {
-                _lifecycleLock.Release();
-            }
-        }
+        await _http.RequestNoContentAsync(
+                HttpMethod.Post,
+                "/v1/sessions/revoke",
+                body,
+                extraHeaders: cookieHeaders,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -818,9 +798,19 @@ public sealed class AnonSessionClient : IDisposable
     private async Task<ActiveAnonSession> AcquireSessionAsync(ulong startGen, CancellationToken cancellationToken)
     {
         string? storedRefresh = null;
-        if (IsBearerTransport)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            storedRefresh = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+            ThrowIfStaleOrClaimed(startGen);
+
+            if (IsBearerTransport)
+            {
+                storedRefresh = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         if (!IsBearerTransport || !string.IsNullOrEmpty(storedRefresh))
@@ -875,6 +865,16 @@ public sealed class AnonSessionClient : IDisposable
             }
         }
 
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            ThrowIfStaleOrClaimed(startGen);
+        }
+        finally
+        {
+            _lifecycleLock.Release();
+        }
+
         var (minted, setCookieRefresh) = await MintFreshSessionAsync(cancellationToken).ConfigureAwait(false);
         await CommitIfCurrentAsync(
                 startGen,
@@ -902,21 +902,40 @@ public sealed class AnonSessionClient : IDisposable
         {
             ["transport"] = _transport,
         };
+        IEnumerable<KeyValuePair<string, string>>? cookieHeaders = null;
 
-        if (IsBearerTransport)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(rt))
+            lock (_sync)
             {
-                body["refresh_token"] = rt;
+                ThrowIfStaleOrClaimedLocked(startGen);
+
+                if (!IsBearerTransport && !string.IsNullOrEmpty(_refreshCookie))
+                {
+                    cookieHeaders = [new KeyValuePair<string, string>("Cookie", $"as_refresh={_refreshCookie}")];
+                }
             }
+
+            if (IsBearerTransport)
+            {
+                var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(rt))
+                {
+                    body["refresh_token"] = rt;
+                }
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         var result = await _http.RequestAsync<RefreshSessionResponse>(
                 HttpMethod.Post,
                 "/v1/sessions/refresh",
                 body,
-                extraHeaders: GetCookieHeaders(),
+                extraHeaders: cookieHeaders,
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
@@ -1137,12 +1156,41 @@ public sealed class AnonSessionClient : IDisposable
         return (secret, challengeHex);
     }
 
+    private void ThrowIfStaleOrClaimedLocked(ulong startGen)
+    {
+        if (_claimed)
+        {
+            throw CreateClaimedException();
+        }
+
+        if (_generation != startGen)
+        {
+            throw CreateStaleOperationException();
+        }
+    }
+
+    private void ThrowIfStaleOrClaimed(ulong startGen)
+    {
+        lock (_sync)
+        {
+            ThrowIfStaleOrClaimedLocked(startGen);
+        }
+    }
+
     private static AnonSessionException CreateClaimedException()
     {
         return new AnonSessionException(
             409,
             "session_already_claimed",
             "Anonymous session has already been claimed; authenticate with your full account provider or call ResetAsync()");
+    }
+
+    private static AnonSessionException CreateStaleOperationException()
+    {
+        return new AnonSessionException(
+            409,
+            "stale_session_operation",
+            "Anonymous session state changed while this operation was in progress");
     }
 
     /// <summary>

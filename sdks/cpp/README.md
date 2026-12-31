@@ -31,11 +31,18 @@ Manifests are provided in [vcpkg.json](vcpkg.json) and [conanfile.py](conanfile.
 
 ```cpp
 #include <anonsession/anonsession.hpp>
+#include <cstdlib>
+#include <string>
+
+auto env_or_empty = [](const char* name) -> std::string {
+  const char* value = std::getenv(name);
+  return value ? value : "";
+};
 
 anonsession::AnonSessionServer server({
-    .project_id = std::getenv("ANONSESSION_PROJECT_ID"),
-    .secret_key = std::getenv("ANONSESSION_SECRET_KEY"),
-    .webhook_secret = std::getenv("ANONSESSION_WEBHOOK_SECRET"),
+    .project_id = env_or_empty("ANONSESSION_PROJECT_ID"),
+    .secret_key = env_or_empty("ANONSESSION_SECRET_KEY"),
+    .webhook_secret = env_or_empty("ANONSESSION_WEBHOOK_SECRET"),
 });
 
 // 1. Standalone anonymous verification (zero network hops after JWKS cache fill)
@@ -75,10 +82,13 @@ if (claim.outcome == anonsession::ClaimOutcomeKind::Merged && claim.merged_from_
 
 ```cpp
 #include <anonsession/anonsession.hpp>
+#include <cstdlib>
 #include <iostream>
+#include <string>
 
+const char* pk = std::getenv("ANONSESSION_PK");
 anonsession::AnonSessionClient client({
-    .publishable_key = std::getenv("ANONSESSION_PK"),
+    .publishable_key = pk ? pk : "",
 });
 
 auto session = client.ensure_session();

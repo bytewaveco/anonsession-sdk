@@ -11,6 +11,7 @@ import (
 	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -956,4 +957,243 @@ func TestClientColdHydrateInitialHydrateRevokeDetachStorageRaceAndPrincipalChang
 	if cHandoff.PrincipalID() != refChanged.PrincipalID {
 		t.Fatalf("expected principal %q to remain intact, got %q", refChanged.PrincipalID, cHandoff.PrincipalID())
 	}
+}
+
+func TestClientDelayedRevokePreservesNewerSessionAndStaleEnsureSkipsRefresh(t *testing.T) {
+	var mu sync.Mutex
+	var mintSeq int
+	var blockRevoke bool
+	revokeEntered := make(chan struct{}, 4)
+	revokeRelease := make(chan struct{})
+	var seenRevokedTokens []string
+	var seenRevokedCookies []string
+	var seenRefreshTokens []string
+	var seenRefreshCookies []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+
+		switch r.URL.Path {
+		case "/v1/sessions":
+			mu.Lock()
+			mintSeq++
+			n := mintSeq
+			mu.Unlock()
+			rt := fmt.Sprintf("asr_minted_%d", n)
+			http.SetCookie(w, &http.Cookie{
+				Name:     "as_refresh",
+				Value:    fmt.Sprintf("asr_cookie_%d", n),
+				Path:     "/",
+				HttpOnly: true,
+			})
+			_ = json.NewEncoder(w).Encode(anonsession.MintSessionResponse{
+				PrincipalID:  fmt.Sprintf("prn_minted_%d", n),
+				AccessToken:  fmt.Sprintf("jwt_minted_%d", n),
+				RefreshToken: &rt,
+				ExpiresAt:    time.Now().Unix() + 600,
+			})
+		case "/v1/sessions/refresh":
+			rt, _ := body["refresh_token"].(string)
+			cookieHdr := r.Header.Get("Cookie")
+			mu.Lock()
+			if rt != "" {
+				seenRefreshTokens = append(seenRefreshTokens, rt)
+			}
+			if cookieHdr != "" {
+				seenRefreshCookies = append(seenRefreshCookies, cookieHdr)
+			}
+			mu.Unlock()
+			if body["transport"] == "cookie" && cookieHdr == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "missing_refresh_token", "message": "missing cookie"},
+				})
+				return
+			}
+			outRT := "asr_ref_out"
+			_ = json.NewEncoder(w).Encode(anonsession.RefreshSessionResponse{
+				PrincipalID:  "prn_refreshed",
+				AccessToken:  "jwt_ref_" + cookieHdr,
+				RefreshToken: &outRT,
+				ExpiresAt:    time.Now().Unix() + 600,
+			})
+		case "/v1/sessions/revoke":
+			rt, _ := body["refresh_token"].(string)
+			cookieHdr := r.Header.Get("Cookie")
+			mu.Lock()
+			seenRevokedTokens = append(seenRevokedTokens, rt)
+			seenRevokedCookies = append(seenRevokedCookies, cookieHdr)
+			shouldBlock := blockRevoke
+			rel := revokeRelease
+			mu.Unlock()
+			if shouldBlock {
+				revokeEntered <- struct{}{}
+				<-rel
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	// 1a. Delayed Revoke (bearer) must NOT wipe a newer session hydrated while /v1/sessions/revoke is in flight
+	stBearer := anonsession.NewMemoryStorage()
+	cBearer := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+		Storage:        stBearer,
+	})
+	cBearer.Hydrate("prn_old", "jwt_old", "asr_old", time.Now().Unix()+600)
+
+	mu.Lock()
+	blockRevoke = true
+	revokeRelease = make(chan struct{})
+	mu.Unlock()
+
+	revokeErrCh := make(chan error, 1)
+	go func() {
+		revokeErrCh <- cBearer.Revoke(context.Background())
+	}()
+	<-revokeEntered
+
+	// Hydrate newer session while revoke HTTP call is still blocked in flight
+	cBearer.Hydrate("prn_hydrated_newer", "jwt_hydrated_newer", "asr_hydrated_newer", time.Now().Unix()+600)
+	close(revokeRelease)
+	if err := <-revokeErrCh; err != nil {
+		t.Fatalf("delayed bearer Revoke failed: %v", err)
+	}
+	if cBearer.PrincipalID() != "prn_hydrated_newer" {
+		t.Fatalf("delayed Revoke wiped hydrated principal: got %q", cBearer.PrincipalID())
+	}
+	if rt, _ := stBearer.GetItem("anonsession.refresh_token"); rt != "asr_hydrated_newer" {
+		t.Fatalf("delayed Revoke wiped hydrated refresh token: got %q", rt)
+	}
+	sess, err := cBearer.EnsureSession(context.Background())
+	if err != nil || sess.AccessToken != "jwt_hydrated_newer" {
+		t.Fatalf("expected hydrated session to remain active, got %+v err=%v", sess, err)
+	}
+
+	// 1b. Delayed Revoke (bearer) must NOT wipe a newer session minted while /v1/sessions/revoke is in flight
+	mu.Lock()
+	revokeRelease = make(chan struct{})
+	mu.Unlock()
+
+	go func() {
+		revokeErrCh <- cBearer.Revoke(context.Background())
+	}()
+	<-revokeEntered
+
+	mintedNewer, err := cBearer.EnsureSession(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureSession during in-flight Revoke failed: %v", err)
+	}
+	close(revokeRelease)
+	if err := <-revokeErrCh; err != nil {
+		t.Fatalf("second delayed bearer Revoke failed: %v", err)
+	}
+	if cBearer.PrincipalID() != mintedNewer.PrincipalID {
+		t.Fatalf("delayed Revoke wiped newly minted principal: got %q want %q", cBearer.PrincipalID(), mintedNewer.PrincipalID)
+	}
+	if rt, _ := stBearer.GetItem("anonsession.refresh_token"); rt != "asr_minted_1" {
+		t.Fatalf("delayed Revoke wiped newly minted refresh token: got %q", rt)
+	}
+
+	// 1c. Delayed Revoke (cookie) must NOT wipe a newer cookie session minted while /v1/sessions/revoke is in flight
+	cCookie := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+		Transport:      anonsession.TransportCookie,
+	})
+	if _, err := cCookie.EnsureSession(context.Background()); err != nil {
+		t.Fatalf("initial cookie EnsureSession failed: %v", err)
+	}
+	mu.Lock()
+	revokeRelease = make(chan struct{})
+	mu.Unlock()
+
+	go func() {
+		revokeErrCh <- cCookie.Revoke(context.Background())
+	}()
+	<-revokeEntered
+
+	newerCookieSess, err := cCookie.EnsureSession(context.Background())
+	if err != nil {
+		t.Fatalf("newer cookie EnsureSession during Revoke failed: %v", err)
+	}
+	close(revokeRelease)
+	if err := <-revokeErrCh; err != nil {
+		t.Fatalf("delayed cookie Revoke failed: %v", err)
+	}
+	if cCookie.PrincipalID() != newerCookieSess.PrincipalID {
+		t.Fatalf("delayed cookie Revoke wiped newer principal: got %q want %q", cCookie.PrincipalID(), newerCookieSess.PrincipalID)
+	}
+	refCookie, err := cCookie.Refresh(context.Background())
+	if err != nil || refCookie.AccessToken != "jwt_ref_as_refresh=asr_cookie_3" {
+		t.Fatalf("delayed cookie Revoke cleared newer session cookie: ref=%+v err=%v", refCookie, err)
+	}
+
+	mu.Lock()
+	if len(seenRevokedTokens) < 2 || seenRevokedTokens[0] != "asr_old" || seenRevokedTokens[1] != "asr_hydrated_newer" {
+		t.Fatalf("unexpected revoked bearer tokens: %+v", seenRevokedTokens)
+	}
+	if len(seenRevokedCookies) < 3 || seenRevokedCookies[2] != "as_refresh=asr_cookie_2" {
+		t.Fatalf("unexpected revoked cookies: %+v", seenRevokedCookies)
+	}
+	blockRevoke = false
+	seenRefreshTokens = nil
+	mu.Unlock()
+
+	// 2. Concurrent EnsureSession racing against Hydrate must NEVER send the newly hydrated refresh token to /v1/sessions/refresh
+	stRace := anonsession.NewMemoryStorage()
+	cRace := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+		Storage:        stRace,
+	})
+	for i := 0; i < 60; i++ {
+		cRace.Hydrate(
+			fmt.Sprintf("prn_old_%d", i),
+			"jwt_expired",
+			fmt.Sprintf("asr_old_%d", i),
+			time.Now().Unix()-10,
+		)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, _ = cRace.EnsureSession(context.Background())
+		}()
+		go func(iter int) {
+			defer wg.Done()
+			<-start
+			cRace.Hydrate(
+				fmt.Sprintf("prn_new_%d", iter),
+				fmt.Sprintf("jwt_new_%d", iter),
+				fmt.Sprintf("asr_new_%d", iter),
+				time.Now().Unix()+600,
+			)
+		}(i)
+		close(start)
+		wg.Wait()
+
+		if cRace.PrincipalID() != fmt.Sprintf("prn_new_%d", i) {
+			t.Fatalf("iter %d: expected hydrated principal, got %q", i, cRace.PrincipalID())
+		}
+		if rt, _ := stRace.GetItem("anonsession.refresh_token"); rt != fmt.Sprintf("asr_new_%d", i) {
+			t.Fatalf("iter %d: expected hydrated refresh token, got %q", i, rt)
+		}
+	}
+
+	mu.Lock()
+	for _, rt := range seenRefreshTokens {
+		if strings.HasPrefix(rt, "asr_new_") {
+			mu.Unlock()
+			t.Fatalf("stale EnsureSession sent newly hydrated refresh token %q to /v1/sessions/refresh", rt)
+		}
+	}
+	mu.Unlock()
 }
