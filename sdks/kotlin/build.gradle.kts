@@ -63,6 +63,12 @@ tasks.test {
 }
 
 publishing {
+    repositories {
+        maven {
+            name = "CentralStaging"
+            url = uri(layout.buildDirectory.dir("staging-deploy"))
+        }
+    }
     publications {
         create<MavenPublication>("mavenJava") {
             from(components["java"])
