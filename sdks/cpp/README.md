@@ -31,7 +31,15 @@ target_link_libraries(my_app PRIVATE anonsession::anonsession)
 
 ### Installed package or Conan 2
 
-The SDK is not in the vcpkg or Conan Center registries. From a checkout of this directory, run `cmake --install` and use `find_package(anonsession 0.3.2 REQUIRED)`, or run `conan create .`. [vcpkg.json](vcpkg.json) lists the dependencies for building with vcpkg.
+The SDK is not in the vcpkg or Conan Center registries. To install it, run this from a checkout of this directory:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANONSESSION_BUILD_TESTS=OFF
+cmake --build build
+cmake --install build --prefix /path/to/prefix
+```
+
+Then add the prefix to `CMAKE_PREFIX_PATH` and use `find_package(anonsession 0.3.2 REQUIRED)`. For Conan 2, run `conan create . --build=missing -s compiler.cppstd=20` instead, which builds against OpenSSL 3. [vcpkg.json](vcpkg.json) lists the dependencies for building with vcpkg.
 
 ## Server Quickstart
 
