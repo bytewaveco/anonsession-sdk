@@ -1,10 +1,13 @@
 package com.anonsession
 
 import com.sun.net.httpserver.HttpServer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -27,7 +30,9 @@ import java.security.Signature
 import java.security.interfaces.ECPublicKey
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.ECGenParameterSpec
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -434,6 +439,96 @@ class JwksVerifierTest {
             assertTrue(customCalled)
             assertEquals("prn_01950000", claims.sub)
         } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `cancelling first caller during key rotation or refreshKeys does not cancel waiting callers or poison backoff`() = runBlocking {
+        val (kp1, jwk1) = generateEs256("k1")
+        val (kp2, jwk2) = generateEs256("k2")
+
+        val fetchCount = AtomicInteger(0)
+        val rotationEntered = CompletableDeferred<Unit>()
+        val rotationRelease = CountDownLatch(1)
+        val explicitEntered = CompletableDeferred<Unit>()
+        val explicitRelease = CountDownLatch(1)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/jwks.json") { ex ->
+            val n = fetchCount.incrementAndGet()
+            val keys = when (n) {
+                1 -> listOf(jwk1)
+                2 -> {
+                    rotationEntered.complete(Unit)
+                    rotationRelease.await(5, TimeUnit.SECONDS)
+                    listOf(jwk1, jwk2)
+                }
+                else -> {
+                    explicitEntered.complete(Unit)
+                    explicitRelease.await(5, TimeUnit.SECONDS)
+                    listOf(jwk1, jwk2)
+                }
+            }
+            val body = AnonJson.encodeToString(JwksDocument.serializer(), JwksDocument(keys)).toByteArray()
+            ex.sendResponseHeaders(200, body.size.toLong())
+            ex.responseBody.use { it.write(body) }
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val iss = "$baseUrl/v1/projects/prj_cancel"
+            val verifier = JwksVerifier(
+                JwksVerifierOptions(
+                    jwksUrl = "$baseUrl/jwks.json",
+                    expectedIssuer = iss,
+                    expectedAudience = "prj_cancel",
+                    kidMissCooldownMs = 30_000L,
+                    failureBackoffMs = 30_000L,
+                ),
+            )
+
+            // Prime cache with k1
+            verifier.refreshKeys()
+            assertEquals(1, fetchCount.get())
+
+            val tok2 = signJwt("ES256", "k2", kp2, anonPayload(iss, aud = "prj_cancel", sub = "prn_k2"))
+
+            // First caller triggers unknown-kid rotation fetch; second caller joins; first caller is cancelled.
+            val leader = async { verifier.verifyAnonToken(tok2) }
+            withTimeout(5_000L) { rotationEntered.await() }
+
+            val follower = async { verifier.verifyAnonToken(tok2) }
+            delay(30)
+            leader.cancelAndJoin()
+            assertTrue(leader.isCancelled)
+
+            rotationRelease.countDown()
+            val followerClaims = withTimeout(5_000L) { follower.await() }
+            assertEquals("prn_k2", followerClaims.sub)
+            assertEquals(2, fetchCount.get())
+
+            // Subsequent caller must also succeed (no failure backoff triggered).
+            assertEquals("prn_k2", verifier.verifyAnonToken(tok2).sub)
+            assertEquals(2, fetchCount.get())
+
+            // Explicit refreshKeys(): cancelling first caller must not cancel second waiting caller.
+            val refreshLeader = async { verifier.refreshKeys() }
+            withTimeout(5_000L) { explicitEntered.await() }
+
+            val refreshFollower = async { verifier.refreshKeys() }
+            delay(30)
+            refreshLeader.cancelAndJoin()
+            assertTrue(refreshLeader.isCancelled)
+
+            explicitRelease.countDown()
+            withTimeout(5_000L) { refreshFollower.await() }
+            assertEquals(3, fetchCount.get())
+        } finally {
+            rotationRelease.countDown()
+            explicitRelease.countDown()
             server.stop(0)
         }
     }

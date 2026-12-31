@@ -658,35 +658,33 @@ final class AnonSessionClient {
   /// Revokes the active anonymous refresh-token family on the server and
   /// clears local credentials.
   Future<void> revoke() async {
-    final snapshot = await _withStorageLock(() async {
-      final body = <String, Object?>{};
-      final revokeCookieHeaders = _cookieHeaders();
+    final revokeCookieHeaders = _cookieHeaders();
+    _generation++;
+    _handoffGenerations.clear();
+    _inflightSession = null;
+    _principalId = null;
+    _accessToken = null;
+    _expiresAt = 0;
+    _refreshCookie = null;
+    _http.clearCookies();
 
-      _generation++;
-      _handoffGenerations.clear();
-      _inflightSession = null;
-      _principalId = null;
-      _accessToken = null;
-      _expiresAt = 0;
-      _refreshCookie = null;
-      _http.clearCookies();
-
-      if (transport == SessionTransport.bearer) {
-        final rt = await _storage.getItem(storageKey);
-        if (rt != null && rt.isNotEmpty) {
-          body['refresh_token'] = rt;
-        }
+    final body = <String, Object?>{};
+    if (transport == SessionTransport.bearer) {
+      final rt = await _withStorageLock(() async {
+        final token = await _storage.getItem(storageKey);
         await _storage.removeItem(storageKey);
+        return token;
+      });
+      if (rt != null && rt.isNotEmpty) {
+        body['refresh_token'] = rt;
       }
-
-      return (body: body, headers: revokeCookieHeaders);
-    });
+    }
 
     await _http.requestJson(
       'POST',
       '/v1/sessions/revoke',
-      body: snapshot.body,
-      extraHeaders: snapshot.headers,
+      body: body,
+      extraHeaders: revokeCookieHeaders,
     );
   }
 

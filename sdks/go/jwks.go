@@ -319,24 +319,33 @@ func waitForFlight(ctx context.Context, flight *inflightRefresh) error {
 }
 
 func (v *JwksVerifier) runReservedRefresh(ctx context.Context, flight *inflightRefresh) error {
-	keys, err := v.fetchKeys(ctx)
-
-	v.mu.Lock()
-	if err == nil {
-		v.cachedKeys = keys
-		v.cachedAt = time.Now()
-		v.lastFailedRefresh = time.Time{}
-	} else {
-		v.lastFailedRefresh = time.Now()
+	fetchTimeout := v.client.Timeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = DefaultHTTPTimeout
 	}
-	flight.err = err
-	if v.inflight == flight {
-		v.inflight = nil
-	}
-	close(flight.done)
-	v.mu.Unlock()
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
 
-	return err
+	go func() {
+		defer cancel()
+		keys, err := v.fetchKeys(fetchCtx)
+
+		v.mu.Lock()
+		if err == nil {
+			v.cachedKeys = keys
+			v.cachedAt = time.Now()
+			v.lastFailedRefresh = time.Time{}
+		} else {
+			v.lastFailedRefresh = time.Now()
+		}
+		flight.err = err
+		if v.inflight == flight {
+			v.inflight = nil
+		}
+		close(flight.done)
+		v.mu.Unlock()
+	}()
+
+	return waitForFlight(ctx, flight)
 }
 
 func (v *JwksVerifier) inFailureBackoffLocked(now time.Time) bool {
@@ -357,6 +366,10 @@ func (v *JwksVerifier) RefreshKeys(ctx context.Context) error {
 		flight := v.inflight
 		v.mu.Unlock()
 		return waitForFlight(ctx, flight)
+	}
+	if err := ctx.Err(); err != nil {
+		v.mu.Unlock()
+		return NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", err))
 	}
 
 	flight := &inflightRefresh{done: make(chan struct{})}
@@ -421,6 +434,9 @@ func (v *JwksVerifier) getKey(ctx context.Context, kid string) (JwkKey, bool, er
 	if (!hasKeys || stale) && !inFailureBackoff {
 		if v.inflight != nil {
 			ttlFlight = v.inflight
+		} else if err := ctx.Err(); err != nil {
+			v.mu.Unlock()
+			return JwkKey{}, false, NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", err))
 		} else {
 			ttlFlight = &inflightRefresh{done: make(chan struct{})}
 			v.inflight = ttlFlight
@@ -437,6 +453,9 @@ func (v *JwksVerifier) getKey(ctx context.Context, kid string) (JwkKey, bool, er
 			err = waitForFlight(ctx, ttlFlight)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return JwkKey{}, false, err
+			}
 			v.mu.Lock()
 			stillHasKeys := len(v.cachedKeys) > 0
 			stillWithinMaxStale := !v.cachedAt.IsZero() && time.Since(v.cachedAt) <= v.maxStale
@@ -478,6 +497,11 @@ func (v *JwksVerifier) getKey(ctx context.Context, kid string) (JwkKey, bool, er
 	if !canForce {
 		v.mu.Unlock()
 		return JwkKey{}, false, nil
+	}
+
+	if err := ctx.Err(); err != nil {
+		v.mu.Unlock()
+		return JwkKey{}, false, NewError(503, "jwks_fetch_failed", fmt.Sprintf("JWKS fetch canceled: %v", err))
 	}
 
 	v.lastForcedRefresh = now

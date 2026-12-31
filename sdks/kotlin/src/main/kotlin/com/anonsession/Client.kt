@@ -2,9 +2,14 @@ package com.anonsession
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -161,6 +166,7 @@ public class AnonSessionClient(
     private val mintEndpoint: String? = options.mintEndpoint
     private val requestTimeout: Duration = options.requestTimeout
     private val secureRandom = SecureRandom()
+    private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val mutex = Mutex()
 
@@ -468,6 +474,7 @@ public class AnonSessionClient(
             } else if (inflightSession != null) {
                 existingFlight = inflightSession
             } else {
+                coroutineContext.ensureActive()
                 val created = CompletableDeferred<ActiveAnonSession>()
                 inflightSession = created
                 ownedFlight = created
@@ -479,28 +486,30 @@ public class AnonSessionClient(
         if (existingFlight != null) return existingFlight!!.await()
 
         val flight = ownedFlight!!
-        return try {
-            val session = acquireSession(startGen)
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    if (inflightSession === flight) {
-                        inflightSession = null
+        sharedScope.launch {
+            try {
+                val session = acquireSession(startGen)
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        if (inflightSession === flight) {
+                            inflightSession = null
+                        }
                     }
                 }
-            }
-            flight.complete(session)
-            session
-        } catch (e: Throwable) {
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    if (inflightSession === flight) {
-                        inflightSession = null
+                flight.complete(session)
+            } catch (e: Throwable) {
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        if (inflightSession === flight) {
+                            inflightSession = null
+                        }
                     }
                 }
+                flight.completeExceptionally(e)
             }
-            flight.completeExceptionally(e)
-            throw e
         }
+
+        return flight.await()
     }
 
     private suspend fun acquireSession(startGen: Long): ActiveAnonSession {

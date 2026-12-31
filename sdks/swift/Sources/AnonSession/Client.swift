@@ -649,27 +649,27 @@ public actor AnonSessionClient {
     /// Local state, in-flight acquisition, handoff bindings, cookie state, and bearer storage are always
     /// cleared even if the network revocation call throws.
     public func revoke() async throws {
-        let (body, revokeCookieHeaders): (JSONObject, [String: String]) = await withStorageLock {
-            var body: JSONObject = [:]
-            let headers = cookieHeaders()
+        let revokeCookieHeaders = cookieHeaders()
 
-            generation &+= 1
-            handoffGenerations.removeAll()
-            principalId = nil
-            accessToken = nil
-            expiresAt = 0
-            inflightSession = nil
-            inflightSessionSeq &+= 1
-            refreshCookie = nil
+        generation &+= 1
+        handoffGenerations.removeAll()
+        inflightSession = nil
+        inflightSessionSeq &+= 1
+        principalId = nil
+        accessToken = nil
+        expiresAt = 0
+        refreshCookie = nil
 
-            if transport == .bearer {
-                if let rt = await storage.getItem(storageKey), !rt.isEmpty {
-                    body["refresh_token"] = .string(rt)
-                }
+        var body: JSONObject = [:]
+        if transport == .bearer {
+            let rt: String? = await withStorageLock {
+                let token = await storage.getItem(storageKey)
                 await storage.removeItem(storageKey)
+                return token
             }
-
-            return (body, headers)
+            if let rt = rt, !rt.isEmpty {
+                body["refresh_token"] = .string(rt)
+            }
         }
 
         try await http.sendRaw(

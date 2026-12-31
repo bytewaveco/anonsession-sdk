@@ -1012,6 +1012,134 @@ public sealed class ClientTests
         Assert.Equal("asr_new_2", await storage.GetItemAsync("anonsession.refresh_token"));
     }
 
+    [Fact]
+    public async Task StartHandoffAndRedirectUpgradeSerializeWithSlowHydrate()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var handoffTokens = new List<string?>();
+        var redirectTokens = new List<string?>();
+        var pauseNextHandoff = false;
+        var handoffInFlight = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseHandoff = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/claims/handoff")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var rt = doc.RootElement.TryGetProperty("refresh_token", out var prop) ? prop.GetString() : null;
+                handoffTokens.Add(rt);
+
+                if (pauseNextHandoff)
+                {
+                    pauseNextHandoff = false;
+                    handoffInFlight.TrySetResult();
+                    await releaseHandoff.Task.WaitAsync(ct);
+                }
+
+                return TestCrypto.JsonResponse(new HandoffClaimStarted
+                {
+                    HandoffId = rt == "asr_a" ? "clm_for_a" : "clm_for_b",
+                    ClaimCode = rt == "asr_a" ? "AAAA-1111" : "BBBB-2222",
+                    ExpiresAt = now.AddMinutes(10).ToUnixTimeSeconds(),
+                });
+            }
+
+            if (path == "/v1/claims/redirect")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var rt = doc.RootElement.TryGetProperty("refresh_token", out var prop) ? prop.GetString() : null;
+                redirectTokens.Add(rt);
+
+                return TestCrypto.JsonResponse(new RedirectClaimStarted
+                {
+                    TicketId = "clm_redir_b",
+                    State = "state_b",
+                    ExpiresAt = now.AddMinutes(10).ToUnixTimeSeconds(),
+                });
+            }
+
+            if (path == "/v1/claims/handoff/poll")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                using var doc = JsonDocument.Parse(body);
+                var handoffId = doc.RootElement.GetProperty("handoff_id").GetString();
+                return TestCrypto.JsonResponse(new HandoffPollResponse
+                {
+                    Status = HandoffStatus.Redeemed,
+                    Claim = new ClaimOutcome
+                    {
+                        Outcome = ClaimOutcomeKind.Promoted,
+                        PrincipalId = handoffId == "clm_for_a" ? "prn_a_claimed" : "prn_b_claimed",
+                        Provider = "workos",
+                        ProviderUserId = "usr_1",
+                        ContextJson = "{}",
+                        ShouldWriteExternalId = true,
+                        IdempotentReplay = false,
+                    },
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var storage = new PausableSetTokenStorage();
+        using var client = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            Storage = storage,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+
+        // 1. Hydrate A, then start slow HydrateAsync(B) paused before storage overwrites "asr_a"
+        await client.HydrateAsync("prn_a", "jwt_a", "asr_a", now.AddMinutes(5).ToUnixTimeSeconds());
+        var (setStarted, releaseSet) = storage.ArmNextSetPause();
+        var hydrateBTask = client.HydrateAsync("prn_b", "jwt_b", "asr_b", now.AddMinutes(5).ToUnixTimeSeconds());
+        await setStarted.Task;
+
+        // While HydrateAsync(B) holds _lifecycleLock, both StartHandoffAsync and StartRedirectUpgradeAsync
+        // must wait instead of reading stale "asr_a" from storage under B's generation.
+        var handoffBTask = client.StartHandoffAsync();
+        var redirectBTask = client.StartRedirectUpgradeAsync();
+        Assert.False(handoffBTask.IsCompleted);
+        Assert.False(redirectBTask.IsCompleted);
+        Assert.Empty(handoffTokens);
+        Assert.Empty(redirectTokens);
+
+        releaseSet.SetResult();
+        await hydrateBTask;
+        var handoffB = await handoffBTask;
+        var redirectB = await redirectBTask;
+
+        Assert.Equal(["asr_b"], handoffTokens);
+        Assert.Equal("clm_for_b", handoffB.HandoffId);
+        Assert.Equal(["asr_b"], redirectTokens);
+        Assert.Equal("clm_redir_b", redirectB.TicketId);
+
+        // 2. StartHandoffAsync(A) that read A before HydrateAsync(B) must NOT attach A's handoff to B's generation
+        await client.HydrateAsync("prn_a", "jwt_a", "asr_a", now.AddMinutes(5).ToUnixTimeSeconds());
+        pauseNextHandoff = true;
+        var handoffATask = client.StartHandoffAsync();
+        await handoffInFlight.Task;
+
+        await client.HydrateAsync("prn_b", "jwt_b", "asr_b", now.AddMinutes(5).ToUnixTimeSeconds());
+        releaseHandoff.SetResult();
+        var handoffA = await handoffATask;
+        Assert.Equal("clm_for_a", handoffA.HandoffId);
+
+        // Redeeming A's handoff must NOT claim B or delete B's stored refresh token
+        await client.PollHandoffAsync(handoffA);
+        Assert.False(client.IsClaimed);
+        Assert.Equal("prn_b", client.PrincipalId);
+        Assert.Equal("asr_b", await storage.GetItemAsync("anonsession.refresh_token"));
+    }
+
     private sealed class PassthroughDelegatingHandler : DelegatingHandler
     {
         public PassthroughDelegatingHandler(HttpMessageHandler inner)
@@ -1078,5 +1206,39 @@ public sealed class ClientTests
 
             await _inner.RemoveItemAsync(key, cancellationToken).ConfigureAwait(false);
         }
+    }
+
+    private sealed class PausableSetTokenStorage : ITokenStorage
+    {
+        private readonly MemoryTokenStorage _inner = new();
+        private (TaskCompletionSource Started, TaskCompletionSource Release)? _pendingPause;
+
+        public (TaskCompletionSource Started, TaskCompletionSource Release) ArmNextSetPause()
+        {
+            var gate = (
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously),
+                new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            _pendingPause = gate;
+            return gate;
+        }
+
+        public ValueTask<string?> GetItemAsync(string key, CancellationToken cancellationToken = default) =>
+            _inner.GetItemAsync(key, cancellationToken);
+
+        public async ValueTask SetItemAsync(string key, string value, CancellationToken cancellationToken = default)
+        {
+            var gate = _pendingPause;
+            _pendingPause = null;
+            if (gate is not null)
+            {
+                gate.Value.Started.TrySetResult();
+                await gate.Value.Release.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            await _inner.SetItemAsync(key, value, cancellationToken).ConfigureAwait(false);
+        }
+
+        public ValueTask RemoveItemAsync(string key, CancellationToken cancellationToken = default) =>
+            _inner.RemoveItemAsync(key, cancellationToken);
     }
 }

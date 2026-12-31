@@ -2,10 +2,16 @@ package com.anonsession
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.coroutineContext
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -398,6 +404,7 @@ public class JwksVerifier(
     private val httpClient: HttpClient = validateIsolatedHttpClient(options.httpClient)
     private val requestTimeout: Duration = options.requestTimeout
     private val customVerify: CustomVerifyFn? = options.verifyAlgorithm
+    private val sharedScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val mutex = Mutex()
     private var cachedKeys: Map<String, JwkKey> = emptyMap()
@@ -423,6 +430,7 @@ public class JwksVerifier(
                 existing = inflightRefresh
                 owned = null
             } else {
+                coroutineContext.ensureActive()
                 val created = CompletableDeferred<Unit>()
                 inflightRefresh = created
                 existing = null
@@ -438,36 +446,42 @@ public class JwksVerifier(
         executeRefresh(owned!!)
     }
 
-    private suspend fun executeRefresh(flight: CompletableDeferred<Unit>) {
-        try {
-            val fetched = fetchKeys()
-            val now = monotonicMs()
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    cachedKeys = fetched
-                    cachedAtMs = now
-                    lastFailedRefreshMs = null
-                    if (inflightRefresh === flight) {
-                        inflightRefresh = null
+    private fun startRefresh(flight: CompletableDeferred<Unit>) {
+        sharedScope.launch {
+            try {
+                val fetched = fetchKeys()
+                val now = monotonicMs()
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        cachedKeys = fetched
+                        cachedAtMs = now
+                        lastFailedRefreshMs = null
+                        if (inflightRefresh === flight) {
+                            inflightRefresh = null
+                        }
                     }
                 }
-            }
-            flight.complete(Unit)
-        } catch (e: Throwable) {
-            val now = monotonicMs()
-            withContext(NonCancellable) {
-                mutex.withLock {
-                    if (e !is CancellationException) {
-                        lastFailedRefreshMs = now
-                    }
-                    if (inflightRefresh === flight) {
-                        inflightRefresh = null
+                flight.complete(Unit)
+            } catch (e: Throwable) {
+                val now = monotonicMs()
+                withContext(NonCancellable) {
+                    mutex.withLock {
+                        if (e !is CancellationException) {
+                            lastFailedRefreshMs = now
+                        }
+                        if (inflightRefresh === flight) {
+                            inflightRefresh = null
+                        }
                     }
                 }
+                flight.completeExceptionally(e)
             }
-            flight.completeExceptionally(e)
-            throw e
         }
+    }
+
+    private suspend fun executeRefresh(flight: CompletableDeferred<Unit>) {
+        startRefresh(flight)
+        flight.await()
     }
 
     private suspend fun fetchKeys(): Map<String, JwkKey> {
@@ -556,6 +570,7 @@ public class JwksVerifier(
                 if (current != null) {
                     normalExisting = current
                 } else {
+                    coroutineContext.ensureActive()
                     val created = CompletableDeferred<Unit>()
                     inflightRefresh = created
                     normalOwned = created
@@ -603,6 +618,7 @@ public class JwksVerifier(
                 val inFailureBackoff = isInFailureBackoffLocked(now)
                 val cooldownElapsed = lastForcedRefreshMs == null || (now - lastForcedRefreshMs!!) >= kidMissCooldownMs
                 if (!inFailureBackoff && cooldownElapsed) {
+                    coroutineContext.ensureActive()
                     lastForcedRefreshMs = now
                     val created = CompletableDeferred<Unit>()
                     inflightRefresh = created
@@ -640,6 +656,7 @@ public class JwksVerifier(
                     val inFailureBackoff = isInFailureBackoffLocked(now)
                     val cooldownElapsed = lastForcedRefreshMs == null || (now - lastForcedRefreshMs!!) >= kidMissCooldownMs
                     if (!inFailureBackoff && cooldownElapsed) {
+                        coroutineContext.ensureActive()
                         lastForcedRefreshMs = now
                         val created = CompletableDeferred<Unit>()
                         inflightRefresh = created

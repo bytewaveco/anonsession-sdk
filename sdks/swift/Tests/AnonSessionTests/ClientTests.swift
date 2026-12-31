@@ -1117,6 +1117,239 @@ final class ClientTests: XCTestCase {
         let storedFinal = await storage.getItem("anonsession.refresh_token")
         XCTAssertEqual(storedFinal, "asr_newer")
     }
+
+    func testRevokeQueuedBehindSlowStorageWriteInterleavedWithHydrateBearerMode() async throws {
+        let clock = TestClock(initialMs: 1_700_000_000_000)
+        let storage = GatedTokenStorage()
+        let revokedTokens = CookieLog()
+
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/sessions/revoke" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                await revokedTokens.record(path: request.url.path, cookie: body["refresh_token"]?.stringValue)
+                return AnonSessionHTTPResponse(statusCode: 200, body: Data("{}".utf8))
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let client = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                storage: storage,
+                transportLayer: transport,
+                nowSec: { clock.nowSec() }
+            )
+        )
+
+        // Hold storage lock with a slow hydrate(A) write
+        await storage.pauseNextSetItem()
+        let hydrateATask = Task {
+            await client.hydrate(
+                principalId: "prn_A",
+                accessToken: "jwt_A",
+                refreshToken: "asr_A",
+                expiresAt: 1_700_000_600
+            )
+        }
+        await storage.waitUntilSetItemEntered()
+
+        // Launch revoke() while storage lock is held; memory must clear immediately before awaiting storage
+        let revokeTask = Task { try await client.revoke() }
+        for _ in 0..<200 {
+            if await client.getPrincipalId() == nil { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let principalAfterRevokeStart = await client.getPrincipalId()
+        XCTAssertNil(principalAfterRevokeStart, "revoke() must clear actor memory before awaiting storage lock")
+
+        // Interleave hydrate(B) while storage lock is still held by hydrate(A)
+        let hydrateBTask = Task {
+            await client.hydrate(
+                principalId: "prn_B",
+                accessToken: "jwt_B",
+                refreshToken: "asr_B",
+                expiresAt: 1_700_001_600
+            )
+        }
+        for _ in 0..<200 {
+            if await client.getPrincipalId() == "prn_B" { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let principalAfterHydrateBStart = await client.getPrincipalId()
+        XCTAssertEqual(principalAfterHydrateBStart, "prn_B")
+
+        // Release slow write: FIFO lock runs hydrate(A) setItem -> revoke() get/remove -> hydrate(B) setItem
+        await storage.resumeSetItem()
+        await hydrateATask.value
+        try await revokeTask.value
+        await hydrateBTask.value
+
+        let revokedToken = await revokedTokens.lastCookie(for: "/v1/sessions/revoke")
+        XCTAssertEqual(revokedToken, "asr_A")
+        let finalPrincipal = await client.getPrincipalId()
+        XCTAssertEqual(finalPrincipal, "prn_B")
+        let finalStored = await storage.getItem("anonsession.refresh_token")
+        XCTAssertEqual(finalStored, "asr_B")
+        let cached = try await client.ensureSession()
+        XCTAssertEqual(cached.principalId, "prn_B")
+        XCTAssertEqual(cached.accessToken, "jwt_B")
+    }
+
+    func testRevokeInterleavedWithHydrateCookieMode() async throws {
+        let clock = TestClock(initialMs: 1_700_000_000_000)
+        let revokeEntered = AsyncGate()
+        let revokeGate = AsyncGate()
+        let seenCookies = CookieLog()
+
+        let transport = MockHTTPTransport { request, _ in
+            await seenCookies.record(path: request.url.path, cookie: request.headerValue("Cookie"))
+            if request.url.path == "/v1/sessions/refresh" {
+                return MockHTTPTransport.encodableResponse(
+                    setCookieHeaders: ["as_refresh=cookie_A; HttpOnly; Path=/"],
+                    value: RefreshSessionResponse(
+                        principalId: "prn_A",
+                        accessToken: "jwt_A",
+                        refreshToken: nil,
+                        expiresIn: 600,
+                        expiresAt: 1_700_000_600,
+                        alg: .es256
+                    )
+                )
+            }
+            if request.url.path == "/v1/sessions/revoke" {
+                await revokeEntered.open()
+                await revokeGate.wait()
+                return AnonSessionHTTPResponse(statusCode: 200, body: Data("{}".utf8))
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let client = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                transport: .cookie,
+                transportLayer: transport,
+                nowSec: { clock.nowSec() }
+            )
+        )
+
+        _ = try await client.refresh()
+        let initialPrincipal = await client.getPrincipalId()
+        XCTAssertEqual(initialPrincipal, "prn_A")
+
+        let revokeTask = Task { try await client.revoke() }
+        await revokeEntered.wait()
+
+        await client.hydrate(
+            principalId: "prn_B",
+            accessToken: "jwt_B",
+            refreshToken: nil,
+            expiresAt: 1_700_001_600
+        )
+
+        await revokeGate.open()
+        try await revokeTask.value
+
+        let revokedCookie = await seenCookies.lastCookie(for: "/v1/sessions/revoke")
+        XCTAssertEqual(revokedCookie, "as_refresh=cookie_A")
+        let finalPrincipal = await client.getPrincipalId()
+        XCTAssertEqual(finalPrincipal, "prn_B")
+        let active = try await client.ensureSession()
+        XCTAssertEqual(active.principalId, "prn_B")
+        XCTAssertEqual(active.accessToken, "jwt_B")
+    }
+
+    func testRevokeQueuedBehindSlowStorageWriteFollowedImmediatelyByEnsureSession() async throws {
+        let clock = TestClock(initialMs: 1_700_000_000_000)
+        let storage = GatedTokenStorage()
+        let revokedTokens = CookieLog()
+        let refreshCounter = PollCounter()
+        let mintCounter = PollCounter()
+
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/sessions/revoke" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                await revokedTokens.record(path: request.url.path, cookie: body["refresh_token"]?.stringValue)
+                return AnonSessionHTTPResponse(statusCode: 200, body: Data("{}".utf8))
+            }
+            if request.url.path == "/v1/sessions/refresh" {
+                _ = await refreshCounter.increment()
+                return MockHTTPTransport.encodableResponse(
+                    value: RefreshSessionResponse(
+                        principalId: "prn_unexpected",
+                        accessToken: "jwt_unexpected",
+                        refreshToken: "asr_unexpected",
+                        expiresIn: 600,
+                        expiresAt: 1_700_000_600,
+                        alg: .es256
+                    )
+                )
+            }
+            if request.url.path == "/v1/sessions" {
+                _ = await mintCounter.increment()
+                return MockHTTPTransport.encodableResponse(
+                    value: MintSessionResponse(
+                        principalId: "prn_fresh",
+                        accessToken: "jwt_fresh",
+                        refreshToken: "asr_fresh",
+                        expiresIn: 600,
+                        expiresAt: 1_700_001_600,
+                        alg: .es256
+                    )
+                )
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let client = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                storage: storage,
+                transportLayer: transport,
+                nowSec: { clock.nowSec() }
+            )
+        )
+
+        await storage.pauseNextSetItem()
+        let hydrateATask = Task {
+            await client.hydrate(
+                principalId: "prn_A",
+                accessToken: "jwt_A",
+                refreshToken: "asr_A",
+                expiresAt: 1_700_000_600
+            )
+        }
+        await storage.waitUntilSetItemEntered()
+
+        let revokeTask = Task { try await client.revoke() }
+        for _ in 0..<200 {
+            if await client.getPrincipalId() == nil { break }
+            try await Task.sleep(nanoseconds: 1_000_000)
+        }
+        let principalAfterRevokeStart = await client.getPrincipalId()
+        XCTAssertNil(principalAfterRevokeStart)
+
+        let ensureTask = Task { try await client.ensureSession() }
+        try await Task.sleep(nanoseconds: 10_000_000)
+
+        await storage.resumeSetItem()
+        await hydrateATask.value
+        let session = try await ensureTask.value
+        try await revokeTask.value
+
+        XCTAssertEqual(session.principalId, "prn_fresh")
+        XCTAssertEqual(session.accessToken, "jwt_fresh")
+        let revokedToken = await revokedTokens.lastCookie(for: "/v1/sessions/revoke")
+        XCTAssertEqual(revokedToken, "asr_A")
+        let refreshCalls = await refreshCounter.value()
+        XCTAssertEqual(refreshCalls, 0)
+        let mintCalls = await mintCounter.value()
+        XCTAssertEqual(mintCalls, 1)
+        let finalPrincipal = await client.getPrincipalId()
+        XCTAssertEqual(finalPrincipal, "prn_fresh")
+        let finalStored = await storage.getItem("anonsession.refresh_token")
+        XCTAssertEqual(finalStored, "asr_fresh")
+    }
 }
 
 private actor PollCounter {

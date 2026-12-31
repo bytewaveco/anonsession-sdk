@@ -411,6 +411,15 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 	return nil, "", false, err
 }
 
+func waitForSessionFlight(ctx context.Context, flight *inflightSession) (ActiveAnonSession, error) {
+	select {
+	case <-flight.done:
+		return flight.session, flight.err
+	case <-ctx.Done():
+		return ActiveAnonSession{}, NewError(499, "canceled", ctx.Err().Error())
+	}
+}
+
 // EnsureSession ensures an active anonymous session exists, coalescing concurrent calls and
 // refreshing or minting as needed.
 //
@@ -435,12 +444,11 @@ func (c *AnonSessionClient) EnsureSession(ctx context.Context) (ActiveAnonSessio
 	if c.inflight != nil {
 		flight := c.inflight
 		c.mu.Unlock()
-		select {
-		case <-flight.done:
-			return flight.session, flight.err
-		case <-ctx.Done():
-			return ActiveAnonSession{}, NewError(499, "canceled", ctx.Err().Error())
-		}
+		return waitForSessionFlight(ctx, flight)
+	}
+	if err := ctx.Err(); err != nil {
+		c.mu.Unlock()
+		return ActiveAnonSession{}, NewError(499, "canceled", err.Error())
 	}
 
 	startGen := c.generation
@@ -448,18 +456,29 @@ func (c *AnonSessionClient) EnsureSession(ctx context.Context) (ActiveAnonSessio
 	c.inflight = flight
 	c.mu.Unlock()
 
-	sess, err := c.acquireSession(ctx, startGen)
-
-	c.mu.Lock()
-	flight.session = sess
-	flight.err = err
-	if c.inflight == flight {
-		c.inflight = nil
+	acquireCtx := context.WithoutCancel(ctx)
+	var cancel context.CancelFunc
+	if c.http.RawClient().Timeout <= 0 {
+		acquireCtx, cancel = context.WithTimeout(acquireCtx, DefaultHTTPTimeout)
 	}
-	close(flight.done)
-	c.mu.Unlock()
 
-	return sess, err
+	go func() {
+		if cancel != nil {
+			defer cancel()
+		}
+		sess, err := c.acquireSession(acquireCtx, startGen)
+
+		c.mu.Lock()
+		flight.session = sess
+		flight.err = err
+		if c.inflight == flight {
+			c.inflight = nil
+		}
+		close(flight.done)
+		c.mu.Unlock()
+	}()
+
+	return waitForSessionFlight(ctx, flight)
 }
 
 func (c *AnonSessionClient) acquireSession(ctx context.Context, startGen uint64) (ActiveAnonSession, error) {

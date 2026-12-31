@@ -469,3 +469,136 @@ func TestJwksVerifierConcurrent24KidMissFailureBackoffUnknownKidAndAudArray(t *t
 		t.Fatalf("unexpected decoded aud: %+v %v", decoded, err)
 	}
 }
+
+func TestJwksVerifierLeaderCancelDoesNotPoisonFollowerOrBackoff(t *testing.T) {
+	oldKey, _ := newES256Key(t, "kid-old")
+	newKey, newSign := newES256Key(t, "kid-new")
+
+	var fetches atomic.Int32
+	var reqCanceled atomic.Bool
+	enteredRotation := make(chan struct{}, 2)
+	releaseRotation := make(chan struct{})
+	enteredExplicit := make(chan struct{}, 2)
+	releaseExplicit := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := fetches.Add(1)
+		switch n {
+		case 1:
+			_ = json.NewEncoder(w).Encode(anonsession.JwksDocument{Keys: []anonsession.JwkKey{oldKey}})
+		case 2:
+			enteredRotation <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				reqCanceled.Store(true)
+				return
+			case <-releaseRotation:
+			}
+			_ = json.NewEncoder(w).Encode(anonsession.JwksDocument{Keys: []anonsession.JwkKey{oldKey, newKey}})
+		default:
+			enteredExplicit <- struct{}{}
+			select {
+			case <-r.Context().Done():
+				reqCanceled.Store(true)
+				return
+			case <-releaseExplicit:
+			}
+			_ = json.NewEncoder(w).Encode(anonsession.JwksDocument{Keys: []anonsession.JwkKey{oldKey, newKey}})
+		}
+	}))
+	defer srv.Close()
+
+	verifier := anonsession.NewJwksVerifier(anonsession.JwksVerifierOptions{
+		JwksURL:          srv.URL,
+		ExpectedIssuer:   "https://api.anonsession.com/v1/projects/prj_1",
+		ExpectedAudience: "prj_1",
+		FailureBackoff:   30 * time.Second,
+		KidMissCooldown:  30 * time.Second,
+	})
+
+	if err := verifier.RefreshKeys(context.Background()); err != nil {
+		t.Fatalf("initial RefreshKeys failed: %v", err)
+	}
+
+	now := time.Now().Unix()
+	tokNew := makeJWT(t, map[string]any{"alg": "ES256", "kid": "kid-new"}, map[string]any{
+		"sub":  "prn_rotated",
+		"iss":  "https://api.anonsession.com/v1/projects/prj_1",
+		"aud":  "prj_1",
+		"exp":  now + 600,
+		"anon": true,
+	}, newSign)
+
+	// Leader cancels during unknown-kid rotation refetch; follower and subsequent callers must still succeed.
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	followerErr := make(chan error, 1)
+
+	go func() {
+		_, err := verifier.VerifyAnonToken(leaderCtx, tokNew)
+		leaderErr <- err
+	}()
+	<-enteredRotation
+
+	go func() {
+		claims, err := verifier.VerifyAnonToken(context.Background(), tokNew)
+		if err == nil && claims.Sub != "prn_rotated" {
+			err = errors.New("unexpected sub: " + claims.Sub)
+		}
+		followerErr <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelLeader()
+
+	select {
+	case err := <-leaderErr:
+		if err == nil {
+			t.Fatal("expected canceled leader to fail")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled leader did not return promptly")
+	}
+
+	close(releaseRotation)
+	if err := <-followerErr; err != nil {
+		t.Fatalf("live follower failed after leader canceled: %v", err)
+	}
+	if reqCanceled.Load() {
+		t.Fatal("leader cancellation aborted shared upstream JWKS fetch")
+	}
+
+	// Subsequent verification must succeed without entering failure backoff.
+	if claims, err := verifier.VerifyAnonToken(context.Background(), tokNew); err != nil || claims.Sub != "prn_rotated" {
+		t.Fatalf("subsequent verification failed (verifier poisoned into backoff): claims=%+v err=%v", claims, err)
+	}
+	if fetches.Load() != 2 {
+		t.Fatalf("expected 2 total fetches, got %d", fetches.Load())
+	}
+
+	// Explicit RefreshKeys: canceling leader must not fail waiting follower.
+	refreshLeaderCtx, cancelRefreshLeader := context.WithCancel(context.Background())
+	refreshLeaderErr := make(chan error, 1)
+	refreshFollowerErr := make(chan error, 1)
+
+	go func() {
+		refreshLeaderErr <- verifier.RefreshKeys(refreshLeaderCtx)
+	}()
+	<-enteredExplicit
+
+	go func() {
+		refreshFollowerErr <- verifier.RefreshKeys(context.Background())
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelRefreshLeader()
+
+	if err := <-refreshLeaderErr; err == nil {
+		t.Fatal("expected canceled RefreshKeys leader to return an error")
+	}
+	close(releaseExplicit)
+	if err := <-refreshFollowerErr; err != nil {
+		t.Fatalf("live RefreshKeys follower failed after leader canceled: %v", err)
+	}
+	if reqCanceled.Load() {
+		t.Fatal("RefreshKeys leader cancellation aborted shared upstream fetch")
+	}
+}

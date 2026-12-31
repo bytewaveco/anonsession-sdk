@@ -1197,3 +1197,86 @@ func TestClientDelayedRevokePreservesNewerSessionAndStaleEnsureSkipsRefresh(t *t
 	}
 	mu.Unlock()
 }
+
+func TestClientLeaderCancelDoesNotFailWaitingCaller(t *testing.T) {
+	var mintCalls atomic.Int32
+	var reqCanceled atomic.Bool
+	enteredMint := make(chan struct{}, 2)
+	releaseMint := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sessions" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		n := mintCalls.Add(1)
+		enteredMint <- struct{}{}
+		select {
+		case <-r.Context().Done():
+			reqCanceled.Store(true)
+			return
+		case <-releaseMint:
+		}
+		rt := fmt.Sprintf("asr_live_%d", n)
+		_ = json.NewEncoder(w).Encode(anonsession.MintSessionResponse{
+			PrincipalID:  fmt.Sprintf("prn_live_%d", n),
+			AccessToken:  fmt.Sprintf("jwt_live_%d", n),
+			RefreshToken: &rt,
+			ExpiresAt:    time.Now().Unix() + 900,
+		})
+	}))
+	defer srv.Close()
+
+	client := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+	})
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderErr := make(chan error, 1)
+	followerRes := make(chan struct {
+		sess anonsession.ActiveAnonSession
+		err  error
+	}, 1)
+
+	go func() {
+		_, err := client.EnsureSession(leaderCtx)
+		leaderErr <- err
+	}()
+	<-enteredMint
+
+	go func() {
+		sess, err := client.EnsureSession(context.Background())
+		followerRes <- struct {
+			sess anonsession.ActiveAnonSession
+			err  error
+		}{sess: sess, err: err}
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelLeader()
+
+	select {
+	case err := <-leaderErr:
+		var apiErr *anonsession.AnonSessionError
+		if !errors.As(err, &apiErr) || apiErr.Status != 499 || apiErr.Code != "canceled" {
+			t.Fatalf("expected 499 canceled for leader, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled leader did not return promptly")
+	}
+
+	close(releaseMint)
+	fol := <-followerRes
+	if fol.err != nil {
+		t.Fatalf("waiting follower with live context failed after leader canceled: %v", fol.err)
+	}
+	if fol.sess.PrincipalID != "prn_live_1" || fol.sess.AccessToken != "jwt_live_1" {
+		t.Fatalf("unexpected follower session: %+v", fol.sess)
+	}
+	if reqCanceled.Load() {
+		t.Fatal("leader cancellation aborted shared /v1/sessions request")
+	}
+	if mintCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 /v1/sessions call, got %d", mintCalls.Load())
+	}
+}

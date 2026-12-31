@@ -1017,6 +1017,184 @@ void main() {
       expect(client.principalId, 'prn_newer');
       expect(await storage.getItem('anonsession.refresh_token'), 'asr_newer');
     });
+
+    test(
+        'unawaited revoke followed immediately by hydrate preserves B in bearer mode',
+        () async {
+      final storage = MemorySessionStorage();
+      String? revokedToken;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/revoke') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          revokedToken = body['refresh_token'] as String?;
+          return http.Response('{}', 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      await client.hydrate(
+        principalId: 'prn_A',
+        accessToken: 'jwt_A',
+        refreshToken: 'asr_A',
+        expiresAt: 2000,
+      );
+
+      final revokeFuture = client.revoke();
+      final hydrateFuture = client.hydrate(
+        principalId: 'prn_B',
+        accessToken: 'jwt_B',
+        refreshToken: 'asr_B',
+        expiresAt: 3000,
+      );
+      await Future.wait(<Future<void>>[revokeFuture, hydrateFuture]);
+
+      expect(revokedToken, 'asr_A');
+      expect(client.principalId, 'prn_B');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_B');
+      final active = await client.ensureSession();
+      expect(active.principalId, 'prn_B');
+      expect(active.accessToken, 'jwt_B');
+    });
+
+    test(
+        'unawaited revoke followed immediately by hydrate preserves B in cookie mode',
+        () async {
+      String? revokedCookie;
+      final seenRefreshCookies = <String?>[];
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/refresh') {
+          seenRefreshCookies.add(request.headers['cookie']);
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_A',
+                accessToken: 'jwt_A',
+                refreshToken: null,
+                expiresAt: 2000,
+              ),
+            ),
+            200,
+            headers: <String, String>{
+              'set-cookie': 'as_refresh=cookie_A; HttpOnly; Path=/',
+            },
+          );
+        }
+        if (request.url.path == '/v1/sessions/revoke') {
+          revokedCookie = request.headers['cookie'];
+          return http.Response('{}', 200);
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        transport: SessionTransport.cookie,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      await client.refresh();
+      expect(client.principalId, 'prn_A');
+
+      final revokeFuture = client.revoke();
+      final hydrateFuture = client.hydrate(
+        principalId: 'prn_B',
+        accessToken: 'jwt_B',
+        expiresAt: 3000,
+      );
+      await Future.wait(<Future<void>>[revokeFuture, hydrateFuture]);
+
+      expect(revokedCookie, 'as_refresh=cookie_A');
+      expect(client.principalId, 'prn_B');
+      final active = await client.ensureSession();
+      expect(active.principalId, 'prn_B');
+      expect(active.accessToken, 'jwt_B');
+    });
+
+    test(
+        'unawaited revoke followed immediately by ensureSession does not return revoked token',
+        () async {
+      final storage = MemorySessionStorage();
+      String? revokedToken;
+      var refreshCalls = 0;
+      var mintCalls = 0;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions/revoke') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          revokedToken = body['refresh_token'] as String?;
+          return http.Response('{}', 200);
+        }
+        if (request.url.path == '/v1/sessions/refresh') {
+          refreshCalls++;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_unexpected',
+                accessToken: 'jwt_unexpected',
+                refreshToken: 'asr_unexpected',
+              ),
+            ),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          mintCalls++;
+          return http.Response(
+            jsonEncode(
+              sessionJson(
+                principalId: 'prn_fresh',
+                accessToken: 'jwt_fresh',
+                refreshToken: 'asr_fresh',
+                expiresAt: 3000,
+              ),
+            ),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final client = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        storage: storage,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+
+      await client.hydrate(
+        principalId: 'prn_A',
+        accessToken: 'jwt_A',
+        refreshToken: 'asr_A',
+        expiresAt: 2000,
+      );
+
+      final revokeFuture = client.revoke();
+      final ensureFuture = client.ensureSession();
+
+      final session = await ensureFuture;
+      await revokeFuture;
+
+      expect(session.principalId, 'prn_fresh');
+      expect(session.accessToken, 'jwt_fresh');
+      expect(revokedToken, 'asr_A');
+      expect(refreshCalls, 0);
+      expect(mintCalls, 1);
+      expect(client.principalId, 'prn_fresh');
+      expect(storage.getItem('anonsession.refresh_token'), 'asr_fresh');
+    });
   });
 }
 

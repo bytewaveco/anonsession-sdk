@@ -5,6 +5,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -704,6 +705,55 @@ class AnonSessionClientTest {
             assertEquals("prn_fresh_hydrated", staleClient.principalId)
             assertEquals("asr_fresh_hydrated", backingStorage.getItem("anonsession.refresh_token"))
         } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `cancelling first caller during ensureSession does not cancel waiting callers`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        val mintCalls = AtomicInteger(0)
+        val mintEntered = CompletableDeferred<Unit>()
+        val mintRelease = CountDownLatch(1)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/sessions") { ex ->
+            val n = mintCalls.incrementAndGet()
+            mintEntered.complete(Unit)
+            mintRelease.await(5, TimeUnit.SECONDS)
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_cancel_$n","access_token":"jwt_cancel_$n","refresh_token":"asr_cancel_$n","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false}""",
+            )
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val storage = MemoryStorage()
+            val client = AnonSessionClient(
+                ClientOptions(baseUrl = baseUrl, publishableKey = "pk_test", storage = storage),
+            )
+
+            val leader = async { client.ensureSession() }
+            withTimeout(5_000L) { mintEntered.await() }
+
+            val follower = async { client.ensureSession() }
+            delay(30)
+            leader.cancelAndJoin()
+            assertTrue(leader.isCancelled)
+
+            mintRelease.countDown()
+            val session = withTimeout(5_000L) { follower.await() }
+            assertEquals("prn_cancel_1", session.principalId)
+            assertEquals("jwt_cancel_1", session.accessToken)
+            assertEquals(1, mintCalls.get())
+            assertEquals("prn_cancel_1", client.principalId)
+            assertEquals("asr_cancel_1", storage.getItem("anonsession.refresh_token"))
+        } finally {
+            mintRelease.countDown()
             server.stop(0)
         }
     }

@@ -511,13 +511,14 @@ public sealed class AnonSessionClient : IDisposable
                     body["refresh_token"] = rt;
                 }
             }
-            else
-            {
-                cookieHeaders = GetCookieHeaders();
-            }
 
             lock (_sync)
             {
+                if (!IsBearerTransport)
+                {
+                    cookieHeaders = GetCookieHeadersLocked();
+                }
+
                 _generation++;
                 _handoffGenerations = new Dictionary<string, ulong>(StringComparer.Ordinal);
                 _principalId = null;
@@ -556,20 +557,40 @@ public sealed class AnonSessionClient : IDisposable
         await EnsureSessionAsync(cancellationToken).ConfigureAwait(false);
 
         var body = new Dictionary<string, object?>();
-        if (IsBearerTransport)
+        IEnumerable<KeyValuePair<string, string>>? cookieHeaders = null;
+
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(rt))
+            lock (_sync)
             {
-                body["refresh_token"] = rt;
+                if (_claimed)
+                {
+                    throw CreateClaimedException();
+                }
+
+                cookieHeaders = GetCookieHeadersLocked();
             }
+
+            if (IsBearerTransport)
+            {
+                var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(rt))
+                {
+                    body["refresh_token"] = rt;
+                }
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         var result = await _http.RequestAsync<RedirectClaimStarted>(
                 HttpMethod.Post,
                 "/v1/claims/redirect",
                 body,
-                extraHeaders: GetCookieHeaders(),
+                extraHeaders: cookieHeaders,
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
         return result.Data;
@@ -584,41 +605,64 @@ public sealed class AnonSessionClient : IDisposable
     {
         await EnsureSessionAsync(cancellationToken).ConfigureAwait(false);
 
-        ulong startGen;
-        lock (_sync)
-        {
-            startGen = _generation;
-        }
-
         var (secret, challengeHex) = GeneratePkcePair();
         var body = new Dictionary<string, object?>
         {
             ["code_challenge"] = challengeHex,
         };
+        IEnumerable<KeyValuePair<string, string>>? cookieHeaders = null;
+        ulong startGen;
 
-        if (IsBearerTransport)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
-            if (!string.IsNullOrEmpty(rt))
+            lock (_sync)
             {
-                body["refresh_token"] = rt;
+                if (_claimed)
+                {
+                    throw CreateClaimedException();
+                }
+
+                startGen = _generation;
+                cookieHeaders = GetCookieHeadersLocked();
             }
+
+            if (IsBearerTransport)
+            {
+                var rt = await _storage.GetItemAsync(_storageKey, cancellationToken).ConfigureAwait(false);
+                if (!string.IsNullOrEmpty(rt))
+                {
+                    body["refresh_token"] = rt;
+                }
+            }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         var result = await _http.RequestAsync<HandoffClaimStarted>(
                 HttpMethod.Post,
                 "/v1/claims/handoff",
                 body,
-                extraHeaders: GetCookieHeaders(),
+                extraHeaders: cookieHeaders,
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        lock (_sync)
+        await _lifecycleLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (_generation == startGen)
+            lock (_sync)
             {
-                _handoffGenerations[result.Data.HandoffId] = startGen;
+                if (!_claimed && _generation == startGen)
+                {
+                    _handoffGenerations[result.Data.HandoffId] = startGen;
+                }
             }
+        }
+        finally
+        {
+            _lifecycleLock.Release();
         }
 
         return new ActiveHandoff
@@ -748,22 +792,14 @@ public sealed class AnonSessionClient : IDisposable
 
     private bool IsBearerTransport => string.Equals(_transport, SessionTransport.Bearer, StringComparison.Ordinal);
 
-    private IEnumerable<KeyValuePair<string, string>>? GetCookieHeaders()
+    private IEnumerable<KeyValuePair<string, string>>? GetCookieHeadersLocked()
     {
-        if (IsBearerTransport)
+        if (IsBearerTransport || string.IsNullOrEmpty(_refreshCookie))
         {
             return null;
         }
 
-        string? cookie;
-        lock (_sync)
-        {
-            cookie = _refreshCookie;
-        }
-
-        return string.IsNullOrEmpty(cookie)
-            ? null
-            : [new KeyValuePair<string, string>("Cookie", $"as_refresh={cookie}")];
+        return [new KeyValuePair<string, string>("Cookie", $"as_refresh={_refreshCookie}")];
     }
 
     private async Task RunAcquireFlightAsync(ulong startGen, TaskCompletionSource<ActiveAnonSession> tcs)
@@ -910,11 +946,7 @@ public sealed class AnonSessionClient : IDisposable
             lock (_sync)
             {
                 ThrowIfStaleOrClaimedLocked(startGen);
-
-                if (!IsBearerTransport && !string.IsNullOrEmpty(_refreshCookie))
-                {
-                    cookieHeaders = [new KeyValuePair<string, string>("Cookie", $"as_refresh={_refreshCookie}")];
-                }
+                cookieHeaders = GetCookieHeadersLocked();
             }
 
             if (IsBearerTransport)
