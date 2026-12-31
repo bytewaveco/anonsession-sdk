@@ -18,6 +18,7 @@ on:
           - dotnet
           - elixir
           - dart
+          - cpp
       dry-run:
         description: Validate the package without publishing
         type: boolean
@@ -345,6 +346,20 @@ jobs:
         env:
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
         run: mix hex.publish --yes
+      - name: Check whether the release is live
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ *@version "\([^"]*\)"/\1/p' mix.exs)
+          test -n "$version"
+          if curl -fsS -o /dev/null --retry 5 --retry-all-errors --retry-delay 5 \
+            "https://hex.pm/api/packages/anonsession/releases/$version"; then
+            echo "anonsession $version is live on Hex.pm." >> "$GITHUB_STEP_SUMMARY"
+          else
+            message="anonsession $version is NOT live yet. Approve it at https://hex.pm/dashboard/staged-releases/hexpm/anonsession/$version before it expires."
+            echo "::warning title=Hex.pm approval needed::$message"
+            echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   publish-dart:
     name: ${{ inputs.dry-run && 'Dry run (pub.dev)' || 'Validate Dart release (tag-triggered OIDC)' }}
@@ -374,3 +389,40 @@ jobs:
           test -n "$version"
           echo "::error::pub.dev OIDC automated publishing requires a real tag push (not a GITHUB_TOKEN-created tag). Push tag sdks/dart/v$version from a maintainer checkout or GitHub Release to trigger .github/workflows/publish-dart.yml."
           exit 1
+
+  publish-cpp:
+    name: ${{ inputs.dry-run && 'Dry run (C++ source tag)' || 'Tag C++ release' }}
+    if: inputs.sdk == 'cpp'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag sdks/cpp/v<version> for CMake FetchContent
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^  VERSION \([0-9.]*\)$/\1/p' sdks/cpp/CMakeLists.txt)
+          test -n "$version"
+          tag="sdks/cpp/v$version"
+          head_sha=$(git rev-parse HEAD)
+          remote_tag_sha=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '$2 ~ /\^\{\}$/ { peeled=$1 } !peeled { raw=$1 } END { print (peeled ? peeled : raw) }')
+          if [[ -n "$remote_tag_sha" ]]; then
+            if [[ "$remote_tag_sha" == "$head_sha" ]]; then
+              echo "::notice::Tag $tag already points to HEAD ($head_sha) on origin."
+              exit 0
+            fi
+            echo "::error::Tag $tag already exists on origin at $remote_tag_sha (HEAD is $head_sha); bump VERSION in sdks/cpp/CMakeLists.txt before releasing."
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "Dry run: would create and push tag $tag"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release C++ SDK $tag"
+            git push origin "$tag"
+          fi

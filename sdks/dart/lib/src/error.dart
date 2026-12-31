@@ -2,7 +2,7 @@
 library;
 
 /// Semantic version of the official AnonSession Dart SDK.
-const String anonSessionVersion = '0.3.2';
+const String anonSessionVersion = '0.3.3';
 
 /// Structured exception thrown by AnonSession HTTP clients, JWKS verification,
 /// Proof-of-Work solving, and webhook handlers.

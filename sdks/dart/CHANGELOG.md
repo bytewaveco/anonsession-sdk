@@ -1,3 +1,10 @@
+## 0.3.3
+
+- Keep cookie-mode refresh tokens only after the request that set them is still current, and read only the `as_refresh` cookie from responses.
+- Clear local session state before the network call in `revoke`, so a request in flight cannot restore a revoked session.
+- Remove a stored refresh token when `hydrate` switches to a different guest without one.
+- Join a JWKS refresh that is already running when several callers verify a newly rotated key.
+
 ## 0.3.2
 
 - Initial release of the official AnonSession Dart & Flutter SDK (`anonsession`).
