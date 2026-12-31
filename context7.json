@@ -15,13 +15,17 @@
     "**/build/**",
     "**/vendor/**"
   ],
-  "excludeFiles": ["CHANGELOG.md", "LICENSE", "AGENTS.md"],
+  "excludeFiles": [
+    "CHANGELOG.md",
+    "LICENSE",
+    "AGENTS.md"
+  ],
   "rules": [
     "Never expose ANONSESSION_SECRET_KEY (sk_...) or ANONSESSION_WEBHOOK_SECRET (whsec_...) in browser or client code; only ANONSESSION_PK (pk_...) is public.",
     "Verify guest JWTs locally using the SDK server verifier (verifyRequest, verifyHeaders, or resolve) against cached JWKS instead of making a network call on every request.",
     "Make onMerge and onPromote callbacks idempotent because retrying claim() with the same proof replays them after linking.",
     "Use the same exact case-sensitive provider slug (such as workos, clerk, auth0, better-auth, authjs, supabase) across every claim and resolve call.",
     "With Clerk, only send the guest Authorization Bearer header while the user is signed out so Clerk does not attempt to verify the guest JWT.",
-    "Always pass raw unparsed request bytes to webhook verification (X-AnonSession-Signature) and keep as_refresh HttpOnly cookies opaque (never store JWTs in cookies)."
+    "Preserve the original unparsed webhook request body and pass the input type required by each SDK (for TypeScript: unparsed body string to verifyWebhookSignature or Request to verifyWebhookRequest/handleWebhook); keep as_refresh HttpOnly cookies opaque (never store JWTs in cookies)."
   ]
 }
