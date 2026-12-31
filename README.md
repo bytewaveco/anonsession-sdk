@@ -15,8 +15,18 @@ and atomically promotes or merges it when they sign in.
 | Language | Package | Install | Directory | Highlights |
 | :------- | :------ | :------ | :-------- | :--------- |
 | **TypeScript / JavaScript** | [`anonsession`](https://www.npmjs.com/package/anonsession) | `npm install anonsession` | [`sdks/typescript`](sdks/typescript/README.md) | Zero runtime deps, browser/extension/agent client + server, Node 24.7+ native ML-DSA, Pudding formal proofs |
-| **Python** | `anonsession` | `pip install anonsession` | [`sdks/python`](sdks/python/README.md) | Sync & async client/server (FastAPI, Django, Flask, AI agents), PEP 561 typed, native ML-DSA via `cryptography` |
-| **Rust** | `anonsession` | `cargo add anonsession` | [`sdks/rust`](sdks/rust/README.md) | Async Tokio/`http::HeaderMap` server & client (Axum, Actix, CLIs), pure-Rust FIPS 204 ML-DSA (no OpenSSL build dep), Rust 1.88+ |
+| **Python** | [`anonsession`](https://pypi.org/project/anonsession/) | `pip install anonsession` | [`sdks/python`](sdks/python/README.md) | Sync & async client/server (FastAPI, Django, Flask, AI agents), PEP 561 typed, native ML-DSA via `cryptography` |
+| **Rust** | [`anonsession`](https://crates.io/crates/anonsession) | `cargo add anonsession` | [`sdks/rust`](sdks/rust/README.md) | Async Tokio/`http::HeaderMap` server & client (Axum, Actix, CLIs), pure-Rust FIPS 204 ML-DSA (no OpenSSL build dep), Rust 1.88+ |
+| **Go** | `github.com/bytewaveco/anonsession-sdk/sdks/go` | `go get github.com/bytewaveco/anonsession-sdk/sdks/go` | [`sdks/go`](sdks/go/README.md) | `net/http` server & client, pure-Go FIPS 204 ML-DSA via `cloudflare/circl`, race-tested single-flight JWKS & refresh |
+| **Ruby** | `anonsession` | `gem install anonsession` | [`sdks/ruby`](sdks/ruby/README.md) | Zero runtime gem deps, Rails/Rack/Sinatra header helpers, OpenSSL 3+ ES256/RS256 & OpenSSL 3.5+ ML-DSA, Ruby 3.1+ |
+| **Java** | `com.anonsession:anonsession` | Maven / Gradle | [`sdks/java`](sdks/java/README.md) | Java 17+ `java.net.http.HttpClient`, pure-Java FIPS 204 ML-DSA via Bouncy Castle, full `-Xdoclint:all` Javadoc |
+| **Kotlin** | `com.anonsession:anonsession-kotlin` | Gradle / Maven | [`sdks/kotlin`](sdks/kotlin/README.md) | Idiomatic `suspend` coroutines for Ktor/Spring/Android, `kotlinx.serialization`, pure-JVM FIPS 204 ML-DSA, Dokka docs |
+| **C# / .NET** | `AnonSession` | `dotnet add package AnonSession` | [`sdks/dotnet`](sdks/dotnet/README.md) | .NET 8+ `async`/`await`, ASP.NET Core / worker / CLI ready, pure-.NET FIPS 204 ML-DSA via Bouncy Castle, full XML docs |
+| **PHP** | `anonsession/anonsession` | `composer require anonsession/anonsession` | [`sdks/php`](sdks/php/README.md) | PHP 8.2+ `strict_types=1`, zero Composer runtime deps, PHPStan level 8 clean, `ext-openssl` ES256/RS256 & OpenSSL 3.5+ ML-DSA |
+| **Swift** | [`AnonSession`](https://github.com/bytewaveco/anonsession-sdk-swift) | Swift Package Manager | [`sdks/swift`](sdks/swift/README.md) | Swift 6 strict concurrency (`actor` + `Sendable`), Apple platforms (iOS/macOS) + Linux server-side Swift via `swift-crypto` |
+| **Elixir** | `anonsession` | `{:anonsession, "~> 0.3.2"}` | [`sdks/elixir`](sdks/elixir/README.md) | OTP GenServer JWKS & client, Phoenix/Plug-compatible headers (zero `:plug` dep), Erlang `:crypto` ES256/RS256 & OTP 28+ ML-DSA |
+| **Dart / Flutter** | `anonsession` | `dart pub add anonsession` | [`sdks/dart`](sdks/dart/README.md) | 100% pure-Dart (zero `dart:io` imports), works on Flutter Web/iOS/Android/Desktop & Dart servers, `public_member_api_docs` enforced |
+| **C++20** | `anonsession::anonsession` | CMake / vcpkg / Conan | [`sdks/cpp`](sdks/cpp/README.md) | Modern C++20, `-Wall -Wextra -Wpedantic` clean, OpenSSL 3.0–4.x (native OpenSSL 3.5+/4.x ML-DSA) + injectable `HttpTransport` |
 
 Every SDK implements the same wire protocol, local zero-hop JWKS verifier (`ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`),
 automatic SHA-256 Proof-of-Work solver, PKCE human claim handoffs, all four claim ceremonies, and constant-time HMAC-SHA256 webhook verification.
@@ -39,8 +49,6 @@ export const anon = createAnonSession({
 const guest = await anon.verifyRequest(req)
 ```
 
-See [sdks/typescript/README.md](sdks/typescript/README.md) for Clerk, WorkOS, Twitch, browser/agent client, and webhook examples.
-
 ### Python (`anonsession`)
 
 ```python
@@ -56,8 +64,6 @@ anon = create_async_anon_session(
 guest = await anon.verify_request(request.headers)
 ```
 
-See [sdks/python/README.md](sdks/python/README.md) for FastAPI, Django/Flask sync usage, clients, and webhook examples.
-
 ### Rust (`anonsession`)
 
 ```rust
@@ -71,7 +77,19 @@ let anon = AnonSessionServer::new(AnonSessionServerOptions::new(
 let guest = anon.verify_request(&headers).await;
 ```
 
-See [sdks/rust/README.md](sdks/rust/README.md) for Axum, WorkOS/Clerk integration, CLI/agent handoffs, and webhook examples.
+### Go (`github.com/bytewaveco/anonsession-sdk/sdks/go`)
+
+```go
+anon := anonsession.NewServer(anonsession.ServerOptions{
+	ProjectID:     os.Getenv("ANONSESSION_PROJECT_ID"),
+	SecretKey:     os.Getenv("ANONSESSION_SECRET_KEY"),
+	WebhookSecret: os.Getenv("ANONSESSION_WEBHOOK_SECRET"),
+})
+
+guest := anon.VerifyRequest(r)
+```
+
+See each language's directory under `sdks/<lang>/README.md` for full server, client, provider integration, claim, and webhook examples.
 
 ---
 
@@ -96,41 +114,26 @@ See [sdks/typescript/README.md#auth-providers](sdks/typescript/README.md#auth-pr
 
 ## Development
 
-### TypeScript
+Each SDK is self-contained under `sdks/<lang>/`:
 
-```sh
-cd sdks/typescript
-bun install --frozen-lockfile
-bun run check
-bun run test
-bun run prove
-```
-
-### Python
-
-```sh
-cd sdks/python
-python3 -m venv .venv
-.venv/bin/pip install -e ".[dev]"
-.venv/bin/ruff check src tests
-.venv/bin/ruff format --check src tests
-.venv/bin/mypy src
-.venv/bin/pytest
-```
-
-### Rust
-
-```sh
-cd sdks/rust
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
+- **TypeScript**: `cd sdks/typescript && bun install --frozen-lockfile && bun run check && bun run test && bun run prove`
+- **Python**: `cd sdks/python && ruff check src tests && ruff format --check src tests && mypy src && pytest`
+- **Rust**: `cd sdks/rust && cargo fmt --check && cargo clippy --all-targets -- -D warnings && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps && cargo test`
+- **Go**: `cd sdks/go && test -z "$(gofmt -l .)" && go vet ./... && go test -race -v ./...`
+- **Ruby**: `cd sdks/ruby && bundle exec rubocop && bundle exec rake test && gem build anonsession.gemspec`
+- **Java**: `cd sdks/java && mvn -B test javadoc:javadoc package`
+- **Kotlin**: `cd sdks/kotlin && gradle --no-daemon check dokkaGenerate`
+- **C# / .NET**: `cd sdks/dotnet && dotnet test --configuration Release && dotnet pack src/AnonSession/AnonSession.csproj --configuration Release --no-build`
+- **PHP**: `cd sdks/php && composer install && vendor/bin/phpstan analyse && vendor/bin/php-cs-fixer fix --dry-run --diff && vendor/bin/phpunit`
+- **Swift**: `cd sdks/swift && swift test -Xswiftc -strict-concurrency=complete`
+- **Elixir**: `cd sdks/elixir && mix deps.get && mix format --check-formatted && mix compile --warnings-as-errors && mix docs && mix test`
+- **Dart**: `cd sdks/dart && dart pub get && dart format --output=none --set-exit-if-changed . && dart analyze --fatal-infos && dart test`
+- **C++20**: `cd sdks/cpp && cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build --parallel && ctest --test-dir build --output-on-failure`
 
 ## CI and releases
 
-GitHub Actions verifies all three SDKs on pull requests and pushes to `main`.
-Maintainers can run [Release](https://github.com/bytewaveco/anonsession-sdk/actions/workflows/release.yml) from `main`, choosing `typescript`, `python`, or `rust` (with `dry-run` enabled by default).
+GitHub Actions verifies all 13 SDKs on pull requests and pushes to `main`.
+Maintainers can run [Release](https://github.com/bytewaveco/anonsession-sdk/actions/workflows/release.yml) from `main` with `dry-run` enabled by default.
 
 ## License
 

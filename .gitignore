@@ -20,3 +20,47 @@ __pycache__/
 # Rust
 target/
 sdks/rust/Cargo.lock
+
+# Ruby
+sdks/ruby/*.gem
+sdks/ruby/Gemfile.lock
+sdks/ruby/.yardoc/
+sdks/ruby/doc/
+sdks/ruby/pkg/
+
+# Java & Kotlin
+sdks/java/target/
+sdks/kotlin/.gradle/
+sdks/kotlin/build/
+
+# .NET / C#
+sdks/dotnet/**/bin/
+sdks/dotnet/**/obj/
+sdks/dotnet/**/*.nupkg
+sdks/dotnet/**/*.snupkg
+
+# PHP
+sdks/php/vendor/
+sdks/php/composer.lock
+sdks/php/.phpunit.result.cache
+sdks/php/.php-cs-fixer.cache
+
+# Swift
+sdks/swift/.build/
+sdks/swift/.swiftpm/
+sdks/swift/Package.resolved
+
+# Elixir
+sdks/elixir/_build/
+sdks/elixir/deps/
+sdks/elixir/doc/
+sdks/elixir/mix.lock
+sdks/elixir/*.tar
+
+# Dart
+sdks/dart/.dart_tool/
+sdks/dart/pubspec.lock
+
+# C++
+sdks/cpp/build/
+sdks/cpp/.build/

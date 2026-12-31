@@ -11,6 +11,13 @@ on:
           - typescript
           - python
           - rust
+          - go
+          - ruby
+          - java
+          - kotlin
+          - dotnet
+          - elixir
+          - dart
       dry-run:
         description: Validate the package without publishing
         type: boolean
@@ -118,3 +125,252 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish
+
+  publish-go:
+    name: ${{ inputs.dry-run && 'Dry run (Go module tag)' || 'Tag Go module release' }}
+    if: inputs.sdk == 'go'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Tag sdks/go/v<version> for proxy.golang.org
+        env:
+          DRY_RUN: ${{ inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^const Version = "\([^"]*\)"/\1/p' sdks/go/doc.go)
+          test -n "$version"
+          tag="sdks/go/v$version"
+          head_sha=$(git rev-parse HEAD)
+          remote_tag_sha=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '$2 ~ /\^\{\}$/ { peeled=$1 } !peeled { raw=$1 } END { print (peeled ? peeled : raw) }')
+          if [[ -n "$remote_tag_sha" ]]; then
+            if [[ "$remote_tag_sha" == "$head_sha" ]]; then
+              echo "::notice::Tag $tag already points to HEAD ($head_sha) on origin."
+              exit 0
+            fi
+            echo "::error::Tag $tag already exists on origin at $remote_tag_sha (HEAD is $head_sha); bump Version in sdks/go/doc.go before releasing."
+            exit 1
+          fi
+          if [[ "$DRY_RUN" == true ]]; then
+            echo "Dry run: would create and push tag $tag"
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "$tag" -m "Release Go SDK $tag"
+            git push origin "$tag"
+          fi
+
+  publish-ruby:
+    name: ${{ inputs.dry-run && 'Dry run (RubyGems)' || 'Publish to RubyGems' }}
+    if: inputs.sdk == 'ruby'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    defaults:
+      run:
+        working-directory: sdks/ruby
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+          working-directory: sdks/ruby
+      - run: gem build anonsession.gemspec
+      - name: Configure RubyGems credentials via OIDC Trusted Publishing
+        if: ${{ !inputs.dry-run }}
+        uses: rubygems/configure-rubygems-credentials@c6ca7f4bac0e29c9bde8eeae0a0a986b27efa05f # v2.2.0
+        with:
+          owner: '260610'
+      - name: Publish gem to RubyGems
+        if: ${{ !inputs.dry-run }}
+        run: gem push anonsession-*.gem
+
+  publish-java:
+    name: ${{ inputs.dry-run && 'Dry run (Maven Central — Java)' || 'Publish Java SDK to Maven Central' }}
+    if: inputs.sdk == 'java'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdks/java
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+          cache-dependency-path: sdks/java/pom.xml
+      - name: Import GPG key
+        env:
+          MAVEN_GPG_PRIVATE_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$MAVEN_GPG_PRIVATE_KEY" | gpg --batch --import
+      - name: Write Maven settings.xml for Central Portal
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          mkdir -p "$HOME/.m2"
+          cat > "$HOME/.m2/settings.xml" <<EOF
+          <settings>
+            <servers>
+              <server>
+                <id>central</id>
+                <username>${MAVEN_CENTRAL_USERNAME}</username>
+                <password>${MAVEN_CENTRAL_PASSWORD}</password>
+              </server>
+            </servers>
+          </settings>
+          EOF
+      - name: Dry-run signed Maven package
+        if: ${{ inputs.dry-run }}
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: mvn -B -Prelease verify -Dgpg.passphrase="$MAVEN_GPG_PASSPHRASE"
+      - name: Deploy signed artifacts to Maven Central
+        if: ${{ !inputs.dry-run }}
+        env:
+          MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: mvn -B -Prelease deploy -Dgpg.passphrase="$MAVEN_GPG_PASSPHRASE"
+
+  publish-kotlin:
+    name: ${{ inputs.dry-run && 'Dry run (Maven Central — Kotlin)' || 'Publish Kotlin SDK to Maven Central' }}
+    if: inputs.sdk == 'kotlin'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdks/kotlin
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.12'
+      - name: Stage signed Maven Central bundle
+        env:
+          SIGNING_KEY: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }}
+          SIGNING_PASSWORD: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon publishMavenJavaPublicationToCentralStagingRepository
+          (cd build/staging-deploy && zip -r ../central-bundle.zip com/ -x '*maven-metadata.xml*')
+          ls -lh build/central-bundle.zip
+      - name: Upload bundle to Sonatype Central Portal
+        if: ${{ !inputs.dry-run }}
+        env:
+          MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+        run: |
+          set -euo pipefail
+          auth=$(printf '%s:%s' "$MAVEN_CENTRAL_USERNAME" "$MAVEN_CENTRAL_PASSWORD" | base64 -w 0)
+          curl -fsS --request POST \
+            --header "Authorization: Bearer ${auth}" \
+            --form bundle=@build/central-bundle.zip \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=anonsession-kotlin"
+          echo ""
+
+  publish-dotnet:
+    name: ${{ inputs.dry-run && 'Dry run (NuGet)' || 'Publish to NuGet' }}
+    if: inputs.sdk == 'dotnet'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sdk-package-dotnet
+          path: nupkgs
+      - run: ls -la nupkgs
+      - name: Authenticate with NuGet.org via OIDC Trusted Publishing
+        if: ${{ !inputs.dry-run }}
+        id: nuget-login
+        uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
+        with:
+          user: kaden-bytewaveco
+      - name: Push package to NuGet.org
+        if: ${{ !inputs.dry-run }}
+        env:
+          NUGET_API_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+        run: dotnet nuget push "nupkgs/*.nupkg" --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+
+  publish-elixir:
+    name: ${{ inputs.dry-run && 'Dry run (Hex.pm)' || 'Publish to Hex.pm' }}
+    if: inputs.sdk == 'elixir'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdks/elixir
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          elixir-version: '1.18'
+      - run: mix deps.get
+      - name: Dry-run Hex package build
+        if: ${{ inputs.dry-run }}
+        run: mix hex.build
+      - name: Publish to Hex.pm
+        if: ${{ !inputs.dry-run }}
+        env:
+          HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+        run: mix hex.publish --yes
+
+  publish-dart:
+    name: ${{ inputs.dry-run && 'Dry run (pub.dev)' || 'Validate Dart release (tag-triggered OIDC)' }}
+    if: inputs.sdk == 'dart'
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: sdks/dart
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dart-lang/setup-dart@v1
+        with:
+          sdk: '3.5'
+      - run: dart pub get
+      - run: dart pub publish --dry-run
+      - name: Explain tag-triggered pub.dev OIDC release
+        if: ${{ !inputs.dry-run }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version: *\([^ ]*\)/\1/p' pubspec.yaml)
+          test -n "$version"
+          echo "::error::pub.dev OIDC automated publishing requires a real tag push (not a GITHUB_TOKEN-created tag). Push tag sdks/dart/v$version from a maintainer checkout or GitHub Release to trigger .github/workflows/publish-dart.yml."
+          exit 1
