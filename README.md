@@ -133,7 +133,11 @@ Each SDK is self-contained under `sdks/<lang>/`:
 ## CI and releases
 
 GitHub Actions verifies all 13 SDKs on pull requests and pushes to `main`.
-Maintainers can run [Release](https://github.com/bytewaveco/anonsession-sdk/actions/workflows/release.yml) from `main` with `dry-run` enabled by default.
+Maintainers can run [Release](https://github.com/bytewaveco/anonsession-sdk/actions/workflows/release.yml) from `main` with `dry-run` enabled by default. Bump the SDK's version first. Three registries need another step:
+
+- **Elixir**: Hex.pm stages the release. Approve it in the Hex.pm dashboard within seven days.
+- **Dart**: push the tag `sdks/dart/v<version>` from a maintainer checkout. pub.dev does not accept tags created by the workflow.
+- **PHP** and **Swift**: Composer and Swift Package Manager need a repository per package. Run Release in [anonsession-sdk-php](https://github.com/bytewaveco/anonsession-sdk-php/actions/workflows/release.yml) or [anonsession-sdk-swift](https://github.com/bytewaveco/anonsession-sdk-swift/actions/workflows/release.yml). It copies the SDK from `main` here and tags it. Do not edit those repositories directly.
 
 ## License
 

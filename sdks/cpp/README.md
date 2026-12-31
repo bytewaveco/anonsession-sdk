@@ -14,16 +14,32 @@ Verifies anonymous JWTs locally with zero network hops across `ES256`, `RS256`, 
 
 ## Installation
 
-### CMake (`FetchContent` or `find_package`)
+### CMake `FetchContent`
 
 ```cmake
-find_package(anonsession 0.3.2 REQUIRED)
+include(FetchContent)
+FetchContent_Declare(
+  anonsession
+  GIT_REPOSITORY https://github.com/bytewaveco/anonsession-sdk.git
+  GIT_TAG sdks/cpp/v0.3.2
+  GIT_SHALLOW TRUE
+  SOURCE_SUBDIR sdks/cpp
+)
+FetchContent_MakeAvailable(anonsession)
 target_link_libraries(my_app PRIVATE anonsession::anonsession)
 ```
 
-### vcpkg / Conan 2
+### Installed package or Conan 2
 
-Manifests are provided in [vcpkg.json](vcpkg.json) and [conanfile.py](conanfile.py).
+The SDK is not in the vcpkg or Conan Center registries. To install it, run this from a checkout of this directory:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DANONSESSION_BUILD_TESTS=OFF
+cmake --build build
+cmake --install build --prefix /path/to/prefix
+```
+
+Then add the prefix to `CMAKE_PREFIX_PATH` and use `find_package(anonsession 0.3.2 REQUIRED)`. For Conan 2, run `conan create . --build=missing -s compiler.cppstd=20` instead, which builds against OpenSSL 3. [vcpkg.json](vcpkg.json) lists the dependencies for building with vcpkg.
 
 ## Server Quickstart
 

@@ -12,7 +12,12 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 include(FetchContent)
 
-option(ANONSESSION_BUILD_TESTS "Build the AnonSession C++ SDK test suite" ON)
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+  set(ANONSESSION_TOP_LEVEL ON)
+else()
+  set(ANONSESSION_TOP_LEVEL OFF)
+endif()
+option(ANONSESSION_BUILD_TESTS "Build the AnonSession C++ SDK test suite" ${ANONSESSION_TOP_LEVEL})
 
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(CURL REQUIRED)

@@ -3,7 +3,7 @@ description: >-
   Official AnonSession SDK for Dart and Flutter — non-invasive anonymous
   sessions, local JWKS verification (ES256, RS256, ML-DSA), Proof-of-Work,
   webhooks, and progressive account claims.
-version: 0.3.2
+version: 0.3.3
 homepage: https://anonsession.com
 repository: https://github.com/bytewaveco/anonsession-sdk/tree/main/sdks/dart
 issue_tracker: https://github.com/bytewaveco/anonsession-sdk/issues

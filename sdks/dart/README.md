@@ -12,7 +12,7 @@ Requires Dart `>=3.4.0 <4.0.0`.
 
 ```yaml
 dependencies:
-  anonsession: ^0.3.2
+  anonsession: ^0.3.3
 ```
 
 Entry points:

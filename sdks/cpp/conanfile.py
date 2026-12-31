@@ -47,7 +47,8 @@ class AnonSessionConan(ConanFile):
         check_min_cppstd(self, 20)
 
     def requirements(self):
-        self.requires("openssl/[>=3.0 <5]")
+        # libcurl in Conan Center requires OpenSSL 3.
+        self.requires("openssl/[>=3.0 <4]")
         self.requires("libcurl/[>=7.80 <9]")
         self.requires("nlohmann_json/3.11.3", transitive_headers=True)
 
