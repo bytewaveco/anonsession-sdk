@@ -1,6 +1,19 @@
 package anonsession
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrInvalidToken matches, via errors.Is, errors from AnonSessionServer.VerifyRequestWithError when a
+// Bearer token was present but is not a valid guest token: malformed, expired, wrongly signed, or issued
+// by someone else. Treat it as a 401.
+var ErrInvalidToken = errors.New("anonsession: invalid guest token")
+
+// ErrJWKSUnavailable matches, via errors.Is, errors from AnonSessionServer.VerifyRequestWithError when the
+// token could not be checked because the project signing keys could not be loaded. It says nothing about
+// the token, so alert on it and answer with a retryable status such as 503.
+var ErrJWKSUnavailable = errors.New("anonsession: signing keys unavailable")
 
 // AnonSessionError is a structured error returned by AnonSession HTTP clients,
 // JWKS verification, Proof-of-Work solving, and webhook handlers.

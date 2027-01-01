@@ -35,6 +35,19 @@ export type SessionTransport = 'cookie' | 'bearer'
 
 /**
  * Per-project abuse-protection policy enforced on public (`pk_...`) `POST /v1/sessions` requests.
+ *
+ * - `'adaptive'` (default): allows public `pk_...` minting with per-IP GCRA rate limiting (default 30/min, burst 10).
+ * - `'none'`: blocks public `pk_...` minting (`403 server_key_required`) and permits session minting only from trusted
+ *   backend servers using `sk_...`.
+ * - `'turnstile'`: requires a Cloudflare Turnstile token (`turnstile_token` or `X-Turnstile-Token`; returns
+ *   `403 turnstile_required` or `403 turnstile_failed`).
+ * - `'pow'`: requires a single-use SHA-256 Proof-of-Work solution from `POST /v1/challenges/pow` (`pow_challenge` +
+ *   `pow_nonce` or `X-Pow-Challenge` + `X-Pow-Nonce`; returns `403 pow_required`, `pow_expired`, `pow_replayed`, or
+ *   `pow_insufficient_work`).
+ * - `'challenge'`: hybrid mode accepting either Cloudflare Turnstile (browsers) or SHA-256 PoW (headless agents/CLIs;
+ *   returns `403 challenge_required` if neither is provided).
+ *
+ * Trusted backend calls using `Authorization: Bearer sk_...` always bypass per-IP rate limits, Turnstile, and PoW.
  */
 export type AbuseMode = 'none' | 'adaptive' | 'turnstile' | 'pow' | 'challenge'
 
@@ -114,6 +127,17 @@ export interface AnonJwtClaims {
 
 /**
  * Response payload returned by `POST /v1/sessions`.
+ *
+ * ### Session-creation behavior
+ * - Mint sessions lazily (on first user action or draft save rather than on page load) so bounced traffic does not
+ *   consume session credits.
+ * - Supplying `dedupe_key` returns an existing active principal (`deduped: true`) instead of minting a duplicate.
+ * - In `'cookie'` transport mode, the 32-byte opaque refresh token is stored exclusively in an `HttpOnly` `as_refresh`
+ *   cookie and `refresh_token` is omitted from JSON; cross-origin cookie minting requires an explicitly allowlisted
+ *   `Origin` (never empty or `*`).
+ * - When an owned project exhausts session credits, new `POST /v1/sessions` mints return `402 credits_exhausted` while
+ *   token refreshes and account claims keep working. Unclaimed Guest MCP projects stop both mints and refreshes with
+ *   `402 credits_exhausted` once their 7-day expiry elapses.
  */
 export interface MintSessionResponse {
   /**
@@ -218,6 +242,62 @@ export interface HandoffClaimStarted {
    * Handoff expiry Unix timestamp in seconds.
    */
   expires_at: number
+}
+
+/** Pending handoff returned by POST /v1/claims/handoff/preview without redeeming the code. */
+export interface HandoffPreviewResult {
+  /** Ticket identifier from the originating client. */
+  handoff_id: string
+  /** Guest whose work the signed-in user is reviewing. */
+  principal_id: string
+  /** Server-controlled guest context, already decoded. */
+  context: Record<string, unknown>
+  /** Claim code expiry in Unix seconds. */
+  expires_at: number
+  /** Only pending tickets can be previewed. */
+  status: 'pending'
+}
+
+/** Provider account linked to an exported principal. */
+export interface ExportedIdentity {
+  /** Case-sensitive provider slug. */
+  provider: string
+  /** Provider user ID originally supplied to claim(). */
+  external_id: string
+  /** Link time in Unix seconds. */
+  linked_at: number
+}
+
+/** Principal and account links from a project export. */
+export interface ExportedPrincipal {
+  /** Stable principal identifier. */
+  id: string
+  /** Export state. Active guests appear as anonymous. */
+  state: 'anonymous' | 'claimed' | 'merged' | 'expired' | 'revoked'
+  /** Surviving principal for a merged guest, otherwise null. */
+  merged_into_id: string | null
+  /** Creation time in Unix seconds. */
+  created_at: number
+  /** Guest expiry in Unix seconds. Ignore after claim or merge. */
+  expires_at: number
+  /** Claim time in Unix seconds, or null for an unclaimed guest. */
+  claimed_at: number | null
+  /** Linked provider accounts, listed on the surviving principal after a merge. */
+  identities: ExportedIdentity[]
+}
+
+/** One live page from GET /v1/principals/export. */
+export interface PrincipalExportResult {
+  /** Project that owns this page. */
+  project_id: string
+  /** Page export time in Unix seconds. */
+  exported_at: number
+  /** Principal records in ascending ID order. */
+  principals: ExportedPrincipal[]
+  /** Opaque cursor for the next page, or null on the last page. */
+  next_cursor: string | null
+  /** Whether more records are available. */
+  has_more: boolean
 }
 
 /**
@@ -363,7 +443,8 @@ export interface AuthenticatedUserInput {
    */
   userId: string
   /**
-   * Optional canonical AnonSession principal ID (`prn_...`) already stored on your provider's `external_id` field.
+   * Optional canonical principal ID from an immutable, server-controlled store or claim.
+   * Never use user-editable attributes or client input.
    * When present and prefixed with `prn_`, `resolve()` skips `/v1/principals/resolve` completely.
    */
   externalId?: string | null
@@ -410,6 +491,16 @@ export interface AnonymousSession {
    */
   claims: AnonJwtClaims
 }
+
+/**
+ * Outcome of verifyRequestWithResult(). Only verified requests carry a session.
+ * Unavailable means verification could not finish due to a JWKS or runtime failure.
+ */
+export type VerifyRequestResult =
+  | { status: 'verified'; session: AnonymousSession }
+  | { status: 'missing' }
+  | { status: 'invalid'; error: AnonSessionError }
+  | { status: 'unavailable'; error: unknown }
 
 /**
  * Authenticated session resolved by pairing your existing auth user with its canonical AnonSession `principalId`.

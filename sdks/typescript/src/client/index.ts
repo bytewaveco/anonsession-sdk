@@ -51,10 +51,28 @@ export interface TokenStorage {
 
 /**
  * Configuration options for {@link AnonSessionClient}.
+ *
+ * ### Same-site cookie proxy & custom/Docker hosting
+ * - For browser apps using `transport: 'cookie'`, point `baseUrl` at a same-origin proxy path
+ *   (e.g., `'/api/anon'`) or same-site API subdomain (e.g., `'https://auth.yourapp.com'`) that
+ *   forwards `Cookie`, `Set-Cookie`, `Authorization`, and `Origin` headers. Requests in `'cookie'`
+ *   mode automatically send `credentials: 'include'` so the `HttpOnly` `as_refresh` cookie stays
+ *   first-party and is never readable by JavaScript.
+ * - `baseUrl` also accepts any compatible local or Docker-hosted AnonSession server
+ *   (e.g., `'http://localhost:8080'` configured with `ANONSESSION_ISSUER_BASE`, `PORT`, and
+ *   `ANONSESSION_COOKIE_SECURE`).
+ * - Per-project discovery endpoints live on the same API host at
+ *   `/v1/projects/{project_id}/.well-known/openid-configuration` and
+ *   `/v1/projects/{project_id}/.well-known/jwks.json`, alongside `/openapi.json`, `/llms.txt`,
+ *   `/llms-full.txt`, `/auth.md`, and `/.well-known/agent-card.json`. When exposing a same-origin
+ *   cookie proxy, only proxy the public `/v1/sessions`, `/v1/sessions/refresh`, `/v1/challenges/pow`,
+ *   and `/v1/claims/*` routes (or use `mintEndpoint` for server-side `sk_...` minting); keep
+ *   `sk_...` strictly on the server.
  */
 export interface AnonSessionClientOptions {
   /**
-   * Base URL of the AnonSession API (default: `'https://api.anonsession.com'`).
+   * Base URL of the AnonSession API, same-origin cookie proxy, or custom/Docker deployment
+   * (default: `'https://api.anonsession.com'`).
    */
   baseUrl?: string
   /**

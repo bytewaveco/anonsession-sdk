@@ -41,9 +41,27 @@ export interface SolvePowOptions {
  *
  * Finds a decimal nonce string such that `SHA-256("<challenge>:<nonce>")` has at least `difficulty` leading zero bits.
  *
+ * ### Server PoW limits & bypass rules
+ * - Server default difficulty is `18` leading zero bits (~262,144 hashes on average, typically 15–60 ms on a single
+ *   client/agent) and challenges expire after `120` seconds (`expires_at`).
+ * - Challenges are HMAC-signed, bound to the project ID, and single-use: replaying a solved challenge returns
+ *   `403 pow_replayed`, and expired challenges return `403 pow_expired`.
+ * - `POST /v1/challenges/pow` and `POST /v1/sessions` enforce per-IP GCRA rate limiting for public `pk_...` callers
+ *   (default 30/min, burst 10); trusted server calls using `sk_...` bypass PoW and Turnstile checks.
+ *
+ * ### Headless agent handoff & polling lifecycle
+ * 1. Mint a guest session with `POST /v1/sessions` (passing `pow_challenge` + `pow_nonce`, handled automatically by
+ *    {@link AnonSessionClient.ensureSession} when `autoPow` is enabled).
+ * 2. Start a PKCE handoff with {@link AnonSessionClient.startHandoff} (`POST /v1/claims/handoff`), keeping the
+ *    32-byte `handoffSecret` local and presenting the `XXXX-YYYY` `claimCode` to the human.
+ * 3. On the host backend, call `server.previewHandoff({ claimCode })` (`POST /v1/claims/handoff/preview`, `sk_...`)
+ *    so the signed-in person confirms what they are claiming before `server.claim()` redeems it.
+ * 4. Poll via {@link AnonSessionClient.pollHandoff} or {@link AnonSessionClient.waitForHandoff}
+ *    (`POST /v1/claims/handoff/poll`, default `1500` ms interval) until `status === 'redeemed'` or `'expired'`.
+ *
  * @param challenge - Stateless challenge string returned by `POST /v1/challenges/pow`.
- * @param difficulty - Required leading zero bits (`1..32`).
- * @param opts - Optional cancellation signal and iteration cap.
+ * @param difficulty - Required leading zero bits (`1..32`, server default `18`).
+ * @param opts - Optional cancellation signal and iteration cap (default `20_000_000`).
  * @returns Decimal nonce string satisfying the challenge difficulty.
  * @throws {RangeError} When `difficulty` is not an integer in `1..32`.
  * @throws {DOMException} When aborted via `opts.signal`.

@@ -3,11 +3,22 @@ package anonsession
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// DefaultResolveNotFoundCacheTTL is the default ServerOptions.ResolveNotFoundCacheTTL.
+	DefaultResolveNotFoundCacheTTL = 5 * time.Second
+
+	// maxNotFoundEntries bounds the memory used to remember users without a linked guest.
+	maxNotFoundEntries = 10_000
 )
 
 // PromoteHookEvent is passed to ServerOptions.OnPromote when a new account adopts a guest principal.
@@ -65,6 +76,33 @@ type ServerOptions struct {
 	HTTPClient *http.Client
 	// VerifyAlgorithm is an optional custom signature verifier callback.
 	VerifyAlgorithm CustomVerifyFunc
+	// JWKSCacheTTL is how long signing keys are used before they are fetched again (default: 5 minutes).
+	// A negative value fetches them on every verification.
+	JWKSCacheTTL time.Duration
+	// JWKSStaleIfError is the maximum age of cached signing keys that may still be used while they cannot
+	// be refreshed (default: 1 hour). Age counts from the last successful fetch, so a value at or below
+	// JWKSCacheTTL has no effect. A negative value never uses stale keys.
+	JWKSStaleIfError time.Duration
+	// ClockSkew is the leeway, in whole seconds, for token exp and nbf checks (default: 30 seconds).
+	// A negative value allows none.
+	ClockSkew time.Duration
+	// ResolveNotFoundCacheTTL is how long Resolve remembers that a user has no linked guest
+	// (default: DefaultResolveNotFoundCacheTTL). A negative value looks the user up on every request.
+	//
+	// Claim clears the entry on this server only. If you run several instances, the others can keep
+	// reporting PrincipalLinked == false for a newly linked user until the TTL passes. Shorten or disable
+	// it if that matters, or pass a trusted AuthenticatedUserInput.ExternalID.
+	ResolveNotFoundCacheTTL time.Duration
+}
+
+// ExportPrincipalsOptions selects one page of AnonSessionServer.ExportPrincipals.
+type ExportPrincipalsOptions struct {
+	// Limit is the number of principals per page, from 1 to 500. Zero uses the API default of 100.
+	Limit int
+	// Cursor is PrincipalExportResult.NextCursor from the previous page, or "" for the first page.
+	Cursor string
+	// State filters the export. Empty uses PrincipalExportAll.
+	State PrincipalExportFilter
 }
 
 // ServerMintSessionOptions configures AnonSessionServer.MintSession.
@@ -106,6 +144,7 @@ type ClaimOptions struct {
 	// UserID is the user identifier assigned by your auth system.
 	UserID string
 	// ExternalID is an optional canonical prn_... ID already stored on your provider's external_id field.
+	// Read it only from an immutable, server-controlled store or claim, never from user-editable attributes.
 	ExternalID string
 	// Email is an optional user email address.
 	Email string
@@ -175,8 +214,11 @@ type AnonSessionServer struct {
 	onMerge          func(context.Context, MergeHookEvent) error
 	runHooksOnReplay bool
 
+	notFoundCacheTTL time.Duration
+
 	cacheMu           sync.RWMutex
 	resolvedLinkCache map[string]cachedLink
+	notFoundCache     map[string]time.Time
 }
 
 // NewServer creates a provider-agnostic AnonSessionServer bound to your project.
@@ -198,9 +240,20 @@ func NewServer(opts ServerOptions) *AnonSessionServer {
 		JwksURL:          fmt.Sprintf("%s/v1/projects/%s/.well-known/jwks.json", baseURL, opts.ProjectID),
 		ExpectedIssuer:   expectedIssuer,
 		ExpectedAudience: opts.ProjectID,
+		CacheTTL:         opts.JWKSCacheTTL,
+		MaxStale:         opts.JWKSStaleIfError,
 		HTTPClient:       isolatedClient,
 		VerifyAlgorithm:  opts.VerifyAlgorithm,
 	})
+	if opts.ClockSkew != 0 {
+		// Set directly because JwksVerifierOptions reads zero seconds as "use the default".
+		jwks.clockToleranceSec = max(int64(opts.ClockSkew/time.Second), 0)
+	}
+
+	notFoundCacheTTL := opts.ResolveNotFoundCacheTTL
+	if notFoundCacheTTL == 0 {
+		notFoundCacheTTL = DefaultResolveNotFoundCacheTTL
+	}
 
 	return &AnonSessionServer{
 		http:              httpClient,
@@ -209,8 +262,17 @@ func NewServer(opts ServerOptions) *AnonSessionServer {
 		onPromote:         opts.OnPromote,
 		onMerge:           opts.OnMerge,
 		runHooksOnReplay:  !opts.SkipHooksOnReplay,
+		notFoundCacheTTL:  notFoundCacheTTL,
 		resolvedLinkCache: make(map[string]cachedLink),
+		notFoundCache:     make(map[string]time.Time),
 	}
+}
+
+// RefreshJWKS fetches the project signing keys now, for example to warm the cache at startup or after a
+// key rotation. Concurrent refreshes share one request. On failure it returns an error and keeps the
+// cached keys.
+func (s *AnonSessionServer) RefreshJWKS(ctx context.Context) error {
+	return s.jwks.RefreshKeys(ctx)
 }
 
 // VerifyToken verifies an anonymous Bearer JWT locally against the cached project JWKS,
@@ -226,20 +288,29 @@ func (s *AnonSessionServer) VerifyHeaders(ctx context.Context, headers http.Head
 	if bearer == "" {
 		return nil
 	}
-	claims, err := s.VerifyToken(ctx, bearer)
+	session, err := s.verifySession(ctx, bearer)
 	if err != nil {
 		return nil
+	}
+	return session
+}
+
+func (s *AnonSessionServer) verifySession(ctx context.Context, bearer string) (*AnonymousSession, error) {
+	claims, err := s.VerifyToken(ctx, bearer)
+	if err != nil {
+		return nil, err
 	}
 	return &AnonymousSession{
 		PrincipalID: claims.Sub,
 		Context:     claims.Ctx,
 		ExpiresAt:   claims.Exp,
 		Claims:      *claims,
-	}
+	}, nil
 }
 
 // VerifyRequest extracts and locally verifies an anonymous Authorization: Bearer JWT from an *http.Request.
-// Returns nil when absent or invalid.
+// Returns nil when absent or invalid, and also when the signing keys cannot be loaded. Use
+// VerifyRequestWithError to tell these apart.
 func (s *AnonSessionServer) VerifyRequest(req *http.Request) *AnonymousSession {
 	if req == nil {
 		return nil
@@ -247,11 +318,51 @@ func (s *AnonSessionServer) VerifyRequest(req *http.Request) *AnonymousSession {
 	return s.VerifyHeaders(req.Context(), req.Header)
 }
 
+// VerifyRequestWithError is VerifyRequest with the reason for a failure:
+//   - nil, nil when the request has no Bearer token.
+//   - An error matching ErrInvalidToken when the token is not a valid guest token.
+//   - An error matching ErrJWKSUnavailable when the signing keys could not be loaded, including for a
+//     token signed by a key that is not cached yet. If ctx ended first, it also matches ctx.Err(), so
+//     check errors.Is(err, context.Canceled) to leave client disconnects out of alerts.
+//   - Any error from a custom ServerOptions.VerifyAlgorithm, unchanged.
+//
+// Use errors.As with *AnonSessionError to read the exact code, such as "token_expired". Cached keys keep
+// verifying tokens during an outage, up to ServerOptions.JWKSStaleIfError.
+func (s *AnonSessionServer) VerifyRequestWithError(ctx context.Context, req *http.Request) (*AnonymousSession, error) {
+	bearer := ExtractBearerFromRequest(req)
+	if bearer == "" {
+		return nil, nil
+	}
+	session, err := s.verifySession(ctx, bearer)
+	if err == nil {
+		return session, nil
+	}
+
+	var sdkErr *AnonSessionError
+	if !errors.As(err, &sdkErr) {
+		return nil, err
+	}
+	// An unknown kid proves nothing about the token if the refresh that should have found it failed.
+	if sdkErr.Code == "jwks_fetch_failed" || (sdkErr.Code == "unknown_kid" && s.jwks.lastRefreshFailed()) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, fmt.Errorf("%w: %w: %w", ErrJWKSUnavailable, ctxErr, err)
+		}
+		return nil, fmt.Errorf("%w: %w", ErrJWKSUnavailable, err)
+	}
+	if sdkErr.Status == http.StatusUnauthorized {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	return nil, err
+}
+
 // ResolveHeaders resolves a single canonical AppSession by pairing an optional authenticated user
 // with AnonSession's local JWKS verification and provider_links graph.
 //
 // Authenticated users always take precedence over anonymous tokens. Pass nil authenticatedUser
 // for guest-only routes.
+//
+// WARNING: a prn_... authenticatedUser.ExternalID is trusted as the user's identity without any check.
+// Read it only from an immutable, server-controlled store or claim. See AuthenticatedUserInput.ExternalID.
 func (s *AnonSessionServer) ResolveHeaders(
 	ctx context.Context,
 	headers http.Header,
@@ -302,6 +413,16 @@ func (s *AnonSessionServer) ResolveHeaders(
 }
 
 // Resolve resolves a single canonical AppSession from an *http.Request and optional authenticated user.
+//
+// WARNING: a prn_... authenticatedUser.ExternalID is trusted as the user's identity without any check.
+// Read it only from an immutable, server-controlled store or claim. A user who can edit it can take over
+// another user's principal. Leave it empty if unsure, and Resolve looks the user up instead.
+//
+// Lookups are cached: linked users for one minute, and users without a linked guest for
+// ServerOptions.ResolveNotFoundCacheTTL.
+//
+// A guest token issued before a claim stays valid until it expires, so check AppSession.Kind or
+// AppSession.IsAnonymous, not PrincipalID, to decide whether someone is signed in.
 func (s *AnonSessionServer) Resolve(req *http.Request, authenticatedUser *AuthenticatedUserInput) (*AppSession, error) {
 	ctx := context.Background()
 	var headers http.Header
@@ -370,6 +491,32 @@ func (s *AnonSessionServer) GetPrincipal(ctx context.Context, principalID string
 	return &out, nil
 }
 
+// ExportPrincipals returns one page of the project's principals and the provider users linked to them, in
+// ascending ID order. Use it for backups or to move off AnonSession. To read everything, pass NextCursor
+// back as Cursor until HasMore is false. Pages read live data, so a principal claimed after its page was
+// read keeps its earlier state.
+func (s *AnonSessionServer) ExportPrincipals(ctx context.Context, opts ExportPrincipalsOptions) (*PrincipalExportResult, error) {
+	query := url.Values{}
+	if opts.Limit != 0 {
+		query.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	if opts.Cursor != "" {
+		query.Set("cursor", opts.Cursor)
+	}
+	if opts.State != "" {
+		query.Set("state", string(opts.State))
+	}
+	path := "/v1/principals/export"
+	if len(query) > 0 {
+		path += "?" + query.Encode()
+	}
+	var out PrincipalExportResult
+	if _, err := s.http.Request(ctx, http.MethodGet, path, nil, &out, nil); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // RevokePrincipal revokes a principal and all of its active refresh-token families.
 func (s *AnonSessionServer) RevokePrincipal(ctx context.Context, principalID string) error {
 	_, err := s.http.Request(ctx, http.MethodPost, fmt.Sprintf("/v1/principals/%s/revoke", principalID), nil, nil, nil)
@@ -377,6 +524,7 @@ func (s *AnonSessionServer) RevokePrincipal(ctx context.Context, principalID str
 }
 
 // ResolveProviderUser resolves a (provider, userID) pair to its canonical AnonSession principal_id.
+// It always calls the API. Resolve caches the result.
 func (s *AnonSessionServer) ResolveProviderUser(ctx context.Context, provider, userID string) (*ResolveProviderResponse, error) {
 	var out ResolveProviderResponse
 	_, err := s.http.Request(
@@ -438,11 +586,39 @@ func (s *AnonSessionServer) CreateDeferredClaim(
 	return &out, nil
 }
 
+// PreviewHandoff looks up a pending Flow C claim code without using or changing it, so you can show the
+// signed-in person what they are about to claim. Call Claim with the same code only after they confirm.
+//
+// Unknown codes return 404 "claim_code_not_found". Expired or used codes return 409. Previews and handoff
+// claims share one rate limit per project and calling IP, so also limit attempts per user in your app.
+func (s *AnonSessionServer) PreviewHandoff(ctx context.Context, claimCode string) (*HandoffPreviewResult, error) {
+	var out HandoffPreviewResult
+	if _, err := s.http.Request(
+		ctx,
+		http.MethodPost,
+		"/v1/claims/handoff/preview",
+		map[string]any{"claim_code": claimCode},
+		&out,
+		nil,
+	); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // Claim atomically claims an anonymous principal across any of the four claim flows:
 //   - Set opts.State for Flow A (redirect).
 //   - Set opts.ClaimCode for Flow C (handoff).
 //   - Set opts.DeferredToken for Flow D (deferred).
 //   - Leave all three empty for Flow B (embedded), reading as_refresh from headers or opts.RefreshToken.
+//
+// If OnPromote or OnMerge fails, Claim returns that error although the claim itself is complete. Repeating a
+// handoff or deferred claim for the same user replays the outcome and runs the hook again. A claim revokes
+// the guest's refresh token, so an embedded claim cannot be repeated, and a redirect claim only for a short
+// time. Handle the principal.promoted and principal.merged webhooks to recover in every flow.
+//
+// Guest tokens issued before the claim stay valid until they expire, and a promoted account keeps the
+// guest's PrincipalID. Never treat a matching PrincipalID as proof of sign-in.
 func (s *AnonSessionServer) Claim(ctx context.Context, headers http.Header, opts ClaimOptions) (*ClaimResult, error) {
 	refreshToken := opts.RefreshToken
 	if refreshToken == "" {
@@ -482,17 +658,22 @@ func (s *AnonSessionServer) Claim(ctx context.Context, headers http.Header, opts
 
 	var outcome ClaimOutcome
 	respHeaders, err := s.http.Request(ctx, http.MethodPost, "/v1/claims/complete", body, &outcome, nil)
+	cacheKey := opts.Provider + ":" + opts.UserID
+	s.cacheMu.Lock()
+	// Clear on failure too: the claim may have committed before the response was lost.
+	delete(s.notFoundCache, cacheKey)
+	if err == nil {
+		s.resolvedLinkCache[cacheKey] = cachedLink{
+			principalID: outcome.PrincipalID,
+			cachedAt:    time.Now(),
+		}
+	}
+	s.cacheMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
 
 	parsedCtx := parseContextJSON(outcome.ContextJSON)
-	s.cacheMu.Lock()
-	s.resolvedLinkCache[opts.Provider+":"+opts.UserID] = cachedLink{
-		principalID: outcome.PrincipalID,
-		cachedAt:    time.Now(),
-	}
-	s.cacheMu.Unlock()
 
 	if !outcome.IdempotentReplay || s.runHooksOnReplay {
 		switch outcome.Outcome {
@@ -589,12 +770,17 @@ func (s *AnonSessionServer) resolveCanonicalPrincipalID(ctx context.Context, pro
 	key := provider + ":" + userID
 	s.cacheMu.RLock()
 	hit, hasHit := s.resolvedLinkCache[key]
+	notFoundAt, knownNotFound := s.notFoundCache[key]
 	s.cacheMu.RUnlock()
 
 	if hasHit && time.Since(hit.cachedAt) < time.Minute {
 		return hit.principalID, nil
 	}
+	if knownNotFound && time.Since(notFoundAt) < s.notFoundCacheTTL {
+		return "", nil
+	}
 
+	lookupStarted := time.Now()
 	res, err := s.ResolveProviderUser(ctx, provider, userID)
 	if err != nil {
 		if hasHit {
@@ -609,9 +795,35 @@ func (s *AnonSessionServer) resolveCanonicalPrincipalID(ctx context.Context, pro
 			principalID: *res.PrincipalID,
 			cachedAt:    time.Now(),
 		}
+		delete(s.notFoundCache, key)
 		s.cacheMu.Unlock()
 		return *res.PrincipalID, nil
 	}
 
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	// A claim that finished during the lookup is newer than this answer.
+	if link, ok := s.resolvedLinkCache[key]; ok && !link.cachedAt.Before(lookupStarted) {
+		return link.principalID, nil
+	}
+	if s.notFoundCacheTTL > 0 {
+		s.rememberNotFoundLocked(key)
+	}
 	return "", nil
+}
+
+func (s *AnonSessionServer) rememberNotFoundLocked(key string) {
+	now := time.Now()
+	if len(s.notFoundCache) >= maxNotFoundEntries {
+		for k, at := range s.notFoundCache {
+			if now.Sub(at) >= s.notFoundCacheTTL {
+				delete(s.notFoundCache, k)
+			}
+		}
+		// Still full of live entries: start over, which only costs extra lookups.
+		if len(s.notFoundCache) >= maxNotFoundEntries {
+			clear(s.notFoundCache)
+		}
+	}
+	s.notFoundCache[key] = now
 }

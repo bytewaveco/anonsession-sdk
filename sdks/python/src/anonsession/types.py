@@ -33,6 +33,14 @@ ClaimMode: TypeAlias = Literal["redirect", "embedded", "handoff", "deferred"]
 #: Lifecycle state of an AnonSession principal (``prn_...``).
 PrincipalStatus: TypeAlias = Literal["active", "claimed", "merged", "expired", "revoked"]
 
+#: Filter accepted by ``export_principals()``. ``"all"`` also includes merged, expired and revoked
+#: principals.
+PrincipalExportFilter: TypeAlias = Literal["all", "anonymous", "claimed"]
+
+#: Lifecycle state of an exported principal. ``"anonymous"`` is ``"active"`` in
+#: :data:`PrincipalStatus`.
+ExportedPrincipalState: TypeAlias = Literal["anonymous", "claimed", "merged", "expired", "revoked"]
+
 #: Event types delivered with ``X-AnonSession-Event`` and ``X-AnonSession-Signature``.
 WebhookEventType: TypeAlias = Literal[
     "principal.promoted",
@@ -373,6 +381,43 @@ class HandoffPollResponse:
 
 
 @dataclass(frozen=True)
+class HandoffPreviewResult:
+    """Response payload returned by ``POST /v1/claims/handoff/preview``.
+
+    Attributes:
+        handoff_id: Claim ticket identifier (``clm_...``).
+        principal_id: Guest principal identifier (``prn_...``). Look up the guest's work by this ID.
+        context: Server-controlled JSON context attached to the guest.
+        expires_at: Claim code expiry Unix timestamp in seconds.
+        status: Always ``"pending"``. Codes in any other state raise an error.
+    """
+
+    handoff_id: str
+    principal_id: str
+    context: JsonObject
+    expires_at: int
+    status: Literal["pending"]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HandoffPreviewResult:
+        """Deserialize a :class:`HandoffPreviewResult` from a raw JSON mapping.
+
+        Args:
+            data: Decoded JSON object returned by ``POST /v1/claims/handoff/preview``.
+
+        Returns:
+            Parsed :class:`HandoffPreviewResult`.
+        """
+        return cls(
+            handoff_id=str(data["handoff_id"]),
+            principal_id=str(data["principal_id"]),
+            context=dict(data["context"]),
+            expires_at=int(data["expires_at"]),
+            status=data["status"],
+        )
+
+
+@dataclass(frozen=True)
 class DeferredClaimCreated:
     """Response payload returned by ``POST /v1/claims/deferred``.
 
@@ -457,6 +502,123 @@ class PrincipalInfo:
 
 
 @dataclass(frozen=True)
+class ExportedIdentity:
+    """Provider user linked to an :class:`ExportedPrincipal`.
+
+    Attributes:
+        provider: Auth provider slug (for example ``"workos"``, ``"clerk"``, ``"twitch"``).
+        external_id: The provider's user ID, as passed to ``claim(user_id=...)``. It is not a
+            ``prn_...`` ID.
+        linked_at: Link Unix timestamp in seconds.
+    """
+
+    provider: str
+    external_id: str
+    linked_at: int
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExportedIdentity:
+        """Deserialize an :class:`ExportedIdentity` from a raw JSON mapping.
+
+        Args:
+            data: Decoded JSON object from an exported principal's ``identities``.
+
+        Returns:
+            Parsed :class:`ExportedIdentity`.
+        """
+        return cls(
+            provider=str(data["provider"]),
+            external_id=str(data["external_id"]),
+            linked_at=int(data["linked_at"]),
+        )
+
+
+@dataclass(frozen=True)
+class ExportedPrincipal:
+    """One principal in a :class:`PrincipalExportResult`.
+
+    Attributes:
+        id: Principal identifier (``prn_...``).
+        state: Lifecycle state of the principal.
+        merged_into_id: Surviving principal identifier when ``state == "merged"``, otherwise
+            ``None``. The linked identities are listed on that principal.
+        created_at: Creation Unix timestamp in seconds.
+        expires_at: Expiry Unix timestamp in seconds of an unclaimed guest. Ignore it once claimed
+            or merged.
+        claimed_at: Claim Unix timestamp in seconds, or ``None`` if never claimed.
+        identities: Provider users linked to this principal.
+    """
+
+    id: str
+    state: ExportedPrincipalState
+    merged_into_id: str | None
+    created_at: int
+    expires_at: int
+    claimed_at: int | None
+    identities: list[ExportedIdentity]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExportedPrincipal:
+        """Deserialize an :class:`ExportedPrincipal` from a raw JSON mapping.
+
+        Args:
+            data: Decoded JSON object from an export page's ``principals``.
+
+        Returns:
+            Parsed :class:`ExportedPrincipal`.
+        """
+        merged_into = data["merged_into_id"]
+        claimed_at = data["claimed_at"]
+        return cls(
+            id=str(data["id"]),
+            state=data["state"],
+            merged_into_id=str(merged_into) if merged_into is not None else None,
+            created_at=int(data["created_at"]),
+            expires_at=int(data["expires_at"]),
+            claimed_at=int(claimed_at) if claimed_at is not None else None,
+            identities=[ExportedIdentity.from_dict(i) for i in data["identities"]],
+        )
+
+
+@dataclass(frozen=True)
+class PrincipalExportResult:
+    """One page returned by ``GET /v1/principals/export``.
+
+    Attributes:
+        project_id: Exported project identifier (``prj_...``).
+        exported_at: Unix timestamp in seconds at which this page was read.
+        principals: This page's principals in ascending ID order.
+        next_cursor: ``cursor`` for the next page, or ``None`` on the last page.
+        has_more: ``True`` when another page exists.
+    """
+
+    project_id: str
+    exported_at: int
+    principals: list[ExportedPrincipal]
+    next_cursor: str | None
+    has_more: bool
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PrincipalExportResult:
+        """Deserialize a :class:`PrincipalExportResult` from a raw JSON mapping.
+
+        Args:
+            data: Decoded JSON object returned by ``GET /v1/principals/export``.
+
+        Returns:
+            Parsed :class:`PrincipalExportResult`.
+        """
+        next_cursor = data["next_cursor"]
+        return cls(
+            project_id=str(data["project_id"]),
+            exported_at=int(data["exported_at"]),
+            principals=[ExportedPrincipal.from_dict(p) for p in data["principals"]],
+            next_cursor=str(next_cursor) if next_cursor is not None else None,
+            has_more=bool(data["has_more"]),
+        )
+
+
+@dataclass(frozen=True)
 class ResolveProviderResponse:
     """Response payload returned by ``POST /v1/principals/resolve``.
 
@@ -500,6 +662,12 @@ class AuthenticatedUserInput:
         external_id: Optional canonical AnonSession principal ID (``prn_...``) already stored on
             your provider's ``external_id`` field. When prefixed with ``prn_``, ``resolve()``
             skips ``/v1/principals/resolve`` completely.
+
+            Warning: ``resolve()`` trusts this value as the user's identity. Set it only from an
+            immutable, server-controlled source: your own database, or a verified provider claim
+            that only your backend can write. Never use a user-editable attribute (such as Clerk
+            ``unsafeMetadata`` or Auth0 ``user_metadata``) or anything from the request, because a
+            user could enter another user's ``prn_...`` ID.
         email: Optional user email address (used for deferred claim verification when
             ``email_verified`` is ``True``).
         email_verified: Whether your auth provider verified ownership of ``email``.

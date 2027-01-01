@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -75,5 +76,18 @@ func TestStaleGenerationAbortsRefreshAndAcquireWithoutHTTP(t *testing.T) {
 	}
 	if rt, _ := storage.GetItem("anonsession.refresh_token"); rt != "asr_new" {
 		t.Fatalf("newer refresh token must remain untouched, got %q", rt)
+	}
+}
+
+func TestNotFoundCacheIsBounded(t *testing.T) {
+	s := NewServer(ServerOptions{ProjectID: "prj_1", SecretKey: "sk_test"})
+	for i := range maxNotFoundEntries + 10 {
+		s.rememberNotFoundLocked(strconv.Itoa(i))
+		if len(s.notFoundCache) > maxNotFoundEntries {
+			t.Fatalf("cache grew to %d entries", len(s.notFoundCache))
+		}
+	}
+	if _, ok := s.notFoundCache[strconv.Itoa(maxNotFoundEntries+9)]; !ok {
+		t.Fatal("newest entry was not stored")
 	}
 }

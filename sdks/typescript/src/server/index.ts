@@ -22,13 +22,16 @@ import type {
   AuthenticatedUserInput,
   ClaimOutcome,
   DeferredClaimCreated,
+  HandoffPreviewResult,
   JsonObject,
   JsonValue,
   MintSessionResponse,
+  PrincipalExportResult,
   PrincipalInfo,
   RedirectClaimStarted,
   ResolveProviderResponse,
   SessionTransport,
+  VerifyRequestResult,
 } from '../types.js'
 import type { WebhookHandlers } from '../webhook.js'
 
@@ -114,6 +117,14 @@ export interface AnonSessionServerOptions {
    * Optional expected JWT `iss` claim override (default: `${baseUrl}/v1/projects/${projectId}`).
    */
   expectedIssuer?: string
+  /** Time in milliseconds before refreshing cached keys (default 300,000). */
+  jwksCacheTtlMs?: number
+  /** Maximum total key age in milliseconds on error (default 3,600,000). Zero disables fallback. */
+  jwksMaxStaleMs?: number
+  /** Minimum interval between unknown-key refreshes in milliseconds (default 30,000). */
+  jwksKidMissCooldownMs?: number
+  /** Allowed clock skew in seconds for JWT expiry and not-before checks (default 30). */
+  clockToleranceSec?: number
   /**
    * Optional default webhook signing secret (`whsec_...`) used by {@link AnonSessionServer.handleWebhook}.
    */
@@ -152,6 +163,22 @@ export interface ServerMintSessionOptions {
    * Deterministic deduplication key returning the same active principal across reconnects.
    */
   dedupeKey?: string
+}
+
+/** Filters for a single page of {@link AnonSessionServer.exportPrincipals}. */
+export interface ExportPrincipalsOptions {
+  /** Number of rows per page, from 1 to 500 (default 100). */
+  limit?: number
+  /** Opaque next_cursor from the preceding page. Omit on the first call. */
+  cursor?: string
+  /** The default, all, also includes merged, expired and revoked principals. */
+  state?: 'all' | 'anonymous' | 'claimed'
+}
+
+/** Code supplied to {@link AnonSessionServer.previewHandoff}. */
+export interface PreviewHandoffOptions {
+  /** Human-entered code (XXXX-YYYY) from the originating device. */
+  claimCode: string
 }
 
 /**
@@ -285,7 +312,7 @@ function parseContextJson(raw: string): JsonObject {
 /**
  * Non-invasive, provider-agnostic server SDK for AnonSession.
  *
- * Verifies anonymous JWTs locally with zero network hops, pairs with any existing auth library (or no auth at all)
+ * Verifies anonymous JWTs locally with cached keys, pairs with any existing auth library (or no auth at all)
  * via {@link resolve}, runs all four atomic claim flows via {@link claim}, and verifies signed webhook events via {@link handleWebhook}.
  */
 export class AnonSessionServer {
@@ -295,7 +322,10 @@ export class AnonSessionServer {
   private readonly onPromote?: AnonSessionServerOptions['onPromote']
   private readonly onMerge?: AnonSessionServerOptions['onMerge']
   private readonly runHooksOnReplay: boolean
-  private readonly resolvedLinkCache = new Map<string, { principalId: string; cachedAt: number }>()
+  private readonly resolvedLinkCache = new Map<
+    string,
+    { principalId: string | null; expiresAt: number }
+  >()
 
   /**
    * Creates a provider-agnostic AnonSession server helper bound to your project.
@@ -313,6 +343,10 @@ export class AnonSessionServer {
       jwksUrl: `${baseUrl}/v1/projects/${opts.projectId}/.well-known/jwks.json`,
       expectedIssuer: opts.expectedIssuer ?? `${baseUrl}/v1/projects/${opts.projectId}`,
       expectedAudience: opts.projectId,
+      cacheTtlMs: opts.jwksCacheTtlMs,
+      maxStaleMs: opts.jwksMaxStaleMs,
+      kidMissCooldownMs: opts.jwksKidMissCooldownMs,
+      clockToleranceSec: opts.clockToleranceSec,
       fetchImpl: opts.fetchImpl,
     })
     this.webhookSecret = opts.webhookSecret
@@ -333,37 +367,66 @@ export class AnonSessionServer {
   }
 
   /**
-   * Extracts and locally verifies an anonymous `Authorization: Bearer` JWT from an incoming HTTP request with zero upstream hops.
-   *
-   * Works standalone with no auth provider configured.
-   *
-   * @param req - Incoming HTTP request.
-   * @returns Verified {@link AnonymousSession}, or `null` when absent or invalid.
+   * Reloads the project signing keys immediately, sharing any in-flight refresh.
+   * Rejects on failure even when cached keys are still usable.
+   */
+  refreshJwks(): Promise<void> {
+    return this.jwks.refreshKeys()
+  }
+
+  /**
+   * Verifies an incoming Bearer JWT, returning null for all verification failures.
+   * Use {@link verifyRequestWithResult} to distinguish outages from rejected tokens.
    */
   async verifyRequest(req: Request): Promise<AnonymousSession | null> {
+    const result = await this.verifyRequestWithResult(req)
+
+    return result.status === 'verified' ? result.session : null
+  }
+
+  /**
+   * Verifies a guest Bearer JWT and distinguishes missing credentials, invalid tokens
+   * and unavailable verification. Fail closed on unavailable and retry later.
+   * A known cached key within the stale window can still verify during an outage.
+   */
+  async verifyRequestWithResult(req: Request): Promise<VerifyRequestResult> {
     const bearer = extractBearerFromRequest(req)
 
-    if (!bearer) return null
+    if (!bearer) return { status: 'missing' }
 
     try {
       const claims = await this.verifyToken(bearer)
 
       return {
-        kind: 'anonymous',
-        principalId: claims.sub,
-        isAnonymous: true,
-        context: claims.ctx ?? {},
-        expiresAt: claims.exp,
-        claims,
+        status: 'verified',
+        session: {
+          kind: 'anonymous',
+          principalId: claims.sub,
+          isAnonymous: true,
+          context: claims.ctx ?? {},
+          expiresAt: claims.exp,
+          claims,
+        },
       }
-    } catch {
-      return null
+    } catch (error) {
+      if (
+        error instanceof AnonSessionError &&
+        error.status === 401 &&
+        error.code !== 'jwks_fetch_failed'
+      ) {
+        return { status: 'invalid', error }
+      }
+
+      return { status: 'unavailable', error }
     }
   }
 
   /**
    * Resolves a single canonical {@link AppSession} (`authenticated` or `anonymous`) by combining an optional user
    * from your existing auth library with AnonSession's local JWKS verification and `provider_links` graph.
+   *
+   * **Warning:** Only pass `externalId` from an immutable, server-controlled store or claim.
+   * A `prn_...` value bypasses lookup. Never trust user-editable IdP attributes or request data.
    *
    * Authenticated users always take precedence over anonymous tokens. Omit `authenticatedUser` (or pass `null`) for guest-only routes.
    *
@@ -469,6 +532,24 @@ export class AnonSessionServer {
   }
 
   /**
+   * Exports one live page of project principals and provider identities using the secret key.
+   * Pass next_cursor as cursor until has_more is false. Protect exported account data.
+   */
+  async exportPrincipals(opts: ExportPrincipalsOptions = {}): Promise<PrincipalExportResult> {
+    const query = new URLSearchParams()
+    if (opts.limit !== undefined) query.set('limit', String(opts.limit))
+    if (opts.cursor !== undefined) query.set('cursor', opts.cursor)
+    if (opts.state !== undefined) query.set('state', opts.state)
+
+    const { data } = await this.http.request<PrincipalExportResult>(
+      'GET',
+      `/v1/principals/export${query.size ? `?${query}` : ''}`,
+    )
+
+    return data
+  }
+
+  /**
    * Revokes a principal and all of its active refresh-token families (`POST /v1/principals/:id/revoke`).
    *
    * @param principalId - Target principal identifier (`prn_...`).
@@ -544,11 +625,26 @@ export class AnonSessionServer {
   }
 
   /**
+   * Previews a pending handoff with the project secret key without consuming the code.
+   * Show the signed-in user what they will claim and require confirmation before {@link claim}.
+   * @throws {AnonSessionError} When the code cannot be claimed or the request is rate limited.
+   */
+  async previewHandoff({ claimCode }: PreviewHandoffOptions): Promise<HandoffPreviewResult> {
+    const { data } = await this.http.request<HandoffPreviewResult>(
+      'POST',
+      '/v1/claims/handoff/preview',
+      { body: { claim_code: claimCode } },
+    )
+
+    return data
+  }
+
+  /**
    * Atomically claims an anonymous principal into your authenticated user account across any of the four claim flows.
    *
    * Call this inside your existing auth callback, post-signup route, or claim handler:
    * - Pass `state` for Flow A (`redirect`).
-   * - Pass `claimCode` for Flow C (`handoff`: extensions, CLIs, mobile, agents).
+   * - After preview and explicit confirmation, pass `claimCode` for Flow C (`handoff`: extensions, CLIs, mobile, agents).
    * - Pass `deferredToken` for Flow D (`deferred`: receipt emails / SMS links).
    * - Omit all three for Flow B (`embedded`: Clerk `<SignUp />`, modals) using the `as_refresh` cookie or `refreshToken`.
    *
@@ -607,10 +703,7 @@ export class AnonSessionServer {
     )
     const context = parseContextJson(outcome.context_json)
 
-    this.resolvedLinkCache.set(`${opts.provider}:${opts.userId}`, {
-      principalId: outcome.principal_id,
-      cachedAt: Date.now(),
-    })
+    this.cacheLink(JSON.stringify([opts.provider, opts.userId]), outcome.principal_id)
 
     if (!outcome.idempotent_replay || this.runHooksOnReplay) {
       if (outcome.outcome === 'promoted' && this.onPromote) {
@@ -673,37 +766,48 @@ export class AnonSessionServer {
     return dispatchWebhook(req, { ...opts, secret })
   }
 
+  private cacheLink(key: string, principalId: string | null): void {
+    // Bound memory even when many different users have no links.
+    this.resolvedLinkCache.delete(key)
+    if (this.resolvedLinkCache.size >= 4096) {
+      this.resolvedLinkCache.delete(this.resolvedLinkCache.keys().next().value!)
+    }
+    this.resolvedLinkCache.set(key, {
+      principalId,
+      expiresAt: Date.now() + (principalId === null ? 5_000 : 60_000),
+    })
+  }
+
   private async resolveCanonicalPrincipalId(
     provider: string,
     userId: string,
   ): Promise<string | null> {
-    const cacheKey = `${provider}:${userId}`
+    const cacheKey = JSON.stringify([provider, userId])
     const hit = this.resolvedLinkCache.get(cacheKey)
 
-    if (hit && Date.now() - hit.cachedAt < 60_000) {
-      return hit.principalId
-    }
+    if (hit && Date.now() < hit.expiresAt) return hit.principalId
 
+    let res: ResolveProviderResponse
     try {
-      const res = await this.resolveProviderUser(provider, userId)
-
-      if (res.found && res.principal_id) {
-        this.resolvedLinkCache.set(cacheKey, {
-          principalId: res.principal_id,
-          cachedAt: Date.now(),
-        })
-
-        return res.principal_id
-      }
-
-      return null
+      res = await this.resolveProviderUser(provider, userId)
     } catch (err) {
-      if (hit) {
-        return hit.principalId
-      }
-
+      // Preserve the positive fallback, but never extend a cached miss during an outage.
+      const cached = this.resolvedLinkCache.get(cacheKey)
+      if (cached?.principalId) return cached.principalId
       throw err
     }
+
+    // A concurrent claim may have replaced the entry while the lookup was in flight.
+    const latest = this.resolvedLinkCache.get(cacheKey)
+    if (latest !== hit && latest?.principalId) return latest.principalId
+
+    if (res.found && res.principal_id) {
+      this.cacheLink(cacheKey, res.principal_id)
+      return res.principal_id
+    }
+    if (res.found === false) this.cacheLink(cacheKey, null)
+
+    return null
   }
 }
 

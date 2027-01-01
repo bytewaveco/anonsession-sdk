@@ -1,12 +1,20 @@
 # AnonSession SDKs
 
-**Non-invasive anonymous sessions and progressive account upgrades for any auth stack, or no auth at all.**
-Keep Clerk, WorkOS AuthKit, Auth0, Better Auth, Auth.js, Supabase, Firebase, Cognito, Okta, custom OAuth, or zero auth.
-AnonSession gives human visitors and autonomous AI agents a stable `prn_...` identity in one request,
-verifies it locally with zero network hops (`ES256`, `RS256`, and Post-Quantum `ML-DSA-44` / `ML-DSA-65`),
-and atomically promotes or merges it when they sign in.
+Give a guest or AI agent a stable `prn_...` ID and keep their work when they sign in.
+AnonSession promotes that ID for a new account or merges it into an existing account.
+Your app can verify guest JWTs locally once it has cached the project signing keys.
 
-[Docs](https://anonsession.com/docs/) · [SDKs](#sdks) · [Claim flows](#claim-flows) · [Auth providers](#auth-providers) · [Development](#development)
+**Sign-in is backend-asserted.** AnonSession runs alongside WorkOS, Clerk, Auth0, OIDC,
+or your own authentication system. It never proxies or replaces your identity provider.
+Your backend verifies the sign-in and supplies the provider and user ID. Keep project
+secret keys and webhook secrets on the server.
+
+**Release status.** The `0.3.x` line is pre-1.0. APIs can change between releases.
+Pin the package version you test, review changes before upgrading, and check the
+language README for supported helpers. This branch can include features ahead of a
+published package.
+
+[Docs](https://anonsession.com/docs/) · [SDKs](#sdks) · [Claim flows](#claim-flows) · [Auth providers](#auth-providers) · [Development](#development) · [Report a vulnerability](SECURITY.md) · [Security overview](https://anonsession.com/security/)
 
 ---
 
@@ -28,7 +36,7 @@ and atomically promotes or merges it when they sign in.
 | **Dart / Flutter** | `anonsession` | `dart pub add anonsession` | [`sdks/dart`](sdks/dart/README.md) | 100% pure-Dart (zero `dart:io` imports), works on Flutter Web/iOS/Android/Desktop & Dart servers, `public_member_api_docs` enforced |
 | **C++20** | `anonsession::anonsession` | CMake / vcpkg / Conan | [`sdks/cpp`](sdks/cpp/README.md) | Modern C++20, `-Wall -Wextra -Wpedantic` clean, OpenSSL 3.0–4.x (native OpenSSL 3.5+/4.x ML-DSA) + injectable `HttpTransport` |
 
-Every SDK implements the same wire protocol, local zero-hop JWKS verifier (`ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`),
+Every SDK implements the same wire protocol, local verification with cached JWKS (`ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`),
 automatic SHA-256 Proof-of-Work solver, PKCE human claim handoffs, all four claim ceremonies, and constant-time HMAC-SHA256 webhook verification.
 
 ---
@@ -99,8 +107,24 @@ See each language's directory under `sdks/<lang>/README.md` for full server, cli
 | :----------- | :-------------------------------------------------- | :------------------------------------------------------------------------- |
 | **Redirect** | Same-browser OAuth login (WorkOS, Auth0, OAuth 2.0) | `startRedirectClaim` / `start_redirect_claim` → `claim(..., { state })`    |
 | **Embedded** | In-page modal signup (`Clerk <SignUp />`, modals)   | `claim(req, { provider, userId })`                                         |
-| **Handoff**  | Extensions, mobile apps, CLIs, autonomous AI agents | `claim(null, { claimCode, provider, userId })`                             |
+| **Handoff**  | Extensions, mobile apps, CLIs, autonomous AI agents | `previewHandoff({ claimCode })` → user confirmation → `claim(null, { claimCode, provider, userId })` |
 | **Deferred** | Async receipt email or SMS links days later         | `createDeferredClaim` / `create_deferred_claim` → `claim(..., { deferredToken })` |
+
+Same-browser claims need the guest's `as_refresh` cookie or an explicit refresh token.
+For a handoff, call `POST /v1/claims/handoff/preview` from your backend after sign-in.
+Show the guest work to the user before they confirm. Preview leaves the code pending.
+
+**Check the actor on every request.** A guest JWT can still be valid after promotion
+for the rest of its lifetime (`access_ttl_seconds`, 10 minutes by default). The guest and
+account share a principal ID. Require `actor.kind === 'authenticated'` for account access.
+
+## Data portability
+
+Use TypeScript's `anon.exportPrincipals({ state: 'all' })` or call
+`GET /v1/principals/export` with a server key. Pass `next_cursor` back as `cursor` while
+`has_more` is true. Retain each principal's `id`, `merged_into_id` and `identities` to
+rebuild ownership and provider mappings outside AnonSession. See the
+[TypeScript export loop](sdks/typescript/README.md#export-principal-mappings).
 
 ## Auth providers
 

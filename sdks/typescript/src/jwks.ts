@@ -316,8 +316,22 @@ export function peekUnverifiedJwtClaims(token: string): UnverifiedJwtPeek | null
 /**
  * Zero-hop local JWKS verifier supporting `ES256`, `RS256`, and RFC 9964 Post-Quantum `ML-DSA-44` / `ML-DSA-65`.
  *
- * Caches keys in memory, coalesces concurrent fetches, rate-limits unknown-`kid` refetches, and serves
- * bounded stale keys during upstream outages to prevent thundering-herd logouts.
+ * ### Key rotation & outage resilience
+ * - Keys are cached in memory for `cacheTtlMs` (default 5 minutes) and concurrent fetches are coalesced.
+ * - During zero-downtime key rotation (including `ES256` -> `ML-DSA-44` / `ML-DSA-65` transitions), the server
+ *   publishes both active and retiring keys in `/.well-known/jwks.json`. Presenting a token with an unseen `kid`
+ *   triggers a forced refetch subject to `kidMissCooldownMs` (default 30 seconds), or call {@link JwksVerifier.refreshKeys}
+ *   (or `server.refreshJwks()`) to force an immediate refresh.
+ * - If an upstream JWKS fetch fails, previously cached keys continue verifying tokens for up to `maxStaleMs`
+ *   (default 1 hour) to avoid thundering-herd logouts.
+ *
+ * ### Custom / self-hosted deployments & export limits
+ * - Point `jwksUrl` (`https://<host>/v1/projects/<project_id>/.well-known/jwks.json`) and `expectedIssuer`
+ *   (`https://<host>/v1/projects/<project_id>`) at `https://api.anonsession.com` or any compatible custom/Docker
+ *   AnonSession deployment whose `ANONSESSION_ISSUER_BASE` matches `expectedIssuer`.
+ * - For offboarding or reconciling local ownership tables, call `server.exportPrincipals()`
+ *   (`GET /v1/principals/export` with `sk_...`). Each page returns `1..500` principals (`limit`, default `100`)
+ *   with `next_cursor` / `has_more` pagination, linked `identities`, and `merged_into_id`.
  */
 export class JwksVerifier {
   private readonly jwksUrl: string
@@ -332,7 +346,8 @@ export class JwksVerifier {
 
   private cachedKeys: Map<string, JwkKey> = new Map()
   private cachedAt = 0
-  private lastForcedRefreshAt = 0
+  private lastForcedRefreshAt = -Infinity
+  private lastRefreshError: AnonSessionError | null = null
   private inflightRefresh: Promise<void> | null = null
 
   /**
@@ -348,6 +363,13 @@ export class JwksVerifier {
     this.maxStaleMs = opts.maxStaleMs ?? 60 * 60_000
     this.kidMissCooldownMs = opts.kidMissCooldownMs ?? 30_000
     this.clockToleranceSec = opts.clockToleranceSec ?? 30
+    if (
+      ![this.cacheTtlMs, this.maxStaleMs, this.kidMissCooldownMs, this.clockToleranceSec].every(
+        Number.isFinite,
+      )
+    ) {
+      throw new RangeError('JWKS timing options must be finite')
+    }
     this.fetchImpl = opts.fetchImpl ?? globalThis.fetch.bind(globalThis)
     this.customVerify = opts.verifyAlgorithm
   }
@@ -356,7 +378,7 @@ export class JwksVerifier {
    * Fetches and replaces the cached JWKS key map from `jwksUrl`, coalescing concurrent refreshes.
    *
    * @returns Promise that resolves once the key cache has been updated.
-   * @throws {AnonSessionError} When the JWKS endpoint returns a non-2xx response.
+   * @throws {AnonSessionError} When the JWKS cannot be fetched or decoded.
    */
   async refreshKeys(): Promise<void> {
     if (this.inflightRefresh) {
@@ -379,48 +401,60 @@ export class JwksVerifier {
       const doc = (await res.json()) as JwksDocument
       const next = new Map<string, JwkKey>()
 
-      for (const k of doc.keys ?? []) {
+      if (!Array.isArray(doc?.keys)) {
+        throw new AnonSessionError(502, 'jwks_fetch_failed', 'Invalid JWKS document')
+      }
+
+      for (const k of doc.keys) {
         if (k.kid) next.set(k.kid, k)
       }
 
       this.cachedKeys = next
       this.cachedAt = Date.now()
-    })().finally(() => {
-      this.inflightRefresh = null
-    })
+      this.lastRefreshError = null
+    })()
+      .catch((error: unknown) => {
+        this.lastRefreshError =
+          error instanceof AnonSessionError && error.code === 'jwks_fetch_failed'
+            ? error
+            : new AnonSessionError(503, 'jwks_fetch_failed', 'Unable to load project signing keys')
+        throw this.lastRefreshError
+      })
+      .finally(() => {
+        this.inflightRefresh = null
+      })
 
     return this.inflightRefresh
   }
 
   private async getKey(kid: string): Promise<JwkKey | undefined> {
     const now = Date.now()
-    const age = now - this.cachedAt
-    const stale = age > this.cacheTtlMs
+    const key = this.cachedKeys.get(kid)
 
-    if (this.cachedKeys.size === 0 || stale) {
+    if (this.cachedKeys.size === 0 || now - this.cachedAt >= this.cacheTtlMs) {
       try {
         await this.refreshKeys()
       } catch (err) {
-        if (this.cachedKeys.size === 0 || age > this.maxStaleMs) {
-          throw err
-        }
+        if (!key || this.maxStaleMs <= 0 || Date.now() - this.cachedAt > this.maxStaleMs) throw err
+        return key
       }
+      return this.cachedKeys.get(kid)
     }
 
-    let key = this.cachedKeys.get(kid)
+    if (key) return key
 
-    if (!key && Date.now() - this.lastForcedRefreshAt >= this.kidMissCooldownMs) {
-      this.lastForcedRefreshAt = Date.now()
-
-      try {
-        await this.refreshKeys()
-        key = this.cachedKeys.get(kid)
-      } catch {
-        return undefined
-      }
+    // A failed key rotation check cannot establish that a token is invalid.
+    // Share its result across concurrent misses and retain the failure during cooldown.
+    if (this.inflightRefresh) {
+      await this.inflightRefresh
+    } else if (now - this.lastForcedRefreshAt >= this.kidMissCooldownMs) {
+      this.lastForcedRefreshAt = now
+      await this.refreshKeys()
+    } else if (this.lastRefreshError) {
+      throw this.lastRefreshError
     }
 
-    return key
+    return this.cachedKeys.get(kid)
   }
 
   /**
@@ -451,6 +485,14 @@ export class JwksVerifier {
       }
     } catch {
       throw new AnonSessionError(401, 'malformed_jwt', 'JWT header is not valid base64url JSON')
+    }
+
+    if (
+      !header ||
+      typeof header !== 'object' ||
+      (header.kid !== undefined && typeof header.kid !== 'string')
+    ) {
+      throw new AnonSessionError(401, 'malformed_jwt', 'Invalid JWT header')
     }
 
     const preCheck = validateJwtHeaderPolicy(header.alg, header.kid, undefined)
@@ -510,6 +552,10 @@ export class JwksVerifier {
       }
     } catch {
       throw new AnonSessionError(401, 'malformed_jwt', 'JWT payload is not valid base64url JSON')
+    }
+
+    if (!claims || typeof claims !== 'object') {
+      throw new AnonSessionError(401, 'malformed_jwt', 'Invalid JWT payload')
     }
 
     const nowSec = Math.floor(Date.now() / 1000)

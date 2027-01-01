@@ -21,6 +21,12 @@
     "AGENTS.md"
   ],
   "rules": [
+    "AnonSession uses a backend-asserted model alongside WorkOS, Clerk, Auth0 or OIDC. It never proxies or replaces your IdP. Verify sign-in on your backend before supplying the provider and user ID.",
+    "Mint guest sessions lazily on the first write or meaningful action. Avoid landing-page mints. Handle HTTP 402 credits_exhausted by preserving work, offering sign-in and pausing mint retries.",
+    "For same-browser claims use the as_refresh cookie or explicit refresh token. For handoffs call previewHandoff (POST /v1/claims/handoff/preview) after sign-in, show what the code would link and require user confirmation before claim().",
+    "After signup check actor.kind or isAnonymous on every request. Guest JWTs with anon: true share the promoted account's prn_... and remain valid until expiry (access_ttl_seconds defaults to 10 minutes). Require authenticated access for account operations.",
+    "Only pass externalId to resolve() for signed-in users from an immutable, server-controlled store or claim. Never use user-editable IdP attributes or client-supplied values.",
+    "For portability, page through GET /v1/principals/export with the project secret key. Keep merged_into_id and identities, following next_cursor while has_more is true.",
     "Never expose ANONSESSION_SECRET_KEY (sk_...) or ANONSESSION_WEBHOOK_SECRET (whsec_...) in browser or client code; only ANONSESSION_PK (pk_...) is public.",
     "Verify guest JWTs locally using the SDK server verifier (verifyRequest, verifyHeaders, or resolve) against cached JWKS instead of making a network call on every request.",
     "Make onMerge and onPromote callbacks idempotent because retrying claim() with the same proof replays them after linking.",

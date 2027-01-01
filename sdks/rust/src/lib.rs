@@ -1,16 +1,110 @@
 //! # AnonSession Rust SDK
 //!
-//! Provider-agnostic anonymous sessions and progressive account upgrades for Rust backends,
-//! CLIs, and autonomous AI agents.
+//! Guest sessions for people and AI agents. They use your app before signing up, and their work moves
+//! to their account when they sign in.
 //!
-//! - **Zero-hop local JWT verification** via [`JwksVerifier`] supporting `ES256`, `RS256`,
-//!   and pure-Rust Post-Quantum FIPS 204 `ML-DSA-44` / `ML-DSA-65` (RFC 9964).
-//! - **Provider-agnostic server helper** via [`AnonSessionServer`] that works standalone or
-//!   alongside WorkOS, Clerk, Auth0, Keycloak, OIDC, or custom auth.
-//! - **Resilient client** via [`AnonSessionClient`] with single-flight refresh coalescing,
-//!   transient-error identity preservation, automatic SHA-256 Proof-of-Work solving, and PKCE
-//!   human claim handoffs.
-//! - **Signed webhook verification** via [`verify_webhook_request`] and [`handle_webhook`].
+//! AnonSession works with **WorkOS, Clerk, Auth0, Keycloak, any OIDC provider, or your own auth**. It
+//! never calls or replaces them: your backend verifies the sign-in as it does today, then passes the
+//! provider name and user ID to this crate.
+//!
+//! - [`AnonSessionServer`] verifies guest tokens, resolves one principal ID for guests and signed-in
+//!   users, claims guests, and verifies webhooks. It reads [`http::HeaderMap`](::http::HeaderMap), as
+//!   used by Axum, Hyper, Tonic, and other frameworks built on `http` 1.x.
+//! - [`AnonSessionClient`] gives CLIs and agents a guest session, with token refresh, Proof-of-Work,
+//!   and claim codes for a person to enter.
+//! - [`JwksVerifier`] checks `ES256`, `RS256`, and post-quantum `ML-DSA-44` / `ML-DSA-65` tokens
+//!   locally with cached keys, in pure Rust without a system OpenSSL.
+//!
+//! # Quickstart
+//!
+//! ```no_run
+//! use anonsession::{
+//!     AnonSessionServer, AnonSessionServerOptions, AppSession, AuthenticatedUserInput, ClaimOptions,
+//! };
+//! use http::HeaderMap;
+//!
+//! # async fn run(headers: HeaderMap, signed_in_user_id: Option<String>) -> anonsession::Result<()> {
+//! let anon = AnonSessionServer::new(AnonSessionServerOptions::new("prj_...", "sk_..."));
+//!
+//! // Use "workos", "clerk", "auth0", or any stable name for your own provider.
+//! let user = signed_in_user_id.map(|user_id| AuthenticatedUserInput {
+//!     provider: "workos".into(),
+//!     user_id,
+//!     ..Default::default()
+//! });
+//!
+//! match anon.resolve(&headers, user.as_ref()).await? {
+//!     Some(AppSession::Authenticated(user)) => println!("signed in as {}", user.principal_id),
+//!     Some(AppSession::Anonymous(guest)) => println!("guest {}", guest.principal_id),
+//!     None => println!("no session"),
+//! }
+//!
+//! // After sign-in, move the guest to the account.
+//! if let Some(user) = user {
+//!     let claim = anon
+//!         .claim(
+//!             Some(&headers),
+//!             ClaimOptions {
+//!                 provider: user.provider,
+//!                 user_id: user.user_id,
+//!                 ..Default::default()
+//!             },
+//!         )
+//!         .await?;
+//!     println!("account principal: {}", claim.principal_id);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Confirm a claim code
+//!
+//! [`AnonSessionServer::preview_handoff`] looks up a code without using it. Show the person what they
+//! are about to claim, and claim only after they confirm:
+//!
+//! ```no_run
+//! # async fn run(anon: anonsession::AnonSessionServer, code: &str) -> anonsession::Result<()> {
+//! let preview = anon.preview_handoff(code).await?;
+//! println!("Claim the work saved by {}?", preview.principal_id);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Export your data
+//!
+//! [`AnonSessionServer::export_principals`] pages through every principal and the provider users linked
+//! to it, for backups or to leave AnonSession:
+//!
+//! ```no_run
+//! use anonsession::ExportPrincipalsOptions;
+//!
+//! # async fn run(anon: anonsession::AnonSessionServer) -> anonsession::Result<()> {
+//! let mut opts = ExportPrincipalsOptions::default();
+//! loop {
+//!     let page = anon.export_principals(opts.clone()).await?;
+//!     for principal in &page.principals {
+//!         println!("{} {:?}", principal.id, principal.identities);
+//!     }
+//!     if !page.has_more {
+//!         break;
+//!     }
+//!     opts.cursor = page.next_cursor;
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! # Security
+//!
+//! - **Set [`AuthenticatedUserInput::external_id`] only from an immutable, server-controlled store or
+//!   claim.** [`AnonSessionServer::resolve`] trusts it, so a user who can edit it can take over another
+//!   user's data. Leave it `None` if unsure.
+//! - **Guest tokens outlive the claim.** They stay valid until they expire, and a promoted account
+//!   keeps the guest's principal ID. Match on [`AppSession`] or call [`AppSession::is_anonymous`].
+//!   Never treat a matching `principal_id` as proof of sign-in.
+//! - **Return errors from [`MergeHook`] and handle the merge webhook too** with
+//!   [`AnonSessionServer::verify_webhook`], so a failed database write is not lost. See
+//!   [`AnonSessionServer::claim`] for which claims can be repeated.
 
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
@@ -53,17 +147,18 @@ pub use pow::{
 };
 pub use server::{
     AnonSessionServer, AnonSessionServerOptions, ClaimOptions, ClaimResult,
-    CreateDeferredClaimOptions, MergeHook, MergeHookEvent, MintedSession, PromoteHook,
-    PromoteHookEvent, ServerMintSessionOptions, StartRedirectClaimOptions,
+    CreateDeferredClaimOptions, ExportPrincipalsOptions, MergeHook, MergeHookEvent, MintedSession,
+    PromoteHook, PromoteHookEvent, ServerMintSessionOptions, StartRedirectClaimOptions,
 };
 pub use types::{
     AbuseMode, AnonJwtClaims, AnonSessionWebhookEvent, AnonymousSession, AppSession,
     AuthenticatedSession, AuthenticatedUserInput, ClaimMode, ClaimOutcome, ClaimOutcomeKind,
-    DeferredClaimCreated, HandoffClaimStarted, HandoffPollResponse, HandoffStatus, JsonObject,
-    MintSessionResponse, PowChallengeResponse, PrincipalExpiredWebhookEvent, PrincipalInfo,
-    PrincipalMergedWebhookEvent, PrincipalPromotedWebhookEvent, PrincipalStatus,
-    RedirectClaimStarted, RefreshSessionResponse, ResolveProviderResponse, SessionTransport,
-    SigningAlg,
+    DeferredClaimCreated, ExportedIdentity, ExportedPrincipal, ExportedPrincipalState,
+    HandoffClaimStarted, HandoffPollResponse, HandoffPreviewResult, HandoffStatus, JsonObject,
+    MintSessionResponse, PowChallengeResponse, PrincipalExpiredWebhookEvent, PrincipalExportFilter,
+    PrincipalExportResult, PrincipalInfo, PrincipalMergedWebhookEvent,
+    PrincipalPromotedWebhookEvent, PrincipalStatus, RedirectClaimStarted, RefreshSessionResponse,
+    ResolveProviderResponse, SessionTransport, SigningAlg,
 };
 pub use webhook::{
     handle_webhook, verify_webhook_request, verify_webhook_signature, AnyWebhookHandler, BoxFuture,

@@ -9,6 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
+from urllib.parse import urlencode
 
 import httpx
 
@@ -39,8 +40,11 @@ from .types import (
     AuthenticatedUserInput,
     ClaimOutcome,
     DeferredClaimCreated,
+    HandoffPreviewResult,
     JsonObject,
     MintSessionResponse,
+    PrincipalExportFilter,
+    PrincipalExportResult,
     PrincipalInfo,
     RedirectClaimStarted,
     ResolveProviderResponse,
@@ -233,6 +237,75 @@ def _build_claim_body(
     return body
 
 
+def _export_path(
+    limit: int | None,
+    cursor: str | None,
+    state: PrincipalExportFilter | None,
+) -> str:
+    params = {"limit": limit, "cursor": cursor, "state": state}
+    query = urlencode({k: v for k, v in params.items() if v is not None})
+    return f"/v1/principals/export?{query}" if query else "/v1/principals/export"
+
+
+_LINK_TTL_SEC = 60.0
+_MAX_NOT_FOUND_ENTRIES = 10_000
+
+_LinkKey = tuple[str, str]
+
+
+class _LinkCache:
+    """Remembers which principal a provider user is linked to, or that there is none."""
+
+    def __init__(self, not_found_ttl_ms: int) -> None:
+        self._not_found_ttl_sec = not_found_ttl_ms / 1000.0
+        self._lock = threading.Lock()
+        self._links: dict[_LinkKey, tuple[str, float]] = {}
+        self._not_found: dict[_LinkKey, float] = {}
+
+    def get(self, key: _LinkKey) -> tuple[bool, str | None]:
+        """Return ``(known, principal_id)`` from entries that have not expired."""
+        now = time.monotonic()
+        with self._lock:
+            link = self._links.get(key)
+            if link is not None and now - link[1] < _LINK_TTL_SEC:
+                return True, link[0]
+            missed_at = self._not_found.get(key)
+            return missed_at is not None and self._is_live(missed_at, now), None
+
+    def get_stale(self, key: _LinkKey) -> str | None:
+        """Return the last known link of any age, for use when a lookup fails."""
+        with self._lock:
+            link = self._links.get(key)
+            return link[0] if link is not None else None
+
+    def store_link(self, key: _LinkKey, principal_id: str) -> None:
+        with self._lock:
+            self._links[key] = (principal_id, time.monotonic())
+            self._not_found.pop(key, None)
+
+    def store_not_found(self, key: _LinkKey, lookup_started: float) -> str | None:
+        """Record a miss, unless a claim linked the user during the lookup. Return that link."""
+        with self._lock:
+            link = self._links.get(key)
+            if link is not None and link[1] >= lookup_started:
+                return link[0]
+            if self._not_found_ttl_sec > 0:
+                now = time.monotonic()
+                if len(self._not_found) >= _MAX_NOT_FOUND_ENTRIES:
+                    # Starting over when every entry is still live only costs extra lookups.
+                    live = {k: t for k, t in self._not_found.items() if self._is_live(t, now)}
+                    self._not_found = live if len(live) < _MAX_NOT_FOUND_ENTRIES else {}
+                self._not_found[key] = now
+            return None
+
+    def forget_not_found(self, key: _LinkKey) -> None:
+        with self._lock:
+            self._not_found.pop(key, None)
+
+    def _is_live(self, missed_at: float, now: float) -> bool:
+        return now - missed_at < self._not_found_ttl_sec
+
+
 class AnonSessionServer:
     """Non-invasive, provider-agnostic synchronous server SDK for AnonSession.
 
@@ -254,6 +327,10 @@ class AnonSessionServer:
         run_hooks_on_replay: bool = True,
         http_client: httpx.Client | None = None,
         verify_algorithm: SyncVerifyFn | None = None,
+        jwks_cache_ttl_ms: int = 300_000,
+        jwks_stale_if_error_ms: int = 3_600_000,
+        clock_skew_sec: int = 30,
+        resolve_not_found_cache_ttl_ms: int = 5_000,
     ) -> None:
         """Create a provider-agnostic synchronous AnonSession server helper.
 
@@ -271,6 +348,17 @@ class AnonSessionServer:
                 hooks recover on retry (default: ``True``).
             http_client: Optional custom :class:`httpx.Client`.
             verify_algorithm: Optional custom signature verifier callback.
+            jwks_cache_ttl_ms: How long signing keys are used before they are fetched again
+                (default: ``300_000``).
+            jwks_stale_if_error_ms: Maximum age of cached signing keys that may still be used while
+                they cannot be refreshed (default: ``3_600_000``). Age counts from the last
+                successful fetch, so a value at or below ``jwks_cache_ttl_ms`` has no effect.
+            clock_skew_sec: Leeway in seconds for token ``exp`` and ``nbf`` checks (default:
+                ``30``).
+            resolve_not_found_cache_ttl_ms: How long :meth:`resolve` remembers that a user has no
+                linked guest (default: ``60_000``). ``0`` looks the user up on every request.
+                :meth:`claim` clears the entry in this process only, so other processes can keep
+                reporting ``principal_linked=False`` for a newly linked user until it expires.
         """
         normalized_base = base_url.rstrip("/")
         self._owns_client = http_client is None
@@ -289,6 +377,9 @@ class AnonSessionServer:
             jwks_url=f"{normalized_base}/v1/projects/{project_id}/.well-known/jwks.json",
             expected_issuer=expected_issuer or f"{normalized_base}/v1/projects/{project_id}",
             expected_audience=project_id,
+            cache_ttl_ms=jwks_cache_ttl_ms,
+            max_stale_ms=jwks_stale_if_error_ms,
+            clock_tolerance_sec=clock_skew_sec,
             http_client=self._raw_client,
             verify_algorithm=verify_algorithm,
         )
@@ -296,8 +387,7 @@ class AnonSessionServer:
         self._on_promote = on_promote
         self._on_merge = on_merge
         self._run_hooks_on_replay = run_hooks_on_replay
-        self._cache_lock = threading.Lock()
-        self._resolved_link_cache: dict[str, tuple[str, float]] = {}
+        self._links = _LinkCache(resolve_not_found_cache_ttl_ms)
 
     def close(self) -> None:
         """Close the underlying HTTP client if owned by this instance."""
@@ -311,6 +401,17 @@ class AnonSessionServer:
     def __exit__(self, *_args: object) -> None:
         """Exit the context manager and close any owned HTTP connection pool."""
         self.close()
+
+    def refresh_jwks(self) -> None:
+        """Fetch the project signing keys now, for example at startup or after a key rotation.
+
+        Cached keys are kept when the fetch fails.
+
+        Raises:
+            AnonSessionError: When the JWKS endpoint returns a non-2xx response.
+            httpx.HTTPError: When the JWKS endpoint cannot be reached.
+        """
+        self._jwks.refresh_keys()
 
     def verify_token(self, token: str) -> AnonJwtClaims:
         """Verify an anonymous Bearer JWT locally against the cached project JWKS.
@@ -364,6 +465,15 @@ class AnonSessionServer:
 
         Authenticated users always take precedence over anonymous Bearer tokens. Omit
         ``authenticated_user`` (or pass ``None``) for guest-only routes.
+
+        Warning:
+            A ``prn_...`` ``authenticated_user.external_id`` is trusted as the user's identity
+            without any check. Read it only from an immutable, server-controlled store or claim. A
+            user who can edit it can take over another user's principal. Leave it ``None`` if
+            unsure, and the user is looked up instead.
+
+        A guest token issued before a claim stays valid until it expires. Check ``kind`` or
+        ``is_anonymous``, not ``principal_id``, to decide whether someone is signed in.
 
         Args:
             headers: Incoming HTTP request headers.
@@ -481,6 +591,33 @@ class AnonSessionServer:
         resp = self._http.request("GET", f"/v1/principals/{principal_id}")
         return PrincipalInfo.from_dict(resp.data)
 
+    def export_principals(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        state: PrincipalExportFilter | None = None,
+    ) -> PrincipalExportResult:
+        """Read one page of the project's principals and the provider users linked to them.
+
+        Use it for backups or to move off AnonSession. To read everything, pass ``next_cursor``
+        back as ``cursor`` until ``has_more`` is ``False``. Pages read live data in ascending ID
+        order, so a principal claimed after its page was read keeps its earlier state.
+
+        Args:
+            limit: Principals per page, from 1 to 500 (API default: 100).
+            cursor: ``next_cursor`` from the previous page. Omit it for the first page.
+            state: ``"all"`` (default), ``"anonymous"`` or ``"claimed"``.
+
+        Returns:
+            One :class:`PrincipalExportResult` page.
+
+        Raises:
+            AnonSessionError: When the secret key or a parameter is rejected.
+        """
+        resp = self._http.request("GET", _export_path(limit, cursor, state))
+        return PrincipalExportResult.from_dict(resp.data)
+
     def revoke_principal(self, principal_id: str) -> None:
         """Revoke a principal and all of its active refresh-token families.
 
@@ -561,6 +698,30 @@ class AnonSessionServer:
         resp = self._http.request("POST", "/v1/claims/deferred", body=body)
         return DeferredClaimCreated.from_dict(resp.data)
 
+    def preview_handoff(self, claim_code: str) -> HandoffPreviewResult:
+        """Look up a pending Flow C claim code without using or changing it.
+
+        Show the signed-in person what they are about to claim, and call :meth:`claim` with the same
+        code only after they confirm. Previews and handoff claims share one rate limit per project
+        and calling IP, so also limit attempts per user in your app.
+
+        Args:
+            claim_code: Human-entered claim code (``XXXX-YYYY``).
+
+        Returns:
+            :class:`HandoffPreviewResult` describing the guest.
+
+        Raises:
+            AnonSessionError: ``404 claim_code_not_found`` for an unknown code, ``409`` for an
+                expired or used code, or ``429`` after too many attempts.
+        """
+        resp = self._http.request(
+            "POST",
+            "/v1/claims/handoff/preview",
+            body={"claim_code": claim_code},
+        )
+        return HandoffPreviewResult.from_dict(resp.data)
+
     def claim(
         self,
         headers: HeadersLike | None,
@@ -582,6 +743,16 @@ class AnonSessionServer:
         - Pass ``claim_code`` for Flow C (``handoff``).
         - Pass ``deferred_token`` for Flow D (``deferred``).
         - Omit all three for Flow B (``embedded``) using ``as_refresh`` or ``refresh_token``.
+
+        If a hook raises, the error propagates although the claim itself is complete. Repeating a
+        handoff or deferred claim for the same user replays the outcome and runs the hook again. A
+        claim revokes the guest's refresh token, so an embedded claim cannot be repeated, and a
+        redirect claim only for a short time. Handle the ``principal.promoted`` and
+        ``principal.merged`` webhooks to recover in every flow.
+
+        Guest tokens issued before the claim stay valid until they expire, and a promoted account
+        keeps the guest's ``principal_id``. Never treat a matching ``principal_id`` as proof of
+        sign-in.
 
         Args:
             headers: Incoming HTTP request headers (for reading ``as_refresh`` on
@@ -616,15 +787,16 @@ class AnonSessionServer:
             skip_email_check=skip_email_check,
             refresh_token=refresh_token,
         )
-        resp = self._http.request("POST", "/v1/claims/complete", body=body)
+        cache_key = (provider, user_id)
+        try:
+            resp = self._http.request("POST", "/v1/claims/complete", body=body)
+        finally:
+            # Also on failure: the claim may have committed before the response was lost.
+            self._links.forget_not_found(cache_key)
         outcome = ClaimOutcome.from_dict(resp.data)
         context = _parse_context_json(outcome.context_json)
 
-        with self._cache_lock:
-            self._resolved_link_cache[f"{provider}:{user_id}"] = (
-                outcome.principal_id,
-                time.monotonic(),
-            )
+        self._links.store_link(cache_key, outcome.principal_id)
 
         if not outcome.idempotent_replay or self._run_hooks_on_replay:
             if outcome.outcome == "promoted" and self._on_promote is not None:
@@ -720,23 +892,23 @@ class AnonSessionServer:
         )
 
     def _resolve_canonical_principal_id(self, provider: str, user_id: str) -> str | None:
-        cache_key = f"{provider}:{user_id}"
-        with self._cache_lock:
-            hit = self._resolved_link_cache.get(cache_key)
-        if hit is not None and time.monotonic() - hit[1] < 60.0:
-            return hit[0]
+        cache_key = (provider, user_id)
+        known, principal_id = self._links.get(cache_key)
+        if known:
+            return principal_id
 
+        lookup_started = time.monotonic()
         try:
             res = self.resolve_provider_user(provider, user_id)
-            if res.found and res.principal_id:
-                with self._cache_lock:
-                    self._resolved_link_cache[cache_key] = (res.principal_id, time.monotonic())
-                return res.principal_id
-            return None
         except Exception:
-            if hit is not None:
-                return hit[0]
+            stale = self._links.get_stale(cache_key)
+            if stale is not None:
+                return stale
             raise
+        if res.found and res.principal_id:
+            self._links.store_link(cache_key, res.principal_id)
+            return res.principal_id
+        return self._links.store_not_found(cache_key, lookup_started)
 
 
 class AsyncAnonSessionServer:
@@ -760,6 +932,10 @@ class AsyncAnonSessionServer:
         run_hooks_on_replay: bool = True,
         http_client: httpx.AsyncClient | None = None,
         verify_algorithm: AsyncVerifyFn | None = None,
+        jwks_cache_ttl_ms: int = 300_000,
+        jwks_stale_if_error_ms: int = 3_600_000,
+        clock_skew_sec: int = 30,
+        resolve_not_found_cache_ttl_ms: int = 5_000,
     ) -> None:
         """Create a provider-agnostic asynchronous AnonSession server helper.
 
@@ -777,6 +953,17 @@ class AsyncAnonSessionServer:
                 hooks recover on retry (default: ``True``).
             http_client: Optional custom :class:`httpx.AsyncClient`.
             verify_algorithm: Optional custom sync/async signature verifier callback.
+            jwks_cache_ttl_ms: How long signing keys are used before they are fetched again
+                (default: ``300_000``).
+            jwks_stale_if_error_ms: Maximum age of cached signing keys that may still be used while
+                they cannot be refreshed (default: ``3_600_000``). Age counts from the last
+                successful fetch, so a value at or below ``jwks_cache_ttl_ms`` has no effect.
+            clock_skew_sec: Leeway in seconds for token ``exp`` and ``nbf`` checks (default:
+                ``30``).
+            resolve_not_found_cache_ttl_ms: How long :meth:`resolve` remembers that a user has no
+                linked guest (default: ``60_000``). ``0`` looks the user up on every request.
+                :meth:`claim` clears the entry in this process only, so other processes can keep
+                reporting ``principal_linked=False`` for a newly linked user until it expires.
         """
         normalized_base = base_url.rstrip("/")
         self._owns_client = http_client is None
@@ -795,6 +982,9 @@ class AsyncAnonSessionServer:
             jwks_url=f"{normalized_base}/v1/projects/{project_id}/.well-known/jwks.json",
             expected_issuer=expected_issuer or f"{normalized_base}/v1/projects/{project_id}",
             expected_audience=project_id,
+            cache_ttl_ms=jwks_cache_ttl_ms,
+            max_stale_ms=jwks_stale_if_error_ms,
+            clock_tolerance_sec=clock_skew_sec,
             http_client=self._raw_client,
             verify_algorithm=verify_algorithm,
         )
@@ -802,7 +992,7 @@ class AsyncAnonSessionServer:
         self._on_promote = on_promote
         self._on_merge = on_merge
         self._run_hooks_on_replay = run_hooks_on_replay
-        self._resolved_link_cache: dict[str, tuple[str, float]] = {}
+        self._links = _LinkCache(resolve_not_found_cache_ttl_ms)
 
     async def aclose(self) -> None:
         """Close the underlying async HTTP client if owned by this instance."""
@@ -816,6 +1006,17 @@ class AsyncAnonSessionServer:
     async def __aexit__(self, *_args: object) -> None:
         """Exit the async context manager and close any owned HTTP connection pool."""
         await self.aclose()
+
+    async def refresh_jwks(self) -> None:
+        """Fetch the project signing keys now, for example at startup or after a key rotation.
+
+        Cached keys are kept when the fetch fails.
+
+        Raises:
+            AnonSessionError: When the JWKS endpoint returns a non-2xx response.
+            httpx.HTTPError: When the JWKS endpoint cannot be reached.
+        """
+        await self._jwks.refresh_keys()
 
     async def verify_token(self, token: str) -> AnonJwtClaims:
         """Verify an anonymous Bearer JWT locally against the cached project JWKS.
@@ -869,6 +1070,15 @@ class AsyncAnonSessionServer:
 
         Authenticated users always take precedence over anonymous Bearer tokens. Omit
         ``authenticated_user`` (or pass ``None``) for guest-only routes.
+
+        Warning:
+            A ``prn_...`` ``authenticated_user.external_id`` is trusted as the user's identity
+            without any check. Read it only from an immutable, server-controlled store or claim. A
+            user who can edit it can take over another user's principal. Leave it ``None`` if
+            unsure, and the user is looked up instead.
+
+        A guest token issued before a claim stays valid until it expires. Check ``kind`` or
+        ``is_anonymous``, not ``principal_id``, to decide whether someone is signed in.
 
         Args:
             headers: Incoming HTTP request headers.
@@ -986,6 +1196,33 @@ class AsyncAnonSessionServer:
         resp = await self._http.request("GET", f"/v1/principals/{principal_id}")
         return PrincipalInfo.from_dict(resp.data)
 
+    async def export_principals(
+        self,
+        *,
+        limit: int | None = None,
+        cursor: str | None = None,
+        state: PrincipalExportFilter | None = None,
+    ) -> PrincipalExportResult:
+        """Read one page of the project's principals and the provider users linked to them.
+
+        Use it for backups or to move off AnonSession. To read everything, pass ``next_cursor``
+        back as ``cursor`` until ``has_more`` is ``False``. Pages read live data in ascending ID
+        order, so a principal claimed after its page was read keeps its earlier state.
+
+        Args:
+            limit: Principals per page, from 1 to 500 (API default: 100).
+            cursor: ``next_cursor`` from the previous page. Omit it for the first page.
+            state: ``"all"`` (default), ``"anonymous"`` or ``"claimed"``.
+
+        Returns:
+            One :class:`PrincipalExportResult` page.
+
+        Raises:
+            AnonSessionError: When the secret key or a parameter is rejected.
+        """
+        resp = await self._http.request("GET", _export_path(limit, cursor, state))
+        return PrincipalExportResult.from_dict(resp.data)
+
     async def revoke_principal(self, principal_id: str) -> None:
         """Revoke a principal and all of its active refresh-token families.
 
@@ -1070,6 +1307,30 @@ class AsyncAnonSessionServer:
         resp = await self._http.request("POST", "/v1/claims/deferred", body=body)
         return DeferredClaimCreated.from_dict(resp.data)
 
+    async def preview_handoff(self, claim_code: str) -> HandoffPreviewResult:
+        """Look up a pending Flow C claim code without using or changing it.
+
+        Show the signed-in person what they are about to claim, and call :meth:`claim` with the same
+        code only after they confirm. Previews and handoff claims share one rate limit per project
+        and calling IP, so also limit attempts per user in your app.
+
+        Args:
+            claim_code: Human-entered claim code (``XXXX-YYYY``).
+
+        Returns:
+            :class:`HandoffPreviewResult` describing the guest.
+
+        Raises:
+            AnonSessionError: ``404 claim_code_not_found`` for an unknown code, ``409`` for an
+                expired or used code, or ``429`` after too many attempts.
+        """
+        resp = await self._http.request(
+            "POST",
+            "/v1/claims/handoff/preview",
+            body={"claim_code": claim_code},
+        )
+        return HandoffPreviewResult.from_dict(resp.data)
+
     async def claim(
         self,
         headers: HeadersLike | None,
@@ -1091,6 +1352,16 @@ class AsyncAnonSessionServer:
         - Pass ``claim_code`` for Flow C (``handoff``).
         - Pass ``deferred_token`` for Flow D (``deferred``).
         - Omit all three for Flow B (``embedded``) using ``as_refresh`` or ``refresh_token``.
+
+        If a hook raises, the error propagates although the claim itself is complete. Repeating a
+        handoff or deferred claim for the same user replays the outcome and runs the hook again. A
+        claim revokes the guest's refresh token, so an embedded claim cannot be repeated, and a
+        redirect claim only for a short time. Handle the ``principal.promoted`` and
+        ``principal.merged`` webhooks to recover in every flow.
+
+        Guest tokens issued before the claim stay valid until they expire, and a promoted account
+        keeps the guest's ``principal_id``. Never treat a matching ``principal_id`` as proof of
+        sign-in.
 
         Args:
             headers: Incoming HTTP request headers (for reading ``as_refresh`` on
@@ -1125,14 +1396,16 @@ class AsyncAnonSessionServer:
             skip_email_check=skip_email_check,
             refresh_token=refresh_token,
         )
-        resp = await self._http.request("POST", "/v1/claims/complete", body=body)
+        cache_key = (provider, user_id)
+        try:
+            resp = await self._http.request("POST", "/v1/claims/complete", body=body)
+        finally:
+            # Also on failure: the claim may have committed before the response was lost.
+            self._links.forget_not_found(cache_key)
         outcome = ClaimOutcome.from_dict(resp.data)
         context = _parse_context_json(outcome.context_json)
 
-        self._resolved_link_cache[f"{provider}:{user_id}"] = (
-            outcome.principal_id,
-            time.monotonic(),
-        )
+        self._links.store_link(cache_key, outcome.principal_id)
 
         if not outcome.idempotent_replay or self._run_hooks_on_replay:
             if outcome.outcome == "promoted" and self._on_promote is not None:
@@ -1232,21 +1505,23 @@ class AsyncAnonSessionServer:
         )
 
     async def _resolve_canonical_principal_id(self, provider: str, user_id: str) -> str | None:
-        cache_key = f"{provider}:{user_id}"
-        hit = self._resolved_link_cache.get(cache_key)
-        if hit is not None and time.monotonic() - hit[1] < 60.0:
-            return hit[0]
+        cache_key = (provider, user_id)
+        known, principal_id = self._links.get(cache_key)
+        if known:
+            return principal_id
 
+        lookup_started = time.monotonic()
         try:
             res = await self.resolve_provider_user(provider, user_id)
-            if res.found and res.principal_id:
-                self._resolved_link_cache[cache_key] = (res.principal_id, time.monotonic())
-                return res.principal_id
-            return None
         except Exception:
-            if hit is not None:
-                return hit[0]
+            stale = self._links.get_stale(cache_key)
+            if stale is not None:
+                return stale
             raise
+        if res.found and res.principal_id:
+            self._links.store_link(cache_key, res.principal_id)
+            return res.principal_id
+        return self._links.store_not_found(cache_key, lookup_started)
 
 
 def create_anon_session(
@@ -1261,6 +1536,10 @@ def create_anon_session(
     run_hooks_on_replay: bool = True,
     http_client: httpx.Client | None = None,
     verify_algorithm: SyncVerifyFn | None = None,
+    jwks_cache_ttl_ms: int = 300_000,
+    jwks_stale_if_error_ms: int = 3_600_000,
+    clock_skew_sec: int = 30,
+    resolve_not_found_cache_ttl_ms: int = 5_000,
 ) -> AnonSessionServer:
     """Create a configured synchronous :class:`AnonSessionServer`.
 
@@ -1275,6 +1554,16 @@ def create_anon_session(
         run_hooks_on_replay: Whether to invoke hooks on idempotent claim replays.
         http_client: Optional custom :class:`httpx.Client`.
         verify_algorithm: Optional custom signature verifier callback.
+        jwks_cache_ttl_ms: How long signing keys are used before they are fetched again (default:
+            ``300_000``).
+        jwks_stale_if_error_ms: Maximum age of cached signing keys that may still be used while
+            they cannot be refreshed (default: ``3_600_000``). Age counts from the last
+            successful fetch, so a value at or below ``jwks_cache_ttl_ms`` has no effect.
+        clock_skew_sec: Leeway in seconds for token ``exp`` and ``nbf`` checks (default: ``30``).
+        resolve_not_found_cache_ttl_ms: How long ``resolve()`` remembers that a user has no
+            linked guest (default: ``60_000``). ``0`` looks the user up on every request.
+            ``claim()`` clears the entry in this process only, so other processes can keep
+            reporting ``principal_linked=False`` for a newly linked user until it expires.
 
     Returns:
         Configured :class:`AnonSessionServer` instance.
@@ -1290,6 +1579,10 @@ def create_anon_session(
         run_hooks_on_replay=run_hooks_on_replay,
         http_client=http_client,
         verify_algorithm=verify_algorithm,
+        jwks_cache_ttl_ms=jwks_cache_ttl_ms,
+        jwks_stale_if_error_ms=jwks_stale_if_error_ms,
+        clock_skew_sec=clock_skew_sec,
+        resolve_not_found_cache_ttl_ms=resolve_not_found_cache_ttl_ms,
     )
 
 
@@ -1305,6 +1598,10 @@ def create_async_anon_session(
     run_hooks_on_replay: bool = True,
     http_client: httpx.AsyncClient | None = None,
     verify_algorithm: AsyncVerifyFn | None = None,
+    jwks_cache_ttl_ms: int = 300_000,
+    jwks_stale_if_error_ms: int = 3_600_000,
+    clock_skew_sec: int = 30,
+    resolve_not_found_cache_ttl_ms: int = 5_000,
 ) -> AsyncAnonSessionServer:
     """Create a configured asynchronous :class:`AsyncAnonSessionServer`.
 
@@ -1319,6 +1616,16 @@ def create_async_anon_session(
         run_hooks_on_replay: Whether to invoke hooks on idempotent claim replays.
         http_client: Optional custom :class:`httpx.AsyncClient`.
         verify_algorithm: Optional custom sync/async signature verifier callback.
+        jwks_cache_ttl_ms: How long signing keys are used before they are fetched again (default:
+            ``300_000``).
+        jwks_stale_if_error_ms: Maximum age of cached signing keys that may still be used while
+            they cannot be refreshed (default: ``3_600_000``). Age counts from the last
+            successful fetch, so a value at or below ``jwks_cache_ttl_ms`` has no effect.
+        clock_skew_sec: Leeway in seconds for token ``exp`` and ``nbf`` checks (default: ``30``).
+        resolve_not_found_cache_ttl_ms: How long ``resolve()`` remembers that a user has no
+            linked guest (default: ``60_000``). ``0`` looks the user up on every request.
+            ``claim()`` clears the entry in this process only, so other processes can keep
+            reporting ``principal_linked=False`` for a newly linked user until it expires.
 
     Returns:
         Configured :class:`AsyncAnonSessionServer` instance.
@@ -1334,4 +1641,8 @@ def create_async_anon_session(
         run_hooks_on_replay=run_hooks_on_replay,
         http_client=http_client,
         verify_algorithm=verify_algorithm,
+        jwks_cache_ttl_ms=jwks_cache_ttl_ms,
+        jwks_stale_if_error_ms=jwks_stale_if_error_ms,
+        clock_skew_sec=clock_skew_sec,
+        resolve_not_found_cache_ttl_ms=resolve_not_found_cache_ttl_ms,
     )

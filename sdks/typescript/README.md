@@ -1,16 +1,11 @@
 # AnonSession
 
-**Non-invasive anonymous sessions and progressive account upgrades for any auth stack, or no auth at all.**
-Keep `@clerk/nextjs`, `@workos-inc/authkit-*`, Better Auth, Auth.js, custom OAuth,
-or zero auth. AnonSession gives human visitors and autonomous AI agents a stable
-`prn_...` identity in one request, verifies it locally with zero network hops,
-and atomically promotes or merges it when they sign in.
+Give guests and agents a stable `prn_...` ID before signup. When a guest signs up,
+their new account keeps that ID. When they sign into an existing account, AnonSession
+returns the surviving ID so your app can move the guest's work.
 
-A guest scans a QR code and donates in five seconds, or votes from a browser
-extension across streams. When they sign up later, AnonSession promotes their
-`prn_...` onto the new user with zero database row migration. When they sign
-into an existing account, it deterministically merges the guest principal into
-their canonical ID and fires your `onMerge` hook or webhook.
+Sign-in is **backend-asserted**. Your backend verifies the user with Clerk, WorkOS,
+Auth0, OIDC or your own system. AnonSession never proxies or replaces your IdP.
 
 [Docs](https://anonsession.com/docs/) · [Get started](#get-started) · [Plug into your auth](#plug-into-your-auth) · [Client & agents](#client-and-agents) · [Webhooks](#webhooks) · [Subpath exports](#subpath-exports)
 
@@ -39,133 +34,270 @@ export const anon = createAnonSession({
 })
 ```
 
-Verify anonymous requests locally with zero network hops after JWKS cache fill:
+### Browser quickstart
+
+Create one client per browser session. Start it on the first action worth saving.
+Each new guest costs one credit. Loading a landing page should never mint a session.
 
 ```ts
-// Works standalone with no auth library at all
-const guest = await anon.verifyRequest(req)
-if (!guest) return new Response('Unauthorized', { status: 401 })
+import { AnonSessionError } from 'anonsession'
+import { createAnonSessionClient } from 'anonsession/client'
 
-// Stable `prn_...` key for your database rows
-const ownerId = guest.principalId
-```
+export const guest = createAnonSessionClient({
+  baseUrl: '/api/anon',
+  publishableKey: process.env.NEXT_PUBLIC_ANONSESSION_PK!,
+  transport: 'cookie',
+  autoPow: true,
+  // getTurnstileToken: () => getFreshWidgetToken(),
+})
 
-## Plug into your auth
-
-Keep your existing auth SDK untouched. Pass the authenticated user it already
-gave you into `anon.resolve()` to get one stable `principalId`, and call
-`anon.claim()` once inside your existing post-login callback or signup route.
-
-### Clerk (`@clerk/nextjs`)
-
-```ts
-import { auth, clerkClient } from '@clerk/nextjs/server'
-
-import { anon } from './anon'
-
-// 1. On any API route, resolve one canonical principalId
-const { userId } = await auth()
-const actor = await anon.resolve(req, userId ? { provider: 'clerk', userId } : null)
-
-// 2. After <SignUp /> or <SignIn /> completes, claim the guest session
-const claim = await anon.claim(req, { provider: 'clerk', userId: userId! })
-if (claim.outcome === 'merged') {
-  await db.migrateOwner(claim.mergedFromPrincipalId!, claim.principalId)
-} else if (claim.shouldWriteExternalId) {
-  await (await clerkClient()).users.updateUser(userId!, { externalId: claim.principalId })
+export async function guestTokenForWrite() {
+  try {
+    return await guest.getAccessToken() // calls ensureSession() lazily
+  } catch (error) {
+    if (
+      error instanceof AnonSessionError &&
+      error.status === 402 &&
+      error.code === 'credits_exhausted'
+    ) {
+      return null // keep the draft locally and offer sign-in
+    }
+    throw error
+  }
 }
 ```
 
+Set up a same-origin reverse proxy for `/api/anon/v1/...` → `https://api.anonsession.com/v1/...`.
+Allow only the public POST routes you use, starting with `/sessions`, `/sessions/refresh`,
+`/sessions/revoke` and `/challenges/pow` under `/v1`. Add `/claims/redirect` if needed.
+Check the request origin and protect writes against CSRF. Forward the publishable key,
+original origin, JSON body and only the `as_refresh` cookie. Preserve upstream
+status, error body and `Set-Cookie` on mint, rotation and revocation. Disable caching.
+Keep the cookie `HttpOnly` and `Secure` in production, with a path covering both the proxy
+and your claim handler. Only the opaque refresh token belongs in that cookie.
+The browser keeps the short-lived access JWT in memory.
+
+- For Turnstile, supply `getTurnstileToken` with a fresh widget token for each mint.
+  With no widget token, `autoPow` defaults to true and solves `403 pow_required` or
+  `403 challenge_required`. A Turnstile-only project needs the widget.
+- On `402 credits_exhausted`, pause new guest creation until credits return. Avoid a
+  retry loop. Existing guests can still refresh and claim when mint credits run out.
+- `mintEndpoint` overrides minting alone. Cookie refresh still uses `baseUrl`.
+  If your backend mints with a secret key, enforce your own abuse controls.
+  A custom mint endpoint reports HTTP 402 as `mint_endpoint_402`.
+
+### Verify guest requests and monitor outages
+
+`anon.verifyRequest(req)` returns a verified guest or `null` for any failure.
+Use the detailed variant to count verification outages separately from bad credentials.
+
+```ts
+const result = await anon.verifyRequestWithResult(req)
+if (result.status === 'unavailable') {
+  metrics.increment('guest.verification_unavailable')
+  return new Response('Try again later', { status: 503 })
+}
+if (result.status !== 'verified') {
+  // 'missing' or 'invalid'
+  return new Response('Unauthorized', { status: 401 })
+}
+const ownerId = result.session.principalId
+```
+
+`createAnonSession` accepts `jwksCacheTtlMs` (300,000), `jwksMaxStaleMs` (3,600,000),
+`jwksKidMissCooldownMs` (30,000) and `clockToleranceSec` (30). The stale limit is
+the **total age** of cached keys during refresh failures. Set `jwksMaxStaleMs` to
+zero to disable stale fallback. Verification with a usable
+cached key can still succeed. Call `await anon.refreshJwks()` to warm the cache or
+check for rotation. It rejects on failure even if cached keys still work.
+
+## Plug into your auth
+
+**A principal ID alone never proves sign-in.** After promotion, a guest access JWT
+shares the account's `prn_...` and remains valid until expiry (`access_ttl_seconds`
+defaults to 10 minutes, plus any verifier clock tolerance). Check `actor.kind` or
+`isAnonymous` on each request. A verified `anon: true` token grants guest access only.
+Require an authenticated actor for account data and actions, even when IDs match.
+
+### Clerk (`@clerk/nextjs`)
+
+Call this helper from a write handler after Clerk has loaded. Pass the current
+`isSignedIn` value from `useAuth()`. Signed-in requests use Clerk's same-origin cookie.
+Keep the guest bearer off Clerk requests and third-party URLs.
+
+```ts
+import { guestTokenForWrite } from './guest'
+
+export async function saveDraft(text: string, isSignedIn: boolean | undefined) {
+  if (isSignedIn === undefined) throw new Error('Wait for Clerk to load')
+  const headers = new Headers({ 'Content-Type': 'application/json' })
+  if (!isSignedIn) {
+    const token = await guestTokenForWrite()
+    if (!token) return { saved: false, offerSignIn: true }
+    headers.set('Authorization', 'Bearer ' + token)
+  }
+  const response = await fetch('/api/drafts', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers,
+    body: JSON.stringify({ text }),
+  })
+  if (!response.ok) throw new Error('Draft save failed')
+  return { saved: true }
+}
+```
+
+On the server, allow guest access to this route and verify the Clerk session first.
+The database helpers below represent your application's own operations.
+
+```ts
+import { auth } from '@clerk/nextjs/server'
+
+import { anon } from './anon'
+
+const { userId } = await auth()
+const actor = await anon.resolve(
+  req,
+  userId ? { provider: 'clerk', userId, externalId: await db.principalFor('clerk', userId) } : null,
+)
+if (!actor) return new Response('Unauthorized', { status: 401 })
+// For account-only routes also require actor.kind === 'authenticated'.
+```
+
+**Only pass `externalId` from an immutable, server-controlled store or claim.**
+A `prn_...` value bypasses the provider lookup. Never use user-editable IdP attributes
+or a value from the request. Omit it if you have no trusted mapping. In that case,
+`resolve()` caches hits for 60 seconds and misses for five seconds per server instance.
+A successful `claim()` updates that instance immediately. Until linked, a signed-in
+actor has `principalLinked: false` and uses the provider user ID.
+
+Add these hooks to the server helper in `anon.ts`. Store the mapping idempotently
+and move guest-owned rows in a transaction. Propagate errors from both hooks.
+
+```ts
+export const anon = createAnonSession({
+  projectId: process.env.ANONSESSION_PROJECT_ID!,
+  secretKey: process.env.ANONSESSION_SECRET_KEY!,
+  webhookSecret: process.env.ANONSESSION_WEBHOOK_SECRET,
+  onPromote: async ({ provider, userId, principalId }) => {
+    await db.linkOnce(provider, userId, principalId)
+  },
+  onMerge: async ({ fromPrincipalId, toPrincipalId }) => {
+    await db.migrateOwner(fromPrincipalId, toPrincipalId)
+  },
+})
+```
+
+After Clerk sign-in or signup, make a separate CSRF-protected POST from the same
+browser when the visitor has a guest session. Read the verified Clerk user again.
+`claim(req, ...)` reads `as_refresh` from the request. Forward the clearing cookie
+and reset the browser client's in-memory credentials after success.
+
+```ts
+export async function POST(req: Request) {
+  const { userId } = await auth()
+  if (!userId) return new Response('Sign in first', { status: 401 })
+  const claim = await anon.claim(req, { provider: 'clerk', userId })
+  const headers = new Headers()
+  if (claim.clearCookieHeader) headers.append('Set-Cookie', claim.clearCookieHeader)
+  return Response.json({ principalId: claim.principalId }, { headers })
+}
+```
+
+A hook can fail after the upstream claim commits. Let the handler fail so the
+caller can retry with the same proof. Hooks run on idempotent replay by default.
+Use [signed webhooks](#webhooks) for recovery if the caller never retries.
+
 ### WorkOS AuthKit (`@workos-inc/authkit-nextjs`)
+
+Start a redirect with `anon.startRedirectClaim(req)`. Bind the returned state to
+your existing OAuth flow and validate the callback before completing the claim.
+Preserve your provider's own CSRF checks. Forward `clearCookieHeader` on success.
 
 ```ts
 import { withAuth } from '@workos-inc/authkit-nextjs'
 
 import { anon } from './anon'
 
-// 1. On any API route, pass externalId if synced to skip /resolve completely
 const { user } = await withAuth()
-const actor = await anon.resolve(
-  req,
-  user
-    ? { provider: 'workos', userId: user.id, externalId: user.externalId, email: user.email }
-    : null,
-)
-
-// 2. Inside your AuthKit callback, claim via redirect state, handoff code, or receipt token
+if (!user) return new Response('Sign in first', { status: 401 })
 const claim = await anon.claim(req, {
   provider: 'workos',
   userId: user.id,
-  email: user.email,
-  emailVerified: user.emailVerified,
-  state, // or claimCode / deferredToken / omit for embedded modal
-})
-```
-
-### Twitch, OAuth, Better Auth, or custom auth
-
-```ts
-// Deduplicate an unlinked Twitch extension viewer by opaque_user_id on your backend
-const { session } = await anon.mintSession({
-  dedupeKey: `twitch:${opaqueUserId}`,
-  context: { channelId },
-})
-
-// Later, when the viewer signs in with Twitch / GitHub / Discord / Better Auth:
-const claim = await anon.claim(null, {
-  claimCode, // from client.startHandoff()
-  provider: 'twitch',
-  userId: twitchUser.id,
+  state,
 })
 ```
 
 ## Client and agents
 
-Use `createAnonSessionClient` in browsers, extensions, mobile apps, CLIs, or
-autonomous AI agents. It defaults to `bearer` transport (works across origins
-and cookie-hostile runtimes), coalesces concurrent refreshes, preserves visitor
-identities across transient `5xx` errors, and automatically solves SHA-256
-Proof-of-Work challenges when `abuse_mode` is `pow` or `challenge`.
+For a CLI, extension or agent, the default `bearer` transport stores the refresh
+token through the configured `storage` adapter. Keep the polling secret on the
+originating device. Give the human only the code.
 
 ```ts
 import { createAnonSessionClient } from 'anonsession/client'
 
-const anon = createAnonSessionClient({
-  publishableKey: process.env.NEXT_PUBLIC_ANONSESSION_PK!,
-})
-
-const { principalId, accessToken } = await anon.ensureSession()
-
-await fetch('/api/votes', {
-  method: 'POST',
-  headers: { Authorization: `Bearer ${accessToken}` },
-  body: JSON.stringify({ matchId: 'm_123' }),
-})
+const client = createAnonSessionClient({ publishableKey: 'pk_...' })
+const handoff = await client.startHandoff()
+displayCode(handoff.claimCode)
+const outcome = await client.waitForHandoff(handoff)
 ```
 
-For extensions, CLIs, and autonomous agents that hand off claiming to a human in
-a browser tab:
+For Twitch or another trusted backend integration, you can also mint with
+`anon.mintSession({ dedupeKey: 'twitch:' + verifiedOpaqueUserId, context: { channelId } })`
+and pass the returned session to `client.hydrate(session)` before starting a handoff.
+
+### Preview and confirm a handoff
+
+After sign-in, accept the `claim_code` on your backend. Rate limit attempts per user.
+`previewHandoff` calls `POST /v1/claims/handoff/preview` without consuming the code.
 
 ```ts
-const handoff = await anon.startHandoff()
-// Send user to https://yourapp.com/claim?code=<handoff.claimCode>
-
-const outcome = await anon.waitForHandoff(handoff)
-// Enters terminal claimed state and clears guest credentials
+// Preview handler. Bind the code and preview to this signed-in user's server session.
+const preview = await anon.previewHandoff({ claimCode })
+const confirmationId = await pending.save(userId, {
+  claimCode,
+  handoffId: preview.handoff_id,
+  expiresAt: preview.expires_at,
+})
+return Response.json({
+  confirmationId,
+  summary: await db.guestSummary(preview.principal_id),
+  expiresAt: preview.expires_at,
+})
 ```
 
-For first-party web apps behind a same-site proxy or custom API subdomain, pass
-`transport: 'cookie'` to store only the rotating 32-byte opaque refresh token in
-an `HttpOnly` `as_refresh` cookie (never the JWT, and omitted from JSON bodies).
+Show a limited summary of the guest's work and the destination account. Require an
+explicit confirmation. Never complete a claim just because someone opens a link.
+In a separate CSRF-protected POST, verify the same account and retrieve the exact
+unexpired code bound to the confirmation from your server session. Use a unique
+confirmation ID per preview so multiple tabs cannot overwrite each other.
+
+```ts
+const confirmed = await pending.getConfirmed(userId, confirmationId)
+const claim = await anon.claim(null, {
+  claimCode: confirmed.claimCode,
+  provider: 'clerk',
+  userId,
+})
+```
+
+Preview and completion share a rate limit. Handle expiry or redemption between
+requests by asking for a fresh code. On redemption the polling client clears guest
+credentials and enters its claimed state.
 
 ## Claim flows
 
-| Flow         | When to use it                                      | How to call `anon.claim()`                                         |
-| :----------- | :-------------------------------------------------- | :----------------------------------------------------------------- |
-| **Redirect** | Same-browser OAuth login (WorkOS, Auth0, OAuth 2.0) | `anon.startRedirectClaim(req)` → `claim(req, { state, ... })`      |
-| **Embedded** | In-page modal signup (`Clerk <SignUp />`, modals)   | `claim(req, { provider, userId })`                                 |
-| **Handoff**  | Extensions, mobile apps, CLIs, autonomous AI agents | `claim(null, { claimCode, provider, userId })`                     |
-| **Deferred** | Async receipt email or SMS links days later         | `createDeferredClaim(prn)` → `claim(null, { deferredToken, ... })` |
+| Flow     | Proof                                                           | Completion                                                                    |
+| -------- | --------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| Redirect | OAuth state plus guest refresh cookie or explicit refresh token | `anon.claim(req, { state, provider, userId })`                                |
+| Embedded | Same-browser `as_refresh` cookie                                | `anon.claim(req, { provider, userId })`                                       |
+| Handoff  | Cross-device code, preview and confirmation                     | `anon.claim(null, { claimCode, provider, userId })`                           |
+| Deferred | Receipt token, with verified email when required                | `anon.claim(null, { deferredToken, provider, userId, email, emailVerified })` |
+
+For a same-browser bearer session, pass an explicit `refreshToken` for embedded
+or redirect claims over a protected backend route. A guest access JWT alone
+cannot complete the claim. A different device needs the handoff flow.
 
 ### Auth providers
 
@@ -221,7 +353,9 @@ Icons from [SVGL](https://svgl.app), [Simple Icons](https://simpleicons.org), [D
 
 ## Webhooks
 
-Handle promotions, merges, and unclaimed-session cleanup completely out-of-band.
+Use `principal.promoted` and `principal.merged` to recover missed hook work.
+Pass the unparsed request to `handleWebhook`. Reuse the same idempotent database
+operations as the hooks and only acknowledge delivery after they succeed.
 Every delivery is signed with a Stripe-style `X-AnonSession-Signature:
 t=<unix>,v1=<hmac_sha256_hex>` header using your project's `whsec_...` secret.
 
@@ -229,7 +363,7 @@ t=<unix>,v1=<hmac_sha256_hex>` header using your project's `whsec_...` secret.
 export async function POST(req: Request) {
   await anon.handleWebhook(req, {
     onPromoted: async (ev) => {
-      // Optional: sync ev.principalId to your auth provider's external_id
+      await db.linkOnce(ev.provider, ev.userId, ev.principalId)
     },
     onMerged: async (ev) => {
       await db.migrateOwner(ev.mergedFromPrincipalId, ev.principalId)
@@ -243,13 +377,37 @@ export async function POST(req: Request) {
 }
 ```
 
+## Export principal mappings
+
+Run `GET /v1/principals/export` from a trusted backend for a backup or migration.
+Each page reads live data, so reconcile concurrent claims before cutover. Use
+`state: 'all'` to retain merge pointers. Provider identities are on the surviving
+account. Protect this export like other account data.
+
+```ts
+let cursor: string | undefined
+for (;;) {
+  const page = await anon.exportPrincipals({ limit: 500, state: 'all', cursor })
+  for (const { id, merged_into_id, identities } of page.principals) {
+    await backup.savePrincipal(id, merged_into_id, identities)
+  }
+  if (!page.has_more) break
+  if (!page.next_cursor) throw new Error('Missing export cursor')
+  cursor = page.next_cursor
+}
+```
+
+`identities[].external_id` is the provider user ID supplied at claim time. Keep it
+together with its provider slug. The export maps owners to accounts. Back up the
+guest work stored in your own database separately.
+
 ## Subpath exports
 
-| Import               | Purpose                                                                                                                                                |
-| :------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `anonsession`        | Core types, `JwksVerifier` (`ES256`, `ML-DSA-44`, `ML-DSA-65`, `RS256`), `solvePowChallenge`, `verifyWebhookSignature`, `handleWebhook`                |
-| `anonsession/client` | Browser, extension, CLI, and agent client (`bearer` / `cookie`, Turnstile, auto-PoW, `mintEndpoint`, PKCE handoff)                                     |
-| `anonsession/server` | Provider-free `createAnonSession()` (`verifyRequest`, `resolve`, `mintSession`, `claim`, `startRedirectClaim`, `createDeferredClaim`, `handleWebhook`) |
+| Import               | Purpose                                                                                                                                                                                                                                |
+| :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `anonsession`        | Core types, `JwksVerifier` (`ES256`, `ML-DSA-44`, `ML-DSA-65`, `RS256`), `solvePowChallenge`, `verifyWebhookSignature`, `handleWebhook`                                                                                                |
+| `anonsession/client` | Browser, extension, CLI, and agent client (`bearer` / `cookie`, Turnstile, auto-PoW, `mintEndpoint`, PKCE handoff)                                                                                                                     |
+| `anonsession/server` | Provider-free `createAnonSession()` (`verifyRequest`, `verifyRequestWithResult`, `refreshJwks`, `resolve`, `mintSession`, `previewHandoff`, `exportPrincipals`, `claim`, `startRedirectClaim`, `createDeferredClaim`, `handleWebhook`) |
 
 ---
 
