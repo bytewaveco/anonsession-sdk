@@ -57,6 +57,12 @@ export const anon = createAnonSession({
 const guest = await anon.verifyRequest(req)
 ```
 
+[TypeScript 0.3.3](sdks/typescript/README.md) adds `createAnonSessionProxy` for same-origin
+cookie sessions and `client.startHandoff({ expectedEmail })` for a specific recipient.
+Supply verified provider email at completion. On the server, `exportPrincipals()`
+includes each principal’s JSON `context` and `deletePrincipal(id)` erases one principal
+and its sessions, tickets and links. Erase app-owned records separately.
+
 ### Python (`anonsession`)
 
 ```python

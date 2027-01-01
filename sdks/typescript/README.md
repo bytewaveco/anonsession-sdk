@@ -44,7 +44,7 @@ import { AnonSessionError } from 'anonsession'
 import { createAnonSessionClient } from 'anonsession/client'
 
 export const guest = createAnonSessionClient({
-  baseUrl: '/api/anon',
+  baseUrl: '/api/guest',
   publishableKey: process.env.NEXT_PUBLIC_ANONSESSION_PK!,
   transport: 'cookie',
   autoPow: true,
@@ -67,12 +67,26 @@ export async function guestTokenForWrite() {
 }
 ```
 
-Set up a same-origin reverse proxy for `/api/anon/v1/...` → `https://api.anonsession.com/v1/...`.
-Allow only the public POST routes you use, starting with `/sessions`, `/sessions/refresh`,
-`/sessions/revoke` and `/challenges/pow` under `/v1`. Add `/claims/redirect` if needed.
-Check the request origin and protect writes against CSRF. Forward the publishable key,
-original origin, JSON body and only the `as_refresh` cookie. Preserve upstream
-status, error body and `Set-Cookie` on mint, rotation and revocation. Disable caching.
+In 0.3.3, mount this Fetch handler in `app/api/guest/[...path]/route.ts` or pass a
+Web Request to it in your framework. Add the same exact HTTPS origin to the project.
+
+```ts
+import { createAnonSessionProxy } from 'anonsession/server'
+
+export const POST = createAnonSessionProxy({
+  publishableKey: process.env.NEXT_PUBLIC_ANONSESSION_PK!,
+  allowedOrigins: process.env.APP_ORIGIN!,
+})
+```
+
+The default `basePath` is `/api/guest`. The proxy checks the Origin and publishable
+Bearer key, then forwards only POSTs to `/v1/sessions`, its `/refresh` and `/revoke`
+routes, and `/v1/challenges/pow`. It sends only the `as_refresh` cookie upstream.
+Handle claims separately on the server. Pass an array to `allowedOrigins` for multiple
+origins. Set `trustedIpHeader: 'cf-connecting-ip'` only when your edge replaces that
+header and clients cannot reach the origin directly. By default no client IP is forwarded.
+Set `baseUrl` for a custom upstream or `fetchImpl` for a custom transport.
+
 Keep the cookie `HttpOnly` and `Secure` in production, with a path covering both the proxy
 and your claim handler. Only the opaque refresh token belongs in that cookie.
 The browser keeps the short-lived access JWT in memory.
@@ -168,6 +182,7 @@ if (!actor) return new Response('Unauthorized', { status: 401 })
 A `prn_...` value bypasses the provider lookup. Never use user-editable IdP attributes
 or a value from the request. Omit it if you have no trusted mapping. In that case,
 `resolve()` caches hits for 60 seconds and misses for five seconds per server instance.
+The cache holds up to 4,096 entries. Expired links cannot mask a lookup failure.
 A successful `claim()` updates that instance immediately. Until linked, a signed-in
 actor has `principalLinked: false` and uses the provider user ID.
 
@@ -248,6 +263,12 @@ For Twitch or another trusted backend integration, you can also mint with
 and pass the returned session to `client.hydrate(session)` before starting a handoff.
 
 ### Preview and confirm a handoff
+
+To bind a code to one recipient, call `client.startHandoff({ expectedEmail: 'ada@example.com' })`.
+The SDK sends `expected_email` and computes the lowercase hex SHA-256 challenge.
+Calling `startHandoff()` leaves the recipient open. In either case, keep the secret on
+the initiating device. For a bound code, pass `email` and `emailVerified` from the
+verified provider session to `anon.claim`. A mismatch returns `403 email_mismatch`.
 
 After sign-in, accept the `claim_code` on your backend. Rate limit attempts per user.
 `previewHandoff` calls `POST /v1/claims/handoff/preview` without consuming the code.
@@ -382,14 +403,14 @@ export async function POST(req: Request) {
 Run `GET /v1/principals/export` from a trusted backend for a backup or migration.
 Each page reads live data, so reconcile concurrent claims before cutover. Use
 `state: 'all'` to retain merge pointers. Provider identities are on the surviving
-account. Protect this export like other account data.
+account. Each record includes server-controlled JSON `context`. Protect this export like other account data.
 
 ```ts
 let cursor: string | undefined
 for (;;) {
   const page = await anon.exportPrincipals({ limit: 500, state: 'all', cursor })
-  for (const { id, merged_into_id, identities } of page.principals) {
-    await backup.savePrincipal(id, merged_into_id, identities)
+  for (const { id, merged_into_id, identities, context } of page.principals) {
+    await backup.savePrincipal(id, merged_into_id, identities, context)
   }
   if (!page.has_more) break
   if (!page.next_cursor) throw new Error('Missing export cursor')
@@ -401,13 +422,21 @@ for (;;) {
 together with its provider slug. The export maps owners to accounts. Back up the
 guest work stored in your own database separately.
 
+## Erase one principal
+
+After checking authorization and confirming the ID, call `await anon.deletePrincipal(principalId)`
+with the server helper. `DELETE /v1/principals/{principal_id}` returns
+`{ deleted: true, principal_id }` and removes sessions, tickets and provider links.
+A missing principal returns `404 principal_not_found`. Remove local mappings and app
+data separately. Deletion cannot invalidate a JWT that still verifies offline.
+
 ## Subpath exports
 
-| Import               | Purpose                                                                                                                                                                                                                                |
-| :------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `anonsession`        | Core types, `JwksVerifier` (`ES256`, `ML-DSA-44`, `ML-DSA-65`, `RS256`), `solvePowChallenge`, `verifyWebhookSignature`, `handleWebhook`                                                                                                |
-| `anonsession/client` | Browser, extension, CLI, and agent client (`bearer` / `cookie`, Turnstile, auto-PoW, `mintEndpoint`, PKCE handoff)                                                                                                                     |
-| `anonsession/server` | Provider-free `createAnonSession()` (`verifyRequest`, `verifyRequestWithResult`, `refreshJwks`, `resolve`, `mintSession`, `previewHandoff`, `exportPrincipals`, `claim`, `startRedirectClaim`, `createDeferredClaim`, `handleWebhook`) |
+| Import               | Purpose                                                                                                                                                                                                                                                               |
+| :------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `anonsession`        | Core types, `JwksVerifier` (`ES256`, `ML-DSA-44`, `ML-DSA-65`, `RS256`), `solvePowChallenge`, `verifyWebhookSignature`, `handleWebhook`                                                                                                                               |
+| `anonsession/client` | Browser, extension, CLI, and agent client (`bearer` / `cookie`, Turnstile, auto-PoW, `mintEndpoint`, PKCE handoff)                                                                                                                                                    |
+| `anonsession/server` | `createAnonSessionProxy`, `createAnonSession()` (`verifyRequest`, `verifyRequestWithResult`, `refreshJwks`, `resolve`, `mintSession`, `previewHandoff`, `exportPrincipals`, `deletePrincipal`, `claim`, `startRedirectClaim`, `createDeferredClaim`, `handleWebhook`) |
 
 ---
 

@@ -554,8 +554,13 @@ class AnonSessionClient:
         resp = self._http.request("POST", "/v1/claims/redirect", body=body)
         return RedirectClaimStarted.from_dict(resp.data)
 
-    def start_handoff(self) -> ActiveHandoff:
+    def start_handoff(self, *, expected_email: str | None = None) -> ActiveHandoff:
         """Start a PKCE cross-context handoff for CLIs, extensions, mobile apps, and agents.
+
+        Args:
+            expected_email: Optional email address that binds the claim code to one person. The app
+                can then complete the claim only for a user whose verified email matches, ignoring
+                case. Anyone else gets ``403 email_mismatch``.
 
         Returns:
             :class:`ActiveHandoff` containing ``handoff_id``, human ``claim_code``, locally kept
@@ -577,6 +582,8 @@ class AnonSessionClient:
             if refresh_token
             else {"code_challenge": challenge_hex}
         )
+        if expected_email is not None:
+            body["expected_email"] = expected_email
         resp = self._http.request("POST", "/v1/claims/handoff", body=body)
         started = HandoffClaimStarted.from_dict(resp.data)
         with self._lock:
@@ -1031,8 +1038,13 @@ class AsyncAnonSessionClient:
         resp = await self._http.request("POST", "/v1/claims/redirect", body=body)
         return RedirectClaimStarted.from_dict(resp.data)
 
-    async def start_handoff(self) -> ActiveHandoff:
+    async def start_handoff(self, *, expected_email: str | None = None) -> ActiveHandoff:
         """Start a PKCE cross-context handoff for CLIs, extensions, mobile apps, and agents.
+
+        Args:
+            expected_email: Optional email address that binds the claim code to one person. The app
+                can then complete the claim only for a user whose verified email matches, ignoring
+                case. Anyone else gets ``403 email_mismatch``.
 
         Returns:
             :class:`ActiveHandoff` containing ``handoff_id``, human ``claim_code``, locally kept
@@ -1055,6 +1067,8 @@ class AsyncAnonSessionClient:
             if refresh_token
             else {"code_challenge": challenge_hex}
         )
+        if expected_email is not None:
+            body["expected_email"] = expected_email
         resp = await self._http.request("POST", "/v1/claims/handoff", body=body)
         started = HandoffClaimStarted.from_dict(resp.data)
         if self._session_generation == gen:

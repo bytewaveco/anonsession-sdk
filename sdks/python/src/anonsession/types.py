@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, TypeAlias
 
 #: JSON primitive value supported inside AnonSession JWT claims and principal context.
@@ -547,6 +547,7 @@ class ExportedPrincipal:
             or merged.
         claimed_at: Claim Unix timestamp in seconds, or ``None`` if never claimed.
         identities: Provider users linked to this principal.
+        context: Server-controlled JSON context attached to the principal.
     """
 
     id: str
@@ -556,6 +557,7 @@ class ExportedPrincipal:
     expires_at: int
     claimed_at: int | None
     identities: list[ExportedIdentity]
+    context: JsonObject = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExportedPrincipal:
@@ -577,6 +579,7 @@ class ExportedPrincipal:
             expires_at=int(data["expires_at"]),
             claimed_at=int(claimed_at) if claimed_at is not None else None,
             identities=[ExportedIdentity.from_dict(i) for i in data["identities"]],
+            context=dict(data.get("context") or {}),
         )
 
 

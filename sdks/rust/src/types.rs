@@ -382,6 +382,9 @@ pub struct ExportedPrincipal {
     pub claimed_at: Option<i64>,
     /// Provider users linked to this principal.
     pub identities: Vec<ExportedIdentity>,
+    /// Server-controlled JSON context attached to the principal.
+    #[serde(default)]
+    pub context: JsonObject,
 }
 
 /// One page returned by `GET /v1/principals/export`.

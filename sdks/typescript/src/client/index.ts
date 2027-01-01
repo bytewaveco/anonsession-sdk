@@ -54,8 +54,8 @@ export interface TokenStorage {
  *
  * ### Same-site cookie proxy & custom/Docker hosting
  * - For browser apps using `transport: 'cookie'`, point `baseUrl` at a same-origin proxy path
- *   (e.g., `'/api/anon'`) or same-site API subdomain (e.g., `'https://auth.yourapp.com'`) that
- *   forwards `Cookie`, `Set-Cookie`, `Authorization`, and `Origin` headers. Requests in `'cookie'`
+ *   (e.g., `'/api/guest'`) or same-site API subdomain (e.g., `'https://auth.yourapp.com'`) that
+ *   forwards only the refresh cookie, `Set-Cookie`, `Authorization`, and `Origin` headers. Requests in `'cookie'`
  *   mode automatically send `credentials: 'include'` so the `HttpOnly` `as_refresh` cookie stays
  *   first-party and is never readable by JavaScript.
  * - `baseUrl` also accepts any compatible local or Docker-hosted AnonSession server
@@ -66,7 +66,7 @@ export interface TokenStorage {
  *   `/v1/projects/{project_id}/.well-known/jwks.json`, alongside `/openapi.json`, `/llms.txt`,
  *   `/llms-full.txt`, `/auth.md`, and `/.well-known/agent-card.json`. When exposing a same-origin
  *   cookie proxy, only proxy the public `/v1/sessions`, `/v1/sessions/refresh`, `/v1/challenges/pow`,
- *   and `/v1/claims/*` routes (or use `mintEndpoint` for server-side `sk_...` minting); keep
+ *   and `/v1/sessions/revoke` routes (or use `mintEndpoint` for server-side `sk_...` minting); keep
  *   `sk_...` strictly on the server.
  */
 export interface AnonSessionClientOptions {
@@ -583,17 +583,20 @@ export class AnonSessionClient {
    *
    * Open `https://yourapp.com/claim?code=<claimCode>` in a browser tab, then poll with {@link pollHandoff} or {@link waitForHandoff}.
    *
+   * @param opts - Optional recipient binding. Set expectedEmail to require this verified email at completion.
    * @returns Handoff identifier, short human claim code, client-held PKCE secret, and expiry timestamp.
    * @throws {AnonSessionError} When the anonymous session cannot be established or handoff creation fails.
    */
-  async startHandoff(): Promise<ActiveHandoff> {
+  async startHandoff(opts?: { expectedEmail?: string }): Promise<ActiveHandoff> {
     await this.ensureSession()
     const { secret, challengeHex } = await generatePkcePair()
     const refreshToken =
       this.transport === 'bearer' ? await this.storage.getItem(this.storageKey) : undefined
-    const body: JsonObject = refreshToken
-      ? { code_challenge: challengeHex, refresh_token: refreshToken }
-      : { code_challenge: challengeHex }
+    const body: JsonObject = {
+      code_challenge: challengeHex,
+      refresh_token: refreshToken || undefined,
+      expected_email: opts?.expectedEmail,
+    }
 
     const { data } = await this.http.request<HandoffClaimStarted>('POST', '/v1/claims/handoff', {
       body,

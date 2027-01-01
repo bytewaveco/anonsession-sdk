@@ -147,7 +147,17 @@ if errors.As(err, &apiErr) {
 // Call Claim with ClaimCode: code only after the person confirms.
 ```
 
-Previews and handoff claims share one rate limit per project and server IP. Limit attempts per signed-in user in your app too.
+Each code allows 20 attempts per minute (burst of 10), counting previews and claims together. All codes share a higher limit per project and server IP. Limit attempts per signed-in user in your app too.
+
+### Bind a code to one person
+
+If you know who should claim the work, start the handoff with their email:
+
+```go
+handoff, err := client.StartHandoffWithOptions(ctx, anonsession.StartHandoffOptions{ExpectedEmail: "ada@example.com"})
+```
+
+The match ignores case. For claims started this way, pass the signed-in user's `Email` and `EmailVerified` to `Claim`. A missing, unverified or different email returns 403 `email_mismatch` and leaves the code unused.
 
 ### Guest tokens outlive the claim
 
@@ -175,6 +185,7 @@ for {
 	}
 	for _, p := range page.Principals {
 		// p.Identities links provider users to p.ID.
+		// p.Context is the JSON context your server attached.
 		// p.MergedIntoID is the surviving principal of a merged guest.
 		if err := save(p); err != nil {
 			return err
@@ -186,6 +197,18 @@ for {
 	opts.Cursor = *page.NextCursor
 }
 ```
+
+## Delete a person's data
+
+`DeletePrincipal` permanently deletes a principal with its sessions, claim codes and provider links, plus any guests merged into it. Use it for erasure requests such as GDPR, and delete your own rows too:
+
+```go
+if err := anon.DeletePrincipal(ctx, principalID); err != nil {
+	return err // 404 principal_not_found if it is already gone
+}
+```
+
+Access tokens already issued stay valid until they expire. Cached provider lookups on other servers can resolve the user to the deleted principal for up to one minute. That one-minute bound applies only to provider-link cache entries: you must also stop supplying the deleted principal through `AuthenticatedUserInput.ExternalID`, provider metadata, application mappings, or existing authentication claims, because a trusted canonical `ExternalID` bypasses provider lookup.
 
 ## Caching options
 
@@ -199,6 +222,8 @@ All are fields of `ServerOptions`. Zero uses the default.
 | `ResolveNotFoundCacheTTL` | 5 seconds | How long `Resolve` remembers that a user has no linked guest. Negative turns it off |
 
 Call `anon.RefreshJWKS(ctx)` to load the keys at startup or after a key rotation.
+
+Linked users are remembered for one minute. After that, `Resolve` returns an error if the lookup fails, so it never keeps using an old link.
 
 `Claim` clears the not-found entry on the server that ran it. With several instances, the others can treat the user as unlinked until the TTL passes. Shorten or disable it if you write rows under `actor.PrincipalID` right after a claim.
 

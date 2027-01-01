@@ -23,6 +23,8 @@
   "rules": [
     "AnonSession uses a backend-asserted model alongside WorkOS, Clerk, Auth0 or OIDC. It never proxies or replaces your IdP. Verify sign-in on your backend before supplying the provider and user ID.",
     "Mint guest sessions lazily on the first write or meaningful action. Avoid landing-page mints. Handle HTTP 402 credits_exhausted by preserving work, offering sign-in and pausing mint retries.",
+    "In TypeScript 0.3.3 mount createAnonSessionProxy from anonsession/server at /api/guest with the project publishableKey and exact allowedOrigins. Keep claims on the backend.",
+    "Use client.startHandoff({ expectedEmail }) to bind a recipient. Pass the verified provider email and emailVerified to claim. exportPrincipals returns JSON context on each row. Only call deletePrincipal after authorizing erasure and confirming the ID.",
     "For same-browser claims use the as_refresh cookie or explicit refresh token. For handoffs call previewHandoff (POST /v1/claims/handoff/preview) after sign-in, show what the code would link and require user confirmation before claim().",
     "After signup check actor.kind or isAnonymous on every request. Guest JWTs with anon: true share the promoted account's prn_... and remain valid until expiry (access_ttl_seconds defaults to 10 minutes). Require authenticated access for account operations.",
     "Only pass externalId to resolve() for signed-in users from an immutable, server-controlled store or claim. Never use user-editable IdP attributes or client-supplied values.",

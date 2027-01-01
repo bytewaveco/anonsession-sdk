@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { test } from 'node:test'
 
-import { AnonSessionError } from '../dist/index.js'
+import { createAnonSessionClient } from '../dist/client/index.js'
+import { AnonSessionError, createAnonSessionProxy } from '../dist/index.js'
 import { createAnonSession } from '../dist/server/index.js'
 
 import type {
@@ -83,6 +84,7 @@ test('export omits defaults and encodes opaque cursors without adding query para
         created_at: 100,
         expires_at: 200,
         claimed_at: 120,
+        context: { draft: true },
         identities: [],
       },
     ],
@@ -307,4 +309,202 @@ test('zero stale allowance rejects a failed reload even within the same millisec
   await anon.refreshJwks()
   offline = true
   assert.equal((await anon.verifyRequestWithResult(signedRequest())).status, 'unavailable')
+})
+
+const origin = 'https://app.example'
+const proxyOptions = { publishableKey: 'pk_test', allowedOrigins: origin }
+const proxyHeaders = { origin, authorization: 'Bearer pk_test' }
+
+test('proxy checks method, exact path, origin and publishable key before forwarding', async () => {
+  assert.throws(
+    () => createAnonSessionProxy({ ...proxyOptions, publishableKey: 'sk_secret' }),
+    TypeError,
+  )
+  const proxy = createAnonSessionProxy({
+    ...proxyOptions,
+    fetchImpl: async () => assert.fail('unexpected forward'),
+  })
+  const path = '/api/guest/v1/sessions'
+  for (const [url, method, headers, status] of [
+    [path, 'GET', proxyHeaders, 405],
+    [path + '/extra', 'POST', proxyHeaders, 404],
+    ['/api/guest/v1/claims/complete', 'POST', proxyHeaders, 404],
+    ['/v1/sessions', 'POST', proxyHeaders, 404],
+    [path, 'POST', { ...proxyHeaders, origin: origin + '.evil.test' }, 403],
+    [path, 'POST', { authorization: proxyHeaders.authorization }, 403],
+    [path, 'POST', { origin }, 401],
+    [path, 'POST', { origin, authorization: 'Bearer sk_test' }, 401],
+  ] as const) {
+    const res = await proxy(new Request(origin + url, { method, headers }))
+    assert.equal(res.status, status)
+    assert.equal(res.headers.get('cache-control'), 'no-store')
+  }
+})
+
+test('proxy streams only public routes, refresh cookie and explicitly trusted IP', async () => {
+  for (const trusted of [false, true]) {
+    const prefix = trusted ? '/guest' : '/api/guest'
+    for (const path of [
+      '/v1/sessions',
+      '/v1/sessions/refresh',
+      '/v1/sessions/revoke',
+      '/v1/challenges/pow',
+    ]) {
+      const proxy = createAnonSessionProxy({
+        ...proxyOptions,
+        allowedOrigins: ['https://other.example', origin],
+        ...(trusted
+          ? {
+              basePath: prefix + '/',
+              baseUrl: options.baseUrl + '/',
+              trustedIpHeader: 'cf-connecting-ip',
+            }
+          : {}),
+        fetchImpl: async (url, init) => {
+          assert.equal(url, (trusted ? options.baseUrl : 'https://api.anonsession.com') + path)
+          assert.equal(init?.redirect, 'error')
+          assert.equal(init?.method, 'POST')
+          const headers = new Headers(init.headers)
+          assert.equal(headers.get('authorization'), proxyHeaders.authorization)
+          assert.equal(headers.get('origin'), origin)
+          assert.equal(headers.get('cookie'), 'as_refresh=asr_1')
+          assert.equal(headers.get('x-real-ip'), trusted ? '192.0.2.1' : null)
+          assert.equal(headers.has('x-forwarded-for'), false)
+          assert.equal(await new Response(init.body).text(), '{}')
+          return new Response('limited', {
+            status: 429,
+            headers: {
+              'set-cookie': 'as_refresh=asr_2; HttpOnly',
+              'retry-after': '5',
+              'x-private': 'secret',
+            },
+          })
+        },
+      })
+      const res = await proxy(
+        new Request(origin + prefix + path + '?ignored', {
+          method: 'POST',
+          body: '{}',
+          headers: {
+            ...proxyHeaders,
+            cookie: '__session=private; as_refresh=asr_1; other=secret',
+            'cf-connecting-ip': '192.0.2.1',
+            'x-real-ip': 'spoof',
+            'x-forwarded-for': 'spoof',
+          },
+        }),
+      )
+      assert.equal(res.status, 429)
+      assert.equal(res.headers.get('cache-control'), 'no-store')
+      assert.equal(res.headers.get('set-cookie'), 'as_refresh=asr_2; HttpOnly')
+      assert.equal(res.headers.get('retry-after'), '5')
+      assert.equal(res.headers.has('x-private'), false)
+      assert.equal(await res.text(), 'limited')
+    }
+  }
+})
+
+test('handoff binds optional email and sends only verified email at completion', async () => {
+  const email = 'ada@example.com'
+  for (const bound of [false, true]) {
+    const client = createAnonSessionClient({
+      publishableKey: 'pk_test',
+      transport: 'cookie',
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, string>
+        assert.equal(body.expected_email, bound ? email : undefined)
+        assert.match(body.code_challenge!, /^[a-f0-9]{64}$/)
+        return Response.json({ claim_code: 'ABCD-1234' })
+      },
+    })
+    await client.hydrate({ principal_id: 'prn_1', access_token: 'jwt', expires_at: 4_000_000_000 })
+    const handoff = bound
+      ? await client.startHandoff({ expectedEmail: email })
+      : await client.startHandoff()
+    const anon = createAnonSession({
+      ...options,
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, string>
+        assert.equal(body.verified_email, bound ? email : undefined)
+        return Response.json(promotion)
+      },
+    })
+    await anon.claim(null, { ...user, claimCode: handoff.claimCode, email, emailVerified: bound })
+  }
+})
+
+test('positive links expire even during outages and are evicted at capacity', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+  let calls = 0
+  let offline = false
+  const anon = createAnonSession({
+    ...options,
+    fetchImpl: async () => {
+      calls++
+      return offline
+        ? new Response('down', { status: 503 })
+        : Response.json({ found: true, principal_id: 'prn_linked' })
+    },
+  })
+  for (let i = 0; i <= 4096; i++) await anon.resolve(req, { ...user, userId: String(i) })
+  await anon.resolve(req, { ...user, userId: '0' })
+  assert.equal(calls, 4098)
+  offline = true
+  t.mock.timers.tick(59_999)
+  assert.equal((await anon.resolve(req, { ...user, userId: '0' }))?.principalId, 'prn_linked')
+  t.mock.timers.tick(1)
+  await assert.rejects(anon.resolve(req, { ...user, userId: '0' }), { status: 503 })
+})
+
+test('delete uses the server key, clears local links and rejects stale in-flight lookups', async () => {
+  const pending = Promise.withResolvers<Response>()
+  const deleted = { deleted: true, principal_id: 'prn_linked' }
+  let calls = 0
+  const anon = createAnonSession({
+    ...options,
+    fetchImpl: async (url, init) => {
+      if (init?.method === 'DELETE') {
+        assert.equal(url, options.baseUrl + '/v1/principals/prn_linked')
+        assert.equal(new Headers(init.headers).get('authorization'), 'Bearer sk_test')
+        return Response.json(deleted)
+      }
+      calls++
+      if (calls === 2) return pending.promise
+      return Response.json(calls === 1 ? { found: true, principal_id: 'prn_linked' } : miss)
+    },
+  })
+  await assert.rejects(anon.deletePrincipal('prn_1/../other'), TypeError)
+  assert.equal((await anon.resolve(req, user))?.principalId, 'prn_linked')
+  const resolving = anon.resolve(req, { ...user, userId: 'second' })
+  assert.deepEqual(await anon.deletePrincipal('prn_linked'), deleted)
+  pending.resolve(Response.json({ found: true, principal_id: 'prn_linked' }))
+  assert.equal((await resolving)?.principalId, 'second')
+  assert.equal((await anon.resolve(req, user))?.principalId, user.userId)
+})
+
+test('failed deletePrincipal still invalidates local links and preserves the error', async () => {
+  let lookups = 0
+  const anon = createAnonSession({
+    baseUrl: 'https://api.test',
+    projectId: 'prj_1',
+    secretKey: 'sk_1',
+    fetchImpl: async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (init?.method === 'DELETE' && url.endsWith('/v1/principals/prn_linked')) {
+        throw new Error('connection reset after delete')
+      }
+      lookups++
+      return Response.json(
+        lookups === 1
+          ? { found: true, principal_id: 'prn_linked' }
+          : { found: false, principal_id: null },
+      )
+    },
+  })
+  const req = new Request('https://app.test')
+  const user = { provider: 'workos', userId: 'user_del_fail' }
+  assert.equal((await anon.resolve(req, user))?.principalId, 'prn_linked')
+  await assert.rejects(anon.deletePrincipal('prn_linked'), /connection reset after delete/)
+  assert.equal((await anon.resolve(req, user))?.principalId, user.userId)
+  assert.equal(lookups, 2)
 })
