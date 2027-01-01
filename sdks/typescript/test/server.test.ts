@@ -481,3 +481,30 @@ test('delete uses the server key, clears local links and rejects stale in-flight
   assert.equal((await resolving)?.principalId, 'second')
   assert.equal((await anon.resolve(req, user))?.principalId, user.userId)
 })
+
+test('failed deletePrincipal still invalidates local links and preserves the error', async () => {
+  let lookups = 0
+  const anon = createAnonSession({
+    baseUrl: 'https://api.test',
+    projectId: 'prj_1',
+    secretKey: 'sk_1',
+    fetchImpl: async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (init?.method === 'DELETE' && url.endsWith('/v1/principals/prn_linked')) {
+        throw new Error('connection reset after delete')
+      }
+      lookups++
+      return Response.json(
+        lookups === 1
+          ? { found: true, principal_id: 'prn_linked' }
+          : { found: false, principal_id: null },
+      )
+    },
+  })
+  const req = new Request('https://app.test')
+  const user = { provider: 'workos', userId: 'user_del_fail' }
+  assert.equal((await anon.resolve(req, user))?.principalId, 'prn_linked')
+  await assert.rejects(anon.deletePrincipal('prn_linked'), /connection reset after delete/)
+  assert.equal((await anon.resolve(req, user))?.principalId, user.userId)
+  assert.equal(lookups, 2)
+})

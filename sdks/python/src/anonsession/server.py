@@ -255,6 +255,13 @@ class _LinkCache:
         self._lock = threading.Lock()
         self._links: dict[_LinkKey, tuple[str, float]] = {}
         self._not_found: dict[_LinkKey, float] = {}
+        self._deletion_gen = 0
+        self._claim_gen = 0
+
+    def generations(self) -> tuple[int, int]:
+        """Return ``(deletion_gen, claim_gen)`` snapshot for ordering concurrent requests."""
+        with self._lock:
+            return self._deletion_gen, self._claim_gen
 
     def get(self, key: _LinkKey) -> tuple[bool, str | None]:
         """Return ``(known, principal_id)`` from entries that have not expired."""
@@ -266,21 +273,46 @@ class _LinkCache:
             missed_at = self._not_found.get(key)
             return missed_at is not None and self._is_live(missed_at, now), None
 
-    def store_link(self, key: _LinkKey, principal_id: str) -> None:
+    def store_link(
+        self,
+        key: _LinkKey,
+        principal_id: str,
+        *,
+        expected_deletion_gen: int | None = None,
+    ) -> bool:
         with self._lock:
-            # Re-inserting keeps the dict ordered by age, so the first entry is always the oldest.
-            self._links.pop(key, None)
-            if len(self._links) >= _MAX_LINK_ENTRIES:
-                del self._links[next(iter(self._links))]
-            self._links[key] = (principal_id, time.monotonic())
-            self._not_found.pop(key, None)
+            if expected_deletion_gen is not None and self._deletion_gen != expected_deletion_gen:
+                return False
+            self._store_link_locked(key, principal_id)
+            return True
 
-    def store_not_found(self, key: _LinkKey, lookup_started: float) -> str | None:
-        """Record a miss, unless a claim linked the user during the lookup. Return that link."""
+    def record_claim(
+        self,
+        key: _LinkKey,
+        principal_id: str | None,
+        *,
+        expected_deletion_gen: int,
+    ) -> None:
+        with self._lock:
+            self._claim_gen += 1
+            self._not_found.pop(key, None)
+            if principal_id is not None and self._deletion_gen == expected_deletion_gen:
+                self._store_link_locked(key, principal_id)
+
+    def store_not_found(
+        self,
+        key: _LinkKey,
+        lookup_started: float,
+        *,
+        expected_claim_gen: int | None = None,
+    ) -> tuple[bool, str | None]:
+        """Record a miss unless a claim raced the lookup. Returns ``(needs_revalidate, link)``."""
         with self._lock:
             link = self._links.get(key)
             if link is not None and link[1] >= lookup_started:
-                return link[0]
+                return False, link[0]
+            if expected_claim_gen is not None and self._claim_gen != expected_claim_gen:
+                return True, None
             if self._not_found_ttl_sec > 0:
                 now = time.monotonic()
                 if len(self._not_found) >= _MAX_NOT_FOUND_ENTRIES:
@@ -288,15 +320,25 @@ class _LinkCache:
                     live = {k: t for k, t in self._not_found.items() if self._is_live(t, now)}
                     self._not_found = live if len(live) < _MAX_NOT_FOUND_ENTRIES else {}
                 self._not_found[key] = now
-            return None
+            return False, None
 
     def forget_not_found(self, key: _LinkKey) -> None:
         with self._lock:
+            self._claim_gen += 1
             self._not_found.pop(key, None)
 
     def forget_principal(self, principal_id: str) -> None:
         with self._lock:
+            self._deletion_gen += 1
             self._links = {k: v for k, v in self._links.items() if v[0] != principal_id}
+
+    def _store_link_locked(self, key: _LinkKey, principal_id: str) -> None:
+        # Re-inserting keeps the dict ordered by age, so the first entry is always the oldest.
+        self._links.pop(key, None)
+        if len(self._links) >= _MAX_LINK_ENTRIES:
+            del self._links[next(iter(self._links))]
+        self._links[key] = (principal_id, time.monotonic())
+        self._not_found.pop(key, None)
 
     def _is_live(self, missed_at: float, now: float) -> bool:
         return now - missed_at < self._not_found_ttl_sec
@@ -630,8 +672,11 @@ class AnonSessionServer:
 
         This removes its refresh tokens, claim tickets, provider links, and any guests merged into
         it. Use it for erasure requests such as GDPR. It cannot be undone. Access tokens already
-        issued stay valid until they expire. Other servers running this SDK can keep resolving the
-        user to the deleted principal for up to one minute.
+        issued stay valid until they expire. Cached provider lookups on other servers can keep
+        resolving the user to the deleted principal for up to one minute. Callers must also stop
+        supplying the deleted principal through ``external_id``, provider metadata, application
+        mappings, or existing authentication claims, because a trusted canonical ``external_id``
+        bypasses provider lookup.
 
         Args:
             principal_id: Target principal identifier (``prn_...``).
@@ -811,15 +856,19 @@ class AnonSessionServer:
             refresh_token=refresh_token,
         )
         cache_key = (provider, user_id)
+        deletion_gen, _ = self._links.generations()
         try:
             resp = self._http.request("POST", "/v1/claims/complete", body=body)
-        finally:
+        except Exception:
             # Also on failure: the claim may have committed before the response was lost.
-            self._links.forget_not_found(cache_key)
+            self._links.record_claim(cache_key, None, expected_deletion_gen=deletion_gen)
+            raise
         outcome = ClaimOutcome.from_dict(resp.data)
         context = _parse_context_json(outcome.context_json)
 
-        self._links.store_link(cache_key, outcome.principal_id)
+        self._links.record_claim(
+            cache_key, outcome.principal_id, expected_deletion_gen=deletion_gen
+        )
 
         if not outcome.idempotent_replay or self._run_hooks_on_replay:
             if outcome.outcome == "promoted" and self._on_promote is not None:
@@ -920,12 +969,29 @@ class AnonSessionServer:
         if known:
             return principal_id
 
+        deletion_gen, claim_gen = self._links.generations()
         lookup_started = time.monotonic()
         res = self.resolve_provider_user(provider, user_id)
         if res.found and res.principal_id:
-            self._links.store_link(cache_key, res.principal_id)
+            if not self._links.store_link(
+                cache_key,
+                res.principal_id,
+                expected_deletion_gen=deletion_gen,
+            ):
+                fresh = self.resolve_provider_user(provider, user_id)
+                return fresh.principal_id if fresh.found else None
             return res.principal_id
-        return self._links.store_not_found(cache_key, lookup_started)
+        needs_revalidate, raced_pid = self._links.store_not_found(
+            cache_key,
+            lookup_started,
+            expected_claim_gen=claim_gen,
+        )
+        if raced_pid is not None:
+            return raced_pid
+        if needs_revalidate:
+            fresh = self.resolve_provider_user(provider, user_id)
+            return fresh.principal_id if fresh.found else None
+        return None
 
 
 class AsyncAnonSessionServer:
@@ -1256,8 +1322,11 @@ class AsyncAnonSessionServer:
 
         This removes its refresh tokens, claim tickets, provider links, and any guests merged into
         it. Use it for erasure requests such as GDPR. It cannot be undone. Access tokens already
-        issued stay valid until they expire. Other servers running this SDK can keep resolving the
-        user to the deleted principal for up to one minute.
+        issued stay valid until they expire. Cached provider lookups on other servers can keep
+        resolving the user to the deleted principal for up to one minute. Callers must also stop
+        supplying the deleted principal through ``external_id``, provider metadata, application
+        mappings, or existing authentication claims, because a trusted canonical ``external_id``
+        bypasses provider lookup.
 
         Args:
             principal_id: Target principal identifier (``prn_...``).
@@ -1441,15 +1510,19 @@ class AsyncAnonSessionServer:
             refresh_token=refresh_token,
         )
         cache_key = (provider, user_id)
+        deletion_gen, _ = self._links.generations()
         try:
             resp = await self._http.request("POST", "/v1/claims/complete", body=body)
-        finally:
+        except Exception:
             # Also on failure: the claim may have committed before the response was lost.
-            self._links.forget_not_found(cache_key)
+            self._links.record_claim(cache_key, None, expected_deletion_gen=deletion_gen)
+            raise
         outcome = ClaimOutcome.from_dict(resp.data)
         context = _parse_context_json(outcome.context_json)
 
-        self._links.store_link(cache_key, outcome.principal_id)
+        self._links.record_claim(
+            cache_key, outcome.principal_id, expected_deletion_gen=deletion_gen
+        )
 
         if not outcome.idempotent_replay or self._run_hooks_on_replay:
             if outcome.outcome == "promoted" and self._on_promote is not None:
@@ -1554,12 +1627,29 @@ class AsyncAnonSessionServer:
         if known:
             return principal_id
 
+        deletion_gen, claim_gen = self._links.generations()
         lookup_started = time.monotonic()
         res = await self.resolve_provider_user(provider, user_id)
         if res.found and res.principal_id:
-            self._links.store_link(cache_key, res.principal_id)
+            if not self._links.store_link(
+                cache_key,
+                res.principal_id,
+                expected_deletion_gen=deletion_gen,
+            ):
+                fresh = await self.resolve_provider_user(provider, user_id)
+                return fresh.principal_id if fresh.found else None
             return res.principal_id
-        return self._links.store_not_found(cache_key, lookup_started)
+        needs_revalidate, raced_pid = self._links.store_not_found(
+            cache_key,
+            lookup_started,
+            expected_claim_gen=claim_gen,
+        )
+        if raced_pid is not None:
+            return raced_pid
+        if needs_revalidate:
+            fresh = await self.resolve_provider_user(provider, user_id)
+            return fresh.principal_id if fresh.found else None
+        return None
 
 
 def create_anon_session(

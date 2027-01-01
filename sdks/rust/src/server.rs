@@ -109,7 +109,7 @@ pub struct AnonSessionServerOptions {
     /// Leeway, in whole seconds, for token `exp` and `nbf` checks (default: 30 seconds).
     pub clock_skew: Duration,
     /// How long [`AnonSessionServer::resolve`] remembers that a user has no linked guest
-    /// (default: 1 minute). [`Duration::ZERO`] looks the user up on every request.
+    /// (default: 5 seconds). [`Duration::ZERO`] looks the user up on every request.
     ///
     /// [`AnonSessionServer::claim`] clears the entry on this server only. If you run several
     /// instances, the others can keep reporting `principal_linked == false` for a newly linked user
@@ -265,11 +265,24 @@ fn parse_context_json(raw: &str) -> JsonObject {
         .unwrap_or_default()
 }
 
+/// Outcome of recording a provider lookup miss in [`LinkCache`].
+#[derive(Debug, PartialEq, Eq)]
+enum NotFoundOutcome {
+    /// Cached miss (or TTL disabled); no claim raced the lookup.
+    Recorded,
+    /// A claim completed during the lookup and its cached link is still available.
+    Claimed(String),
+    /// A claim completed during the lookup and its link is not in cache (e.g. evicted); revalidate.
+    Revalidate,
+}
+
 /// Remembers which principal a provider user is linked to, or that there is none.
 struct LinkCache {
     links: HashMap<String, (String, Instant)>,
     not_found: HashMap<String, Instant>,
     not_found_ttl: Duration,
+    deletion_gen: u64,
+    claim_gen: u64,
 }
 
 impl LinkCache {
@@ -278,7 +291,13 @@ impl LinkCache {
             links: HashMap::new(),
             not_found: HashMap::new(),
             not_found_ttl,
+            deletion_gen: 0,
+            claim_gen: 0,
         }
+    }
+
+    fn generations(&self) -> (u64, u64) {
+        (self.deletion_gen, self.claim_gen)
     }
 
     /// Returns `Some(link)` if an entry has not expired, where `None` inside means "no link".
@@ -309,16 +328,43 @@ impl LinkCache {
         self.links.insert(key, (principal_id, Instant::now()));
     }
 
+    fn store_link_if_fresh(
+        &mut self,
+        key: String,
+        principal_id: String,
+        expected_deletion_gen: u64,
+    ) -> bool {
+        if self.deletion_gen != expected_deletion_gen {
+            return false;
+        }
+        self.store_link(key, principal_id);
+        true
+    }
+
+    fn record_claim_attempt(&mut self, key: &str) {
+        self.claim_gen = self.claim_gen.wrapping_add(1);
+        self.not_found.remove(key);
+    }
+
     fn forget_principal(&mut self, principal_id: &str) {
+        self.deletion_gen = self.deletion_gen.wrapping_add(1);
         self.links.retain(|_, (pid, _)| pid != principal_id);
     }
 
-    /// Records a miss, unless a claim linked the user during the lookup. Returns that link.
-    fn store_not_found(&mut self, key: String, lookup_started: Instant) -> Option<String> {
+    /// Records a miss, unless a claim linked the user during the lookup.
+    fn store_not_found(
+        &mut self,
+        key: String,
+        lookup_started: Instant,
+        expected_claim_gen: u64,
+    ) -> NotFoundOutcome {
         if let Some((pid, cached_at)) = self.links.get(&key) {
             if *cached_at >= lookup_started {
-                return Some(pid.clone());
+                return NotFoundOutcome::Claimed(pid.clone());
             }
+        }
+        if self.claim_gen != expected_claim_gen {
+            return NotFoundOutcome::Revalidate;
         }
         if !self.not_found_ttl.is_zero() {
             if self.not_found.len() >= MAX_NOT_FOUND_ENTRIES {
@@ -332,7 +378,7 @@ impl LinkCache {
             }
             self.not_found.insert(key, Instant::now());
         }
-        None
+        NotFoundOutcome::Recorded
     }
 }
 
@@ -617,8 +663,11 @@ impl AnonSessionServer {
     ///
     /// This removes its refresh tokens, claim tickets, provider links, and any guests merged into it.
     /// Use it for erasure requests such as GDPR. It cannot be undone. Access tokens already issued
-    /// stay valid until they expire. Other servers running this crate can keep resolving the user to
-    /// the deleted principal for up to one minute.
+    /// stay valid until they expire. Cached provider lookups on other servers can keep resolving the
+    /// user to the deleted principal for up to one minute. Callers must also stop supplying the
+    /// deleted principal through `AuthenticatedUserInput::external_id`, provider metadata,
+    /// application mappings, or existing authentication claims, because a trusted canonical
+    /// `external_id` bypasses provider lookup.
     ///
     /// # Errors
     /// Returns [`AnonSessionError`] with status `404` (`"principal_not_found"`) if the principal does
@@ -823,8 +872,12 @@ impl AnonSessionServer {
         }
 
         let cache_key = format!("{}:{}", opts.provider, opts.user_id);
-        // Clear this first: the claim can commit even if this call fails or is dropped.
-        self.links.write().await.not_found.remove(&cache_key);
+        let deletion_gen = {
+            let mut links = self.links.write().await;
+            // Clear this first: the claim can commit even if this call fails or is dropped.
+            links.record_claim_attempt(&cache_key);
+            links.deletion_gen
+        };
 
         let resp = self
             .http
@@ -844,10 +897,11 @@ impl AnonSessionServer {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        self.links
-            .write()
-            .await
-            .store_link(cache_key, outcome.principal_id.clone());
+        {
+            let mut links = self.links.write().await;
+            links.record_claim_attempt(&cache_key);
+            links.store_link_if_fresh(cache_key, outcome.principal_id.clone(), deletion_gen);
+        }
 
         if !outcome.idempotent_replay || self.run_hooks_on_replay {
             match outcome.outcome {
@@ -955,20 +1009,38 @@ impl AnonSessionServer {
         user_id: &str,
     ) -> Result<Option<String>> {
         let cache_key = format!("{provider}:{user_id}");
-        if let Some(known) = self.links.read().await.get(&cache_key) {
-            return Ok(known);
-        }
+        let (deletion_gen, claim_gen) = {
+            let links = self.links.read().await;
+            if let Some(known) = links.get(&cache_key) {
+                return Ok(known);
+            }
+            links.generations()
+        };
 
         let lookup_started = Instant::now();
         let res = self.resolve_provider_user(provider, user_id).await?;
-        let mut links = self.links.write().await;
-        match res.principal_id.filter(|_| res.found) {
-            Some(pid) => {
-                links.store_link(cache_key, pid.clone());
-                Ok(Some(pid))
+        let needs_revalidate = {
+            let mut links = self.links.write().await;
+            match res.principal_id.filter(|_| res.found) {
+                Some(pid) => {
+                    if links.store_link_if_fresh(cache_key, pid.clone(), deletion_gen) {
+                        return Ok(Some(pid));
+                    }
+                    true
+                }
+                None => match links.store_not_found(cache_key, lookup_started, claim_gen) {
+                    NotFoundOutcome::Recorded => return Ok(None),
+                    NotFoundOutcome::Claimed(pid) => return Ok(Some(pid)),
+                    NotFoundOutcome::Revalidate => true,
+                },
             }
-            None => Ok(links.store_not_found(cache_key, lookup_started)),
+        };
+
+        if needs_revalidate {
+            let fresh = self.resolve_provider_user(provider, user_id).await?;
+            return Ok(fresh.principal_id.filter(|_| fresh.found));
         }
+        Ok(None)
     }
 }
 
@@ -980,7 +1052,11 @@ mod tests {
     fn not_found_cache_is_bounded() {
         let mut cache = LinkCache::new(Duration::from_secs(60));
         for i in 0..MAX_NOT_FOUND_ENTRIES + 10 {
-            cache.store_not_found(i.to_string(), Instant::now());
+            let (_, claim_gen) = cache.generations();
+            assert_eq!(
+                cache.store_not_found(i.to_string(), Instant::now(), claim_gen),
+                NotFoundOutcome::Recorded
+            );
             assert!(cache.not_found.len() <= MAX_NOT_FOUND_ENTRIES);
         }
         let newest = (MAX_NOT_FOUND_ENTRIES + 9).to_string();
@@ -1037,10 +1113,33 @@ mod tests {
     #[test]
     fn link_stored_during_a_lookup_wins_over_not_found() {
         let mut cache = LinkCache::new(Duration::from_secs(60));
+        let (_, claim_gen) = cache.generations();
         let lookup_started = Instant::now();
+        cache.record_claim_attempt("workos:user_1");
         cache.store_link("workos:user_1".into(), "prn_guest".into());
-        let found = cache.store_not_found("workos:user_1".into(), lookup_started);
-        assert_eq!(found.as_deref(), Some("prn_guest"));
+        let outcome = cache.store_not_found("workos:user_1".into(), lookup_started, claim_gen);
+        assert_eq!(outcome, NotFoundOutcome::Claimed("prn_guest".into()));
         assert!(cache.not_found.is_empty());
+    }
+
+    #[test]
+    fn evicted_claim_forces_revalidation_instead_of_caching_not_found() {
+        let mut cache = LinkCache::new(Duration::from_secs(60));
+        let (_, claim_gen) = cache.generations();
+        let lookup_started = Instant::now();
+        cache.record_claim_attempt("workos:user_1");
+        // Claim link evicted before stale miss arrives:
+        let outcome = cache.store_not_found("workos:user_1".into(), lookup_started, claim_gen);
+        assert_eq!(outcome, NotFoundOutcome::Revalidate);
+        assert!(cache.not_found.is_empty());
+    }
+
+    #[test]
+    fn deletion_generation_rejects_stale_link_restore() {
+        let mut cache = LinkCache::new(Duration::from_secs(60));
+        let (deletion_gen, _) = cache.generations();
+        cache.forget_principal("prn_1");
+        assert!(!cache.store_link_if_fresh("workos:user_1".into(), "prn_1".into(), deletion_gen));
+        assert_eq!(cache.get("workos:user_1"), None);
     }
 }

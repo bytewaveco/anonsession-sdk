@@ -106,6 +106,99 @@ func TestDeletePrincipalForgetsItsLinks(t *testing.T) {
 	}
 }
 
+func TestDeletePrincipalBlocksStaleLookupRestore(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var lookups int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			_, _ = w.Write([]byte(`{"deleted":true,"principal_id":"prn_1"}`))
+			return
+		}
+		lookups++
+		if lookups == 1 {
+			close(started)
+			<-release
+			_, _ = w.Write([]byte(`{"found":true,"principal_id":"prn_1"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"found":false,"principal_id":null}`))
+	}))
+	defer srv.Close()
+
+	s := NewServer(ServerOptions{BaseURL: srv.URL, ProjectID: "prj_1", SecretKey: "sk_test"})
+	user := &AuthenticatedUserInput{Provider: "workos", UserID: "user_1"}
+	done := make(chan *AppSession, 1)
+	go func() {
+		actor, _ := s.Resolve(nil, user)
+		done <- actor
+	}()
+
+	<-started
+	if err := s.DeletePrincipal(context.Background(), "prn_1"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	actor := <-done
+	if actor == nil || actor.Authenticated == nil || actor.Authenticated.PrincipalLinked || actor.PrincipalID != "user_1" {
+		t.Fatalf("raced resolve = %+v", actor)
+	}
+	if _, cached := s.resolvedLinkCache["workos:user_1"]; cached {
+		t.Fatalf("deleted principal was restored into cache")
+	}
+}
+
+func TestEvictedClaimStillBlocksStaleNotFound(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var lookups int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/claims/complete" {
+			_, _ = w.Write([]byte(`{"outcome":"promoted","principal_id":"prn_claimed","provider":"workos","provider_user_id":"user_1","context_json":"{}"}`))
+			return
+		}
+		lookups++
+		if lookups == 1 {
+			close(started)
+			<-release
+			_, _ = w.Write([]byte(`{"found":false,"principal_id":null}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"found":true,"principal_id":"prn_claimed"}`))
+	}))
+	defer srv.Close()
+
+	s := NewServer(ServerOptions{BaseURL: srv.URL, ProjectID: "prj_1", SecretKey: "sk_test"})
+	user := &AuthenticatedUserInput{Provider: "workos", UserID: "user_1"}
+	done := make(chan *AppSession, 1)
+	go func() {
+		actor, _ := s.Resolve(nil, user)
+		done <- actor
+	}()
+
+	<-started
+	if _, err := s.Claim(context.Background(), nil, ClaimOptions{
+		Provider:  "workos",
+		UserID:    "user_1",
+		ClaimCode: "K7M2-9P4Q",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate capacity eviction removing the claimed link while the older lookup is still pending.
+	s.cacheMu.Lock()
+	delete(s.resolvedLinkCache, "workos:user_1")
+	s.cacheMu.Unlock()
+
+	close(release)
+	actor := <-done
+	if actor == nil || actor.Authenticated == nil || !actor.Authenticated.PrincipalLinked || actor.PrincipalID != "prn_claimed" {
+		t.Fatalf("raced resolve after evicted claim = %+v", actor)
+	}
+	if _, cachedMiss := s.notFoundCache["workos:user_1"]; cachedMiss {
+		t.Fatalf("stale miss should not be cached after concurrent claim")
+	}
+}
+
 func TestHandoffEmailBinding(t *testing.T) {
 	bodies := map[string]map[string]any{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

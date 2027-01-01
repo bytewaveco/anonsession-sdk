@@ -562,15 +562,18 @@ export class AnonSessionServer {
    */
   async deletePrincipal(principalId: string): Promise<{ deleted: true; principal_id: string }> {
     if (!/^prn_[\w-]+$/.test(principalId)) throw new TypeError('Invalid principal ID')
-    const { data } = await this.http.request<{ deleted: true; principal_id: string }>(
-      'DELETE',
-      `/v1/principals/${principalId}`,
-    )
-    this.deletionEpoch++
-    for (const [key, link] of this.resolvedLinkCache) {
-      if (link.principalId === principalId) this.resolvedLinkCache.delete(key)
+    try {
+      const { data } = await this.http.request<{ deleted: true; principal_id: string }>(
+        'DELETE',
+        `/v1/principals/${principalId}`,
+      )
+      return data
+    } finally {
+      this.deletionEpoch++
+      for (const [key, link] of this.resolvedLinkCache) {
+        if (link.principalId === principalId) this.resolvedLinkCache.delete(key)
+      }
     }
-    return data
   }
 
   /**

@@ -330,6 +330,71 @@ async def test_delete_principal_forgets_its_links(connect: Connect) -> None:
     ]
 
 
+def test_delete_principal_blocks_stale_lookup_restore() -> None:
+    lookups = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"deleted": True, "principal_id": "prn_1"})
+        lookups += 1
+        if lookups == 1:
+            # Deletion completes before this earlier lookup response is processed.
+            anon.delete_principal("prn_1")
+            return httpx.Response(200, json={"found": True, "principal_id": "prn_1"})
+        return httpx.Response(200, json={"found": False, "principal_id": None})
+
+    anon = create_anon_session(
+        base_url="https://anon.mock",
+        project_id="prj_1",
+        secret_key="sk_test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    actor = anon.resolve({}, USER)
+    assert actor is not None
+    assert actor.principal_linked is False
+    assert actor.principal_id == "user_1"
+    assert ("workos", "user_1") not in anon._links._links
+
+
+def test_evicted_claim_still_blocks_stale_not_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_module, "_MAX_LINK_ENTRIES", 1)
+    lookups = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal lookups
+        if request.url.path == "/v1/claims/complete":
+            return httpx.Response(
+                200,
+                json={
+                    "outcome": "promoted",
+                    "principal_id": "prn_claimed",
+                    "provider": "workos",
+                    "provider_user_id": "user_1",
+                    "context_json": "{}",
+                },
+            )
+        lookups += 1
+        if lookups == 1:
+            anon.claim(None, provider="workos", user_id="user_1", claim_code="K7M2-9P4Q")
+            # Evict the newly claimed link from the bounded positive cache before the miss lands.
+            anon._links.store_link(("workos", "other"), "prn_other")
+            return httpx.Response(200, json={"found": False, "principal_id": None})
+        return httpx.Response(200, json={"found": True, "principal_id": "prn_claimed"})
+
+    anon = create_anon_session(
+        base_url="https://anon.mock",
+        project_id="prj_1",
+        secret_key="sk_test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    actor = anon.resolve({}, USER)
+    assert actor is not None
+    assert actor.principal_linked is True
+    assert actor.principal_id == "prn_claimed"
+    assert ("workos", "user_1") not in anon._links._not_found
+
+
 @pytest.mark.parametrize("verified", [True, False])
 async def test_handoff_claim_sends_only_a_verified_email(connect: Connect, verified: bool) -> None:
     bodies: list[dict[str, Any]] = []

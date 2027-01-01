@@ -226,6 +226,8 @@ type AnonSessionServer struct {
 	cacheMu           sync.RWMutex
 	resolvedLinkCache map[string]cachedLink
 	notFoundCache     map[string]time.Time
+	deletionGen       uint64
+	claimGen          uint64
 }
 
 // NewServer creates a provider-agnostic AnonSessionServer bound to your project.
@@ -535,12 +537,15 @@ func (s *AnonSessionServer) RevokePrincipal(ctx context.Context, principalID str
 // links, plus any guests merged into it. Use it for erasure requests such as GDPR. It cannot be undone.
 //
 // Unknown or already deleted principals return 404 "principal_not_found". Access tokens already issued stay
-// valid until they expire. Other servers running this SDK can keep resolving the user to the deleted
-// principal for up to one minute.
+// valid until they expire. Cached provider lookups on other servers can keep resolving the user to the
+// deleted principal for up to one minute. Callers must also stop supplying the deleted principal through
+// AuthenticatedUserInput.ExternalID, provider metadata, application mappings, or existing auth claims,
+// because a trusted canonical ExternalID bypasses provider lookup.
 func (s *AnonSessionServer) DeletePrincipal(ctx context.Context, principalID string) error {
 	_, err := s.http.Request(ctx, http.MethodDelete, "/v1/principals/"+url.PathEscape(principalID), nil, nil, nil)
 	s.cacheMu.Lock()
 	// Also on failure: the delete may have committed before the response was lost.
+	s.deletionGen++
 	for key, link := range s.resolvedLinkCache {
 		if link.principalID == principalID {
 			delete(s.resolvedLinkCache, key)
@@ -682,13 +687,18 @@ func (s *AnonSessionServer) Claim(ctx context.Context, headers http.Header, opts
 		}
 	}
 
+	s.cacheMu.RLock()
+	claimDeletionGen := s.deletionGen
+	s.cacheMu.RUnlock()
+
 	var outcome ClaimOutcome
 	respHeaders, err := s.http.Request(ctx, http.MethodPost, "/v1/claims/complete", body, &outcome, nil)
 	cacheKey := opts.Provider + ":" + opts.UserID
 	s.cacheMu.Lock()
 	// Clear on failure too: the claim may have committed before the response was lost.
+	s.claimGen++
 	delete(s.notFoundCache, cacheKey)
-	if err == nil {
+	if err == nil && s.deletionGen == claimDeletionGen {
 		s.rememberLinkLocked(cacheKey, outcome.PrincipalID)
 	}
 	s.cacheMu.Unlock()
@@ -802,6 +812,8 @@ func (s *AnonSessionServer) resolveCanonicalPrincipalID(ctx context.Context, pro
 	s.cacheMu.RLock()
 	hit, hasHit := s.resolvedLinkCache[key]
 	notFoundAt, knownNotFound := s.notFoundCache[key]
+	lookupDeletionGen := s.deletionGen
+	lookupClaimGen := s.claimGen
 	s.cacheMu.RUnlock()
 
 	if hasHit && time.Since(hit.cachedAt) < linkCacheTTL {
@@ -819,22 +831,50 @@ func (s *AnonSessionServer) resolveCanonicalPrincipalID(ctx context.Context, pro
 
 	if res.Found && res.PrincipalID != nil && *res.PrincipalID != "" {
 		s.cacheMu.Lock()
-		s.rememberLinkLocked(key, *res.PrincipalID)
-		delete(s.notFoundCache, key)
+		deletionRaced := s.deletionGen != lookupDeletionGen
+		if !deletionRaced {
+			s.rememberLinkLocked(key, *res.PrincipalID)
+			delete(s.notFoundCache, key)
+		}
 		s.cacheMu.Unlock()
+		if deletionRaced {
+			// Recheck once without caching so a lookup started before deletion cannot restore it.
+			fresh, freshErr := s.ResolveProviderUser(ctx, provider, userID)
+			if freshErr != nil {
+				return "", freshErr
+			}
+			if fresh.Found && fresh.PrincipalID != nil {
+				return *fresh.PrincipalID, nil
+			}
+			return "", nil
+		}
 		return *res.PrincipalID, nil
 	}
 
 	s.cacheMu.Lock()
-	defer s.cacheMu.Unlock()
 	// A claim that finished during the lookup is newer than this answer.
 	if link, ok := s.resolvedLinkCache[key]; ok && !link.cachedAt.Before(lookupStarted) {
-		return link.principalID, nil
+		pid := link.principalID
+		s.cacheMu.Unlock()
+		return pid, nil
+	}
+	if s.claimGen != lookupClaimGen {
+		s.cacheMu.Unlock()
+		// A claim completed while this lookup was pending and may have been evicted from cache.
+		fresh, freshErr := s.ResolveProviderUser(ctx, provider, userID)
+		if freshErr != nil {
+			return "", freshErr
+		}
+		if fresh.Found && fresh.PrincipalID != nil {
+			return *fresh.PrincipalID, nil
+		}
+		return "", nil
 	}
 	delete(s.resolvedLinkCache, key)
 	if s.notFoundCacheTTL > 0 {
 		s.rememberNotFoundLocked(key)
 	}
+	s.cacheMu.Unlock()
 	return "", nil
 }
 

@@ -12,7 +12,7 @@ use anonsession::{
     ExportedPrincipalState, HandoffPreviewResult, HandoffStatus, PrincipalExportFilter,
     StartHandoffOptions,
 };
-use common::{start_mock_server, MockResponse};
+use common::{start_mock_server, start_mock_server_async, MockResponse};
 use http::HeaderMap;
 use p256::ecdsa::signature::Signer as _;
 use p256::ecdsa::SigningKey;
@@ -465,4 +465,55 @@ async fn clock_skew_is_configurable() {
         let result = AnonSessionServer::new(opts).verify_token(&token).await;
         assert_eq!(result.is_ok(), verifies, "skew {skew:?}: {result:?}");
     }
+}
+
+#[tokio::test]
+async fn delete_principal_blocks_delayed_lookup_from_restoring_cache() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let lookups = Arc::new(AtomicUsize::new(0));
+    let (started_srv, release_srv, lookups_srv) = (
+        Arc::clone(&started),
+        Arc::clone(&release),
+        Arc::clone(&lookups),
+    );
+
+    let base_url = start_mock_server_async(move |req| {
+        let started = Arc::clone(&started_srv);
+        let release = Arc::clone(&release_srv);
+        let lookups = Arc::clone(&lookups_srv);
+        Box::pin(async move {
+            if req.method == "DELETE" {
+                return MockResponse::json(200, json!({"deleted": true, "principal_id": "prn_1"}));
+            }
+            let call = lookups.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 1 {
+                started.notify_one();
+                release.notified().await;
+                return MockResponse::json(200, json!({"found": true, "principal_id": "prn_1"}));
+            }
+            MockResponse::json(200, json!({"found": false, "principal_id": null}))
+        })
+    })
+    .await;
+
+    let anon = Arc::new(AnonSessionServer::new(options(&base_url)));
+    let anon_task = Arc::clone(&anon);
+    let resolve_task = tokio::spawn(async move { resolve(&anon_task).await });
+
+    started.notified().await;
+    anon.delete_principal("prn_1").await.unwrap();
+    release.notify_one();
+
+    let first = resolve_task.await.unwrap();
+    assert!(!first.principal_linked);
+    assert_eq!(first.principal_id, "user_1");
+
+    // Next resolve must not hit a restored cache entry for the deleted principal.
+    let second = resolve(&anon).await;
+    assert_eq!(second, first);
+    assert!(lookups.load(Ordering::SeqCst) >= 3);
 }

@@ -170,7 +170,7 @@ while True:
 await anon.delete_principal(principal_id)  # 404 principal_not_found if it is already gone
 ```
 
-Access tokens already issued stay valid until they expire, and other servers can resolve the user to the deleted principal for up to one minute.
+Access tokens already issued stay valid until they expire. Cached provider lookups on other servers can resolve the user to the deleted principal for up to one minute. That one-minute bound applies only to provider-link cache entries: you must also stop supplying the deleted principal through `external_id`, provider metadata, application mappings, or existing authentication claims, because a trusted canonical `external_id` bypasses provider lookup.
 
 ## Caching options
 

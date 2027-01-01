@@ -208,7 +208,7 @@ if err := anon.DeletePrincipal(ctx, principalID); err != nil {
 }
 ```
 
-Access tokens already issued stay valid until they expire, and other servers can resolve the user to the deleted principal for up to one minute.
+Access tokens already issued stay valid until they expire. Cached provider lookups on other servers can resolve the user to the deleted principal for up to one minute. That one-minute bound applies only to provider-link cache entries: you must also stop supplying the deleted principal through `AuthenticatedUserInput.ExternalID`, provider metadata, application mappings, or existing authentication claims, because a trusted canonical `ExternalID` bypasses provider lookup.
 
 ## Caching options
 
