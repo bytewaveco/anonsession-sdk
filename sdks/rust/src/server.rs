@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use http::{HeaderMap, Method};
-use reqwest::Client;
+use reqwest::{Client, Url};
 use serde_json::{json, Map, Value};
 use tokio::sync::RwLock;
 
@@ -21,14 +21,18 @@ use crate::policy::{
 };
 use crate::types::{
     AnonJwtClaims, AnonSessionWebhookEvent, AnonymousSession, AppSession, AuthenticatedSession,
-    AuthenticatedUserInput, ClaimOutcome, ClaimOutcomeKind, DeferredClaimCreated, JsonObject,
-    MintSessionResponse, PrincipalInfo, RedirectClaimStarted, ResolveProviderResponse,
+    AuthenticatedUserInput, ClaimOutcome, ClaimOutcomeKind, DeferredClaimCreated,
+    HandoffPreviewResult, JsonObject, MintSessionResponse, PrincipalExportFilter,
+    PrincipalExportResult, PrincipalInfo, RedirectClaimStarted, ResolveProviderResponse,
     SessionTransport,
 };
 use crate::webhook::{
     handle_webhook as dispatch_webhook, verify_webhook_request, BoxFuture,
     VerifyWebhookRequestOptions, WebhookHandlers,
 };
+
+const LINK_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_NOT_FOUND_ENTRIES: usize = 10_000;
 
 /// Event payload passed to `on_promote` hooks.
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +98,22 @@ pub struct AnonSessionServerOptions {
     pub http_client: Option<Client>,
     /// Optional custom signature verifier callback.
     pub verify_algorithm: Option<CustomVerifyFn>,
+    /// How long signing keys are used before they are fetched again (default: 5 minutes).
+    pub jwks_cache_ttl: Duration,
+    /// Maximum age of cached signing keys that may still be used while they cannot be refreshed
+    /// (default: 1 hour).
+    ///
+    /// Age counts from the last successful fetch, so a value at or below `jwks_cache_ttl` has no effect.
+    pub jwks_stale_if_error: Duration,
+    /// Leeway, in whole seconds, for token `exp` and `nbf` checks (default: 30 seconds).
+    pub clock_skew: Duration,
+    /// How long [`AnonSessionServer::resolve`] remembers that a user has no linked guest
+    /// (default: 1 minute). [`Duration::ZERO`] looks the user up on every request.
+    ///
+    /// [`AnonSessionServer::claim`] clears the entry on this server only. If you run several
+    /// instances, the others can keep reporting `principal_linked == false` for a newly linked user
+    /// until it expires.
+    pub resolve_not_found_cache_ttl: Duration,
 }
 
 impl AnonSessionServerOptions {
@@ -110,6 +130,10 @@ impl AnonSessionServerOptions {
             run_hooks_on_replay: true,
             http_client: None,
             verify_algorithm: None,
+            jwks_cache_ttl: Duration::from_secs(5 * 60),
+            jwks_stale_if_error: Duration::from_secs(60 * 60),
+            clock_skew: Duration::from_secs(30),
+            resolve_not_found_cache_ttl: Duration::from_secs(5),
         }
     }
 }
@@ -132,6 +156,38 @@ pub struct ServerMintSessionOptions {
     pub context: Option<JsonObject>,
     /// Deterministic deduplication key returning the same active principal across reconnects.
     pub dedupe_key: Option<String>,
+}
+
+/// Selects one page of [`AnonSessionServer::export_principals`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExportPrincipalsOptions {
+    /// Principals per page, from 1 to 500 (API default: 100).
+    pub limit: Option<u32>,
+    /// `next_cursor` from the previous page, or `None` for the first page.
+    pub cursor: Option<String>,
+    /// Which principals to include (API default: [`PrincipalExportFilter::All`]).
+    pub state: Option<PrincipalExportFilter>,
+}
+
+impl ExportPrincipalsOptions {
+    fn path(&self) -> String {
+        // Only the path and query are used. Url handles the escaping.
+        let mut url = Url::parse("http://localhost/v1/principals/export").expect("valid URL");
+        if let Some(limit) = self.limit {
+            url.query_pairs_mut()
+                .append_pair("limit", &limit.to_string());
+        }
+        if let Some(cursor) = &self.cursor {
+            url.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        if let Some(state) = self.state {
+            url.query_pairs_mut().append_pair("state", state.as_str());
+        }
+        match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_string(),
+        }
+    }
 }
 
 /// Options for starting a redirect claim intent via [`AnonSessionServer::start_redirect_claim`].
@@ -207,6 +263,61 @@ fn parse_context_json(raw: &str) -> JsonObject {
         .unwrap_or_default()
 }
 
+/// Remembers which principal a provider user is linked to, or that there is none.
+struct LinkCache {
+    links: HashMap<String, (String, Instant)>,
+    not_found: HashMap<String, Instant>,
+    not_found_ttl: Duration,
+}
+
+impl LinkCache {
+    fn new(not_found_ttl: Duration) -> Self {
+        Self {
+            links: HashMap::new(),
+            not_found: HashMap::new(),
+            not_found_ttl,
+        }
+    }
+
+    /// Returns `Some(link)` if an entry has not expired, where `None` inside means "no link".
+    fn get(&self, key: &str) -> Option<Option<String>> {
+        if let Some((pid, cached_at)) = self.links.get(key) {
+            if cached_at.elapsed() < LINK_CACHE_TTL {
+                return Some(Some(pid.clone()));
+            }
+        }
+        let missed_at = self.not_found.get(key)?;
+        (missed_at.elapsed() < self.not_found_ttl).then_some(None)
+    }
+
+    fn store_link(&mut self, key: String, principal_id: String) {
+        self.not_found.remove(&key);
+        self.links.insert(key, (principal_id, Instant::now()));
+    }
+
+    /// Records a miss, unless a claim linked the user during the lookup. Returns that link.
+    fn store_not_found(&mut self, key: String, lookup_started: Instant) -> Option<String> {
+        if let Some((pid, cached_at)) = self.links.get(&key) {
+            if *cached_at >= lookup_started {
+                return Some(pid.clone());
+            }
+        }
+        if !self.not_found_ttl.is_zero() {
+            if self.not_found.len() >= MAX_NOT_FOUND_ENTRIES {
+                let ttl = self.not_found_ttl;
+                self.not_found
+                    .retain(|_, missed_at| missed_at.elapsed() < ttl);
+                // Starting over when every entry is still live only costs extra lookups.
+                if self.not_found.len() >= MAX_NOT_FOUND_ENTRIES {
+                    self.not_found.clear();
+                }
+            }
+            self.not_found.insert(key, Instant::now());
+        }
+        None
+    }
+}
+
 /// Non-invasive, provider-agnostic server SDK for AnonSession.
 pub struct AnonSessionServer {
     http: AnonHttpClient,
@@ -215,7 +326,7 @@ pub struct AnonSessionServer {
     on_promote: Option<PromoteHook>,
     on_merge: Option<MergeHook>,
     run_hooks_on_replay: bool,
-    resolved_link_cache: RwLock<HashMap<String, (String, Instant)>>,
+    links: RwLock<LinkCache>,
 }
 
 impl AnonSessionServer {
@@ -238,6 +349,10 @@ impl AnonSessionServer {
         jwks_opts.expected_audience = Some(opts.project_id);
         jwks_opts.http_client = Some(client);
         jwks_opts.verify_algorithm = opts.verify_algorithm;
+        jwks_opts.cache_ttl = opts.jwks_cache_ttl;
+        jwks_opts.max_stale = opts.jwks_stale_if_error;
+        jwks_opts.clock_tolerance_sec =
+            i64::try_from(opts.clock_skew.as_secs()).unwrap_or(i64::MAX);
 
         Self {
             http,
@@ -246,8 +361,18 @@ impl AnonSessionServer {
             on_promote: opts.on_promote,
             on_merge: opts.on_merge,
             run_hooks_on_replay: opts.run_hooks_on_replay,
-            resolved_link_cache: RwLock::new(HashMap::new()),
+            links: RwLock::new(LinkCache::new(opts.resolve_not_found_cache_ttl)),
         }
+    }
+
+    /// Fetches the project signing keys now, for example at startup or after a key rotation.
+    ///
+    /// Cached keys are kept when the fetch fails.
+    ///
+    /// # Errors
+    /// Returns [`AnonSessionError`] with code `"jwks_fetch_failed"` if the keys cannot be fetched.
+    pub async fn refresh_jwks(&self) -> Result<()> {
+        self.jwks.refresh_keys().await
     }
 
     /// Verifies an anonymous Bearer JWT locally against the cached project JWKS, enforcing `anon == true`, `exp`, `iss`, and `aud`.
@@ -284,6 +409,18 @@ impl AnonSessionServer {
     /// Authenticated users always take precedence over anonymous Bearer tokens. When
     /// `authenticated_user.external_id` already holds a canonical `prn_...` ID, skips
     /// `/v1/principals/resolve` completely.
+    ///
+    /// **Warning:** a `prn_...` `external_id` is trusted as the user's identity without any check.
+    /// Read it only from an immutable, server-controlled store or claim. A user who can edit it can
+    /// take over another user's principal. Leave it `None` if unsure, and the user is looked up
+    /// instead.
+    ///
+    /// Lookups are cached: linked users for one minute, and users without a linked guest for
+    /// [`AnonSessionServerOptions::resolve_not_found_cache_ttl`].
+    ///
+    /// A guest token issued before a claim stays valid until it expires. Match on [`AppSession`] or
+    /// call [`AppSession::is_anonymous`] to decide whether someone is signed in. Never compare
+    /// `principal_id` for that.
     ///
     /// # Errors
     /// Returns [`AnonSessionError`] if `/v1/principals/resolve` fails and no cached link exists.
@@ -423,6 +560,25 @@ impl AnonSessionServer {
         Ok(resp.data)
     }
 
+    /// Reads one page of the project's principals and the provider users linked to them.
+    ///
+    /// Use it for backups or to move off AnonSession. To read everything, pass `next_cursor` back as
+    /// `cursor` until `has_more` is `false`. Pages read live data in ascending ID order, so a
+    /// principal claimed after its page was read keeps its earlier state.
+    ///
+    /// # Errors
+    /// Returns [`AnonSessionError`] if the secret key or a parameter is rejected, or the request fails.
+    pub async fn export_principals(
+        &self,
+        opts: ExportPrincipalsOptions,
+    ) -> Result<PrincipalExportResult> {
+        let resp = self
+            .http
+            .request::<Value, PrincipalExportResult>(Method::GET, &opts.path(), None, None)
+            .await?;
+        Ok(resp.data)
+    }
+
     /// Revokes a principal and all of its active refresh-token families (`POST /v1/principals/:id/revoke`).
     ///
     /// # Errors
@@ -526,12 +682,43 @@ impl AnonSessionServer {
         Ok(resp.data)
     }
 
+    /// Looks up a pending Flow C claim code without using or changing it.
+    ///
+    /// Show the signed-in person what they are about to claim, and call [`Self::claim`] with the same
+    /// code only after they confirm. Previews and handoff claims share one rate limit per project and
+    /// calling IP, so also limit attempts per user in your app.
+    ///
+    /// # Errors
+    /// Returns [`AnonSessionError`] with status `404` (`"claim_code_not_found"`) for an unknown code,
+    /// `409` for an expired or used code, or `429` after too many attempts.
+    pub async fn preview_handoff(&self, claim_code: &str) -> Result<HandoffPreviewResult> {
+        let resp = self
+            .http
+            .request::<Value, HandoffPreviewResult>(
+                Method::POST,
+                "/v1/claims/handoff/preview",
+                Some(&json!({ "claim_code": claim_code })),
+                None,
+            )
+            .await?;
+        Ok(resp.data)
+    }
+
     /// Atomically claims an anonymous principal across any of the four claim flows (`redirect`, `embedded`, `handoff`, `deferred`).
     ///
     /// - Set `opts.state` for Flow A (`redirect`).
     /// - Set `opts.claim_code` for Flow C (`handoff`).
     /// - Set `opts.deferred_token` for Flow D (`deferred`).
     /// - Leave all three `None` for Flow B (`embedded`) using `as_refresh` or `opts.refresh_token`.
+    ///
+    /// If a hook fails, this returns its error although the claim itself is complete. Repeating a
+    /// handoff or deferred claim for the same user replays the outcome and runs the hook again. A
+    /// claim revokes the guest's refresh token, so an embedded claim cannot be repeated, and a
+    /// redirect claim only for a short time. Handle the `principal.promoted` and `principal.merged`
+    /// webhooks to recover in every flow.
+    ///
+    /// Guest tokens issued before the claim stay valid until they expire, and a promoted account
+    /// keeps the guest's `principal_id`. Never treat a matching `principal_id` as proof of sign-in.
     ///
     /// # Errors
     /// Returns [`AnonSessionError`] if proof validation, verified-email checks, claim completion,
@@ -588,6 +775,10 @@ impl AnonSessionServer {
             }
         }
 
+        let cache_key = format!("{}:{}", opts.provider, opts.user_id);
+        // Clear this first: the claim can commit even if this call fails or is dropped.
+        self.links.write().await.not_found.remove(&cache_key);
+
         let resp = self
             .http
             .request::<Value, ClaimOutcome>(
@@ -606,13 +797,10 @@ impl AnonSessionServer {
             .and_then(|v| v.to_str().ok())
             .map(ToOwned::to_owned);
 
-        {
-            let mut cache = self.resolved_link_cache.write().await;
-            cache.insert(
-                format!("{}:{}", opts.provider, opts.user_id),
-                (outcome.principal_id.clone(), Instant::now()),
-            );
-        }
+        self.links
+            .write()
+            .await
+            .store_link(cache_key, outcome.principal_id.clone());
 
         if !outcome.idempotent_replay || self.run_hooks_on_replay {
             match outcome.outcome {
@@ -720,34 +908,52 @@ impl AnonSessionServer {
         user_id: &str,
     ) -> Result<Option<String>> {
         let cache_key = format!("{provider}:{user_id}");
-        let cached = {
-            let guard = self.resolved_link_cache.read().await;
-            guard.get(&cache_key).cloned()
-        };
-
-        if let Some((pid, cached_at)) = &cached {
-            if cached_at.elapsed() < Duration::from_secs(60) {
-                return Ok(Some(pid.clone()));
-            }
+        if let Some(known) = self.links.read().await.get(&cache_key) {
+            return Ok(known);
         }
 
+        let lookup_started = Instant::now();
         match self.resolve_provider_user(provider, user_id).await {
             Ok(res) => {
-                if res.found {
-                    if let Some(pid) = res.principal_id {
-                        let mut guard = self.resolved_link_cache.write().await;
-                        guard.insert(cache_key, (pid.clone(), Instant::now()));
-                        return Ok(Some(pid));
+                let mut links = self.links.write().await;
+                match res.principal_id.filter(|_| res.found) {
+                    Some(pid) => {
+                        links.store_link(cache_key, pid.clone());
+                        Ok(Some(pid))
                     }
+                    None => Ok(links.store_not_found(cache_key, lookup_started)),
                 }
-                Ok(None)
             }
-            Err(err) => {
-                if let Some((pid, _)) = cached {
-                    return Ok(Some(pid));
-                }
-                Err(err)
-            }
+            Err(err) => match self.links.read().await.links.get(&cache_key) {
+                Some((stale, _)) => Ok(Some(stale.clone())),
+                None => Err(err),
+            },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_found_cache_is_bounded() {
+        let mut cache = LinkCache::new(Duration::from_secs(60));
+        for i in 0..MAX_NOT_FOUND_ENTRIES + 10 {
+            cache.store_not_found(i.to_string(), Instant::now());
+            assert!(cache.not_found.len() <= MAX_NOT_FOUND_ENTRIES);
+        }
+        let newest = (MAX_NOT_FOUND_ENTRIES + 9).to_string();
+        assert_eq!(cache.get(&newest), Some(None));
+    }
+
+    #[test]
+    fn link_stored_during_a_lookup_wins_over_not_found() {
+        let mut cache = LinkCache::new(Duration::from_secs(60));
+        let lookup_started = Instant::now();
+        cache.store_link("workos:user_1".into(), "prn_guest".into());
+        let found = cache.store_not_found("workos:user_1".into(), lookup_started);
+        assert_eq!(found.as_deref(), Some("prn_guest"));
+        assert!(cache.not_found.is_empty());
     }
 }

@@ -274,6 +274,20 @@ type HandoffPollResponse struct {
 	Claim *ClaimOutcome `json:"claim"`
 }
 
+// HandoffPreviewResult is the response payload returned by POST /v1/claims/handoff/preview.
+type HandoffPreviewResult struct {
+	// HandoffID is the claim ticket identifier (clm_...).
+	HandoffID string `json:"handoff_id"`
+	// PrincipalID is the guest principal identifier (prn_...). Look up the guest's work by this ID.
+	PrincipalID string `json:"principal_id"`
+	// Context is the server-controlled JSON context attached to the guest.
+	Context JsonObject `json:"context"`
+	// ExpiresAt is the claim code expiry Unix timestamp in seconds.
+	ExpiresAt int64 `json:"expires_at"`
+	// Status is always HandoffStatusPending. Codes in any other state return an error.
+	Status HandoffStatus `json:"status"`
+}
+
 // DeferredClaimCreated is the response payload returned by POST /v1/claims/deferred.
 type DeferredClaimCreated struct {
 	// TicketID is the claim ticket identifier (clm_...).
@@ -306,6 +320,77 @@ type PrincipalInfo struct {
 	ClaimedAt *int64 `json:"claimed_at"`
 }
 
+// PrincipalExportFilter selects which principals AnonSessionServer.ExportPrincipals returns.
+type PrincipalExportFilter string
+
+const (
+	// PrincipalExportAll includes every principal, also merged, expired, and revoked ones.
+	PrincipalExportAll PrincipalExportFilter = "all"
+	// PrincipalExportAnonymous includes only unclaimed guests.
+	PrincipalExportAnonymous PrincipalExportFilter = "anonymous"
+	// PrincipalExportClaimed includes only principals linked to an account.
+	PrincipalExportClaimed PrincipalExportFilter = "claimed"
+)
+
+// ExportedPrincipalState is the lifecycle state of an ExportedPrincipal.
+type ExportedPrincipalState string
+
+const (
+	// ExportedPrincipalAnonymous is an unclaimed guest (PrincipalInfo reports it as "active").
+	ExportedPrincipalAnonymous ExportedPrincipalState = "anonymous"
+	// ExportedPrincipalClaimed is linked to an account.
+	ExportedPrincipalClaimed ExportedPrincipalState = "claimed"
+	// ExportedPrincipalMerged was merged into another principal. See ExportedPrincipal.MergedIntoID.
+	ExportedPrincipalMerged ExportedPrincipalState = "merged"
+	// ExportedPrincipalExpired passed its expiry without being claimed.
+	ExportedPrincipalExpired ExportedPrincipalState = "expired"
+	// ExportedPrincipalRevoked was revoked.
+	ExportedPrincipalRevoked ExportedPrincipalState = "revoked"
+)
+
+// ExportedIdentity is a provider user linked to an ExportedPrincipal.
+type ExportedIdentity struct {
+	// Provider is the auth provider slug (for example "workos", "clerk", "twitch").
+	Provider string `json:"provider"`
+	// ExternalID is the provider's user ID, as passed in ClaimOptions.UserID. It is not a prn_... ID.
+	ExternalID string `json:"external_id"`
+	// LinkedAt is the link Unix timestamp in seconds.
+	LinkedAt int64 `json:"linked_at"`
+}
+
+// ExportedPrincipal is one principal in a PrincipalExportResult.
+type ExportedPrincipal struct {
+	// ID is the principal identifier (prn_...).
+	ID string `json:"id"`
+	// State is the lifecycle state of the principal.
+	State ExportedPrincipalState `json:"state"`
+	// MergedIntoID is the surviving principal identifier when State is "merged", otherwise nil.
+	// The linked identities are listed on that principal.
+	MergedIntoID *string `json:"merged_into_id"`
+	// CreatedAt is the creation Unix timestamp in seconds.
+	CreatedAt int64 `json:"created_at"`
+	// ExpiresAt is the expiry Unix timestamp in seconds of an unclaimed guest. Ignore it once claimed or merged.
+	ExpiresAt int64 `json:"expires_at"`
+	// ClaimedAt is the claim Unix timestamp in seconds, or nil if never claimed.
+	ClaimedAt *int64 `json:"claimed_at"`
+	// Identities lists the provider users linked to this principal.
+	Identities []ExportedIdentity `json:"identities"`
+}
+
+// PrincipalExportResult is one page returned by GET /v1/principals/export.
+type PrincipalExportResult struct {
+	// ProjectID is the exported project identifier (prj_...).
+	ProjectID string `json:"project_id"`
+	// ExportedAt is the Unix timestamp in seconds at which this page was read.
+	ExportedAt int64 `json:"exported_at"`
+	// Principals lists this page's principals in ascending ID order.
+	Principals []ExportedPrincipal `json:"principals"`
+	// NextCursor is the ExportPrincipalsOptions.Cursor of the next page, or nil on the last page.
+	NextCursor *string `json:"next_cursor"`
+	// HasMore is true when another page exists.
+	HasMore bool `json:"has_more"`
+}
+
 // ResolveProviderResponse is the response payload returned by POST /v1/principals/resolve.
 type ResolveProviderResponse struct {
 	// Found is true when a provider_links mapping exists for (provider, provider_user_id).
@@ -324,6 +409,11 @@ type AuthenticatedUserInput struct {
 	UserID string
 	// ExternalID is an optional canonical prn_... ID already stored on your provider's external_id field.
 	// When prefixed with "prn_", Resolve skips /v1/principals/resolve completely.
+	//
+	// WARNING: Resolve trusts this value as the user's identity. Set it only from an immutable,
+	// server-controlled source: your own database, or a verified provider claim that only your backend can
+	// write. Never use a user-editable attribute (such as Clerk unsafeMetadata or an Auth0 user_metadata
+	// field) or anything from the request, because a user could enter another user's prn_... ID.
 	ExternalID string
 	// Email is an optional user email address used for deferred claim receipt verification when EmailVerified is true.
 	Email string
@@ -368,7 +458,8 @@ type AppSession struct {
 	Kind SessionKind
 	// PrincipalID is the canonical surviving principal ID for either session kind.
 	PrincipalID string
-	// IsAnonymous is true when Kind == SessionKindAnonymous.
+	// IsAnonymous is true when Kind == SessionKindAnonymous. It stays true for guest tokens issued before a
+	// claim, even if PrincipalID now belongs to an account.
 	IsAnonymous bool
 	// Anonymous is populated when Kind == SessionKindAnonymous.
 	Anonymous *AnonymousSession

@@ -263,6 +263,21 @@ pub struct HandoffPollResponse {
     pub claim: Option<ClaimOutcome>,
 }
 
+/// Response payload returned by `POST /v1/claims/handoff/preview`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffPreviewResult {
+    /// Claim ticket identifier (`clm_...`).
+    pub handoff_id: String,
+    /// Guest principal identifier (`prn_...`). Look up the guest's work by this ID.
+    pub principal_id: String,
+    /// Server-controlled JSON context attached to the guest.
+    pub context: JsonObject,
+    /// Claim code expiry Unix timestamp in seconds.
+    pub expires_at: i64,
+    /// Always [`HandoffStatus::Pending`]. Codes in any other state return an error.
+    pub status: HandoffStatus,
+}
+
 /// Response payload returned by `POST /v1/claims/deferred`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeferredClaimCreated {
@@ -300,6 +315,90 @@ pub struct PrincipalInfo {
     pub claimed_at: Option<i64>,
 }
 
+/// Filter for [`crate::server::AnonSessionServer::export_principals`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrincipalExportFilter {
+    /// Every principal, including merged, expired, and revoked ones.
+    All,
+    /// Only unclaimed guests.
+    Anonymous,
+    /// Only principals linked to an account.
+    Claimed,
+}
+
+impl PrincipalExportFilter {
+    /// Returns the `state` query parameter value.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Anonymous => "anonymous",
+            Self::Claimed => "claimed",
+        }
+    }
+}
+
+/// Lifecycle state of an [`ExportedPrincipal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportedPrincipalState {
+    /// Unclaimed guest ([`PrincipalStatus::Active`] in [`PrincipalInfo`]).
+    Anonymous,
+    /// Linked to an account.
+    Claimed,
+    /// Merged into another principal. See [`ExportedPrincipal::merged_into_id`].
+    Merged,
+    /// Passed its expiry without being claimed.
+    Expired,
+    /// Revoked.
+    Revoked,
+}
+
+/// Provider user linked to an [`ExportedPrincipal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedIdentity {
+    /// Auth provider slug (e.g., `"workos"`, `"clerk"`, `"twitch"`).
+    pub provider: String,
+    /// The provider's user ID, as passed in `ClaimOptions::user_id`. It is not a `prn_...` ID.
+    pub external_id: String,
+    /// Link Unix timestamp in seconds.
+    pub linked_at: i64,
+}
+
+/// One principal in a [`PrincipalExportResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportedPrincipal {
+    /// Principal identifier (`prn_...`).
+    pub id: String,
+    /// Lifecycle state of the principal.
+    pub state: ExportedPrincipalState,
+    /// Surviving principal identifier when `state == Merged`, otherwise `None`.
+    /// The linked identities are listed on that principal.
+    pub merged_into_id: Option<String>,
+    /// Creation Unix timestamp in seconds.
+    pub created_at: i64,
+    /// Expiry Unix timestamp in seconds of an unclaimed guest. Ignore it once claimed or merged.
+    pub expires_at: i64,
+    /// Claim Unix timestamp in seconds, or `None` if never claimed.
+    pub claimed_at: Option<i64>,
+    /// Provider users linked to this principal.
+    pub identities: Vec<ExportedIdentity>,
+}
+
+/// One page returned by `GET /v1/principals/export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrincipalExportResult {
+    /// Exported project identifier (`prj_...`).
+    pub project_id: String,
+    /// Unix timestamp in seconds at which this page was read.
+    pub exported_at: i64,
+    /// This page's principals in ascending ID order.
+    pub principals: Vec<ExportedPrincipal>,
+    /// Cursor for the next page, or `None` on the last page.
+    pub next_cursor: Option<String>,
+    /// `true` when another page exists.
+    pub has_more: bool,
+}
+
 /// Response payload returned by `POST /v1/principals/resolve`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveProviderResponse {
@@ -321,6 +420,12 @@ pub struct AuthenticatedUserInput {
     /// User identifier assigned by your auth system.
     pub user_id: String,
     /// Optional canonical AnonSession principal ID (`prn_...`) stored on your provider's `external_id`.
+    ///
+    /// **Warning:** `resolve` trusts this value as the user's identity. Set it only from an
+    /// immutable, server-controlled source: your own database, or a verified provider claim that
+    /// only your backend can write. Never use a user-editable attribute (such as Clerk
+    /// `unsafeMetadata` or Auth0 `user_metadata`) or anything from the request, because a user could
+    /// enter another user's `prn_...` ID.
     pub external_id: Option<String>,
     /// Optional user email address (used for deferred claim verification when `email_verified == true`).
     pub email: Option<String>,
@@ -379,6 +484,9 @@ impl AppSession {
     }
 
     /// Returns `true` if the session is anonymous.
+    ///
+    /// This stays `true` for guest tokens issued before a claim, even if `principal_id` now belongs
+    /// to an account.
     pub fn is_anonymous(&self) -> bool {
         matches!(self, Self::Anonymous(_))
     }

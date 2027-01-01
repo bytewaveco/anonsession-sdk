@@ -359,6 +359,13 @@ func (v *JwksVerifier) inFailureBackoffLocked(now time.Time) bool {
 		now.Sub(v.lastFailedRefresh) < v.failureBackoff
 }
 
+// lastRefreshFailed reports whether the most recent refresh attempt failed.
+func (v *JwksVerifier) lastRefreshFailed() bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return !v.lastFailedRefresh.IsZero()
+}
+
 // RefreshKeys fetches and replaces the cached JWKS key map, coalescing concurrent refreshes.
 func (v *JwksVerifier) RefreshKeys(ctx context.Context) error {
 	v.mu.Lock()

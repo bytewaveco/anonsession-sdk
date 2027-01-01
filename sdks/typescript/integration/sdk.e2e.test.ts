@@ -178,6 +178,11 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
       { orgId: 'org_grace_church', userId: 'user_01H_donor', principalId: s1.principal_id },
     ])
 
+    const stillGuest = await anon.verifyRequestWithResult(guestReq)
+    assert.equal(stillGuest.status, 'verified')
+    assert.equal(stillGuest.session.principalId, promoted.principalId)
+    assert.equal(stillGuest.session.isAnonymous, true)
+
     const resolvedAuthed = await anon.resolve(guestReq, {
       provider: 'workos',
       userId: 'user_01H_donor',
@@ -205,6 +210,31 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     assert.equal(merged.principalId, s1.principal_id)
     assert.equal(merged.mergedFromPrincipalId, s2.principal_id)
     assert.deepEqual(merges, [{ from: s2.principal_id, to: s1.principal_id }])
+
+    const first = await anon.exportPrincipals({ limit: 1 })
+    assert.equal(first.project_id, proj.project_id)
+    assert.equal(first.has_more, true)
+    assert.ok(first.next_cursor)
+    assert.equal(first.principals.length, 1)
+    const last = await anon.exportPrincipals({ limit: 1, cursor: first.next_cursor })
+    assert.equal(last.has_more, false)
+    assert.equal(last.next_cursor, null)
+    assert.equal(last.principals.length, 1)
+    const rows = [...first.principals, ...last.principals]
+    const account = rows.find((row) => row.id === s1.principal_id)
+    const guestRow = rows.find((row) => row.id === s2.principal_id)
+    assert.equal(account?.state, 'claimed')
+    assert.equal(account.identities[0]?.provider, 'workos')
+    assert.equal(account.identities[0]?.external_id, 'user_01H_donor')
+    assert.equal(guestRow?.state, 'merged')
+    assert.equal(guestRow.merged_into_id, account.id)
+    assert.deepEqual(guestRow.identities, [])
+    assert.deepEqual((await anon.exportPrincipals({ state: 'claimed' })).principals, [account])
+    assert.deepEqual((await anon.exportPrincipals({ state: 'anonymous' })).principals, [])
+    await assert.rejects(anon.exportPrincipals({ limit: 501 }), {
+      status: 400,
+      code: 'invalid_limit',
+    })
   })
 
   test('Extension / agent flow: bearer client + dedupeKey + PKCE handoff + terminal claimed state', async () => {
@@ -239,6 +269,19 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     const handoff = await extClient.startHandoff()
     assert.equal(handoff.claimCode.length, 9)
 
+    const preview = await anon.previewHandoff({ claimCode: handoff.claimCode })
+    assert.equal(typeof preview.expires_at, 'number')
+    assert.deepEqual(preview, {
+      handoff_id: handoff.handoffId,
+      principal_id: viewerSession.principal_id,
+      context: { channel: 'esl_cs' },
+      expires_at: handoff.expiresAt,
+      status: 'pending',
+    })
+    assert.deepEqual(
+      await anon.previewHandoff({ claimCode: handoff.claimCode.toLowerCase() }),
+      preview,
+    )
     const before = await extClient.pollHandoff(handoff)
     assert.equal(before.status, 'pending')
 
@@ -253,15 +296,29 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     assert.equal(after.status, 'redeemed')
     assert.equal(after.claim?.principal_id, viewerSession.principal_id)
     assert.equal(extClient.isClaimed(), true)
+    await assert.rejects(anon.previewHandoff({ claimCode: handoff.claimCode }), {
+      status: 409,
+      code: 'claim_ticket_already_redeemed',
+    })
   })
 
   test('Embedded modal flow + resolve() with externalId shortcut and provider_links fallback', async () => {
     const proj = await createProject('embedded-e2e')
+    let lookups = 0
     const anon = createAnonSession({
       baseUrl: BASE_URL,
       projectId: proj.project_id,
       secretKey: proj.secret_key,
+      fetchImpl: async (input, init) => {
+        if (requestUrl(input).endsWith('/v1/principals/resolve')) lookups++
+        return fetch(input, init)
+      },
     })
+    const me = new Request('https://app.example/api/me')
+    const user = { provider: 'clerk', userId: 'user_clerk_99' }
+    assert.equal((await anon.resolve(me, user))?.principalId, user.userId)
+    assert.equal((await anon.resolve(me, user))?.principalId, user.userId)
+    assert.equal(lookups, 1)
 
     const { session: guest, setCookie } = await anon.mintSession({ transport: 'cookie' })
     const refreshCookie = /as_refresh=([^;]+)/.exec(setCookie ?? '')?.[1]
@@ -285,6 +342,7 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     })
     assert.equal(liveSession?.kind, 'authenticated')
     assert.equal(liveSession?.principalId, guest.principal_id)
+    assert.equal(lookups, 1)
 
     const externalIdShortcut = await anon.resolve(new Request('https://app.example/api/me'), {
       provider: 'clerk',
@@ -293,6 +351,41 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     })
     assert.equal(externalIdShortcut?.kind, 'authenticated')
     assert.equal(externalIdShortcut?.principalId, guest.principal_id)
+  })
+
+  test('JWKS outage, manual recovery and token rejection produce distinct results', async () => {
+    const proj = await createProject('jwks-recovery')
+    let offline = true
+    const anon = createAnonSession({
+      baseUrl: BASE_URL,
+      projectId: proj.project_id,
+      secretKey: proj.secret_key,
+      fetchImpl: async (input, init) => {
+        if (offline && requestUrl(input).endsWith('/jwks.json')) throw new TypeError('offline')
+        return fetch(input, init)
+      },
+    })
+    const { session } = await anon.mintSession()
+    const req = new Request(BASE_URL, {
+      headers: { Authorization: `Bearer ${session.access_token}` },
+    })
+    assert.equal((await anon.verifyRequestWithResult(req)).status, 'unavailable')
+    assert.equal(await anon.verifyRequest(req), null)
+    offline = false
+    await anon.refreshJwks()
+    offline = true
+    const result = await anon.verifyRequestWithResult(req)
+    assert.equal(result.status, 'verified')
+    assert.equal(result.session.principalId, session.principal_id)
+    const other = await createProject('other-issuer')
+    const foreign = createAnonSession({
+      baseUrl: BASE_URL,
+      projectId: other.project_id,
+      secretKey: other.secret_key,
+    })
+    const rejected = await foreign.verifyRequestWithResult(req)
+    assert.equal(rejected.status, 'invalid')
+    assert.equal(rejected.error.code, 'unknown_kid')
   })
 
   test('Zero-downtime Post-Quantum ML-DSA-44 key rotation verified end-to-end by JwksVerifier', async () => {
