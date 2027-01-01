@@ -373,6 +373,8 @@ type ExportedPrincipal struct {
 	ExpiresAt int64 `json:"expires_at"`
 	// ClaimedAt is the claim Unix timestamp in seconds, or nil if never claimed.
 	ClaimedAt *int64 `json:"claimed_at"`
+	// Context is the server-controlled JSON context attached to the principal.
+	Context JsonObject `json:"context"`
 	// Identities lists the provider users linked to this principal.
 	Identities []ExportedIdentity `json:"identities"`
 }

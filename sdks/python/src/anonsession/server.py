@@ -9,7 +9,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -203,24 +203,17 @@ def _build_claim_body(
             body["refresh_token"] = resolved_refresh
         return body
 
-    if claim_code:
-        return {
-            "mode": "handoff",
-            "claim_code": claim_code,
-            "provider": provider,
-            "provider_user_id": user_id,
-            "provider_had_external_id": provider_had_external_id,
-        }
-
-    if deferred_token:
+    if claim_code or deferred_token:
         body = {
-            "mode": "deferred",
-            "deferred_token": deferred_token,
             "skip_email_check": skip_email_check,
             "provider": provider,
             "provider_user_id": user_id,
             "provider_had_external_id": provider_had_external_id,
         }
+        if claim_code:
+            body.update(mode="handoff", claim_code=claim_code)
+        else:
+            body.update(mode="deferred", deferred_token=deferred_token)
         verified = extract_verified_email(email, email_verified)
         if verified is not None:
             body["verified_email"] = verified
@@ -248,6 +241,7 @@ def _export_path(
 
 
 _LINK_TTL_SEC = 60.0
+_MAX_LINK_ENTRIES = 10_000
 _MAX_NOT_FOUND_ENTRIES = 10_000
 
 _LinkKey = tuple[str, str]
@@ -272,14 +266,12 @@ class _LinkCache:
             missed_at = self._not_found.get(key)
             return missed_at is not None and self._is_live(missed_at, now), None
 
-    def get_stale(self, key: _LinkKey) -> str | None:
-        """Return the last known link of any age, for use when a lookup fails."""
-        with self._lock:
-            link = self._links.get(key)
-            return link[0] if link is not None else None
-
     def store_link(self, key: _LinkKey, principal_id: str) -> None:
         with self._lock:
+            # Re-inserting keeps the dict ordered by age, so the first entry is always the oldest.
+            self._links.pop(key, None)
+            if len(self._links) >= _MAX_LINK_ENTRIES:
+                del self._links[next(iter(self._links))]
             self._links[key] = (principal_id, time.monotonic())
             self._not_found.pop(key, None)
 
@@ -301,6 +293,10 @@ class _LinkCache:
     def forget_not_found(self, key: _LinkKey) -> None:
         with self._lock:
             self._not_found.pop(key, None)
+
+    def forget_principal(self, principal_id: str) -> None:
+        with self._lock:
+            self._links = {k: v for k, v in self._links.items() if v[0] != principal_id}
 
     def _is_live(self, missed_at: float, now: float) -> bool:
         return now - missed_at < self._not_found_ttl_sec
@@ -482,6 +478,9 @@ class AnonSessionServer:
         Returns:
             Unified :class:`AuthenticatedSession` or :class:`AnonymousSession`, or ``None`` when
             neither is present.
+
+        Raises:
+            AnonSessionError: When the user has no unexpired cache entry and the lookup fails.
         """
         if (
             select_session_kind(
@@ -626,6 +625,27 @@ class AnonSessionServer:
         """
         self._http.request("POST", f"/v1/principals/{principal_id}/revoke")
 
+    def delete_principal(self, principal_id: str) -> None:
+        """Permanently delete a principal and everything stored about it.
+
+        This removes its refresh tokens, claim tickets, provider links, and any guests merged into
+        it. Use it for erasure requests such as GDPR. It cannot be undone. Access tokens already
+        issued stay valid until they expire. Other servers running this SDK can keep resolving the
+        user to the deleted principal for up to one minute.
+
+        Args:
+            principal_id: Target principal identifier (``prn_...``).
+
+        Raises:
+            AnonSessionError: ``404 principal_not_found`` when it does not exist or was already
+                deleted.
+        """
+        try:
+            self._http.request("DELETE", f"/v1/principals/{quote(principal_id, safe='')}")
+        finally:
+            # Also on failure: the delete may have committed before the response was lost.
+            self._links.forget_principal(principal_id)
+
     def resolve_provider_user(self, provider: str, user_id: str) -> ResolveProviderResponse:
         """Resolve ``(provider, user_id)`` to its canonical AnonSession ``principal_id``.
 
@@ -702,8 +722,9 @@ class AnonSessionServer:
         """Look up a pending Flow C claim code without using or changing it.
 
         Show the signed-in person what they are about to claim, and call :meth:`claim` with the same
-        code only after they confirm. Previews and handoff claims share one rate limit per project
-        and calling IP, so also limit attempts per user in your app.
+        code only after they confirm. Previews and handoff claims of one code share a rate limit,
+        and all codes share a higher limit per project and server IP, so also limit attempts per
+        user in your app.
 
         Args:
             claim_code: Human-entered claim code (``XXXX-YYYY``).
@@ -760,12 +781,14 @@ class AnonSessionServer:
             provider: Auth provider slug (for example ``"workos"``, ``"clerk"``).
             user_id: User identifier assigned by your auth system.
             external_id: Optional canonical ``prn_...`` ID already stored on your provider.
-            email: Optional user email address.
+            email: Optional user email address. Claims started with an ``expected_email`` need it,
+                together with ``email_verified``.
             email_verified: Whether your auth provider verified ownership of ``email``.
             state: Flow A OAuth ``state`` parameter.
             claim_code: Flow C human-entered claim code (``XXXX-YYYY``).
             deferred_token: Flow D deferred claim token (``dct_...``).
-            skip_email_check: Set ``True`` to bypass the deferred ``expected_email`` guard.
+            skip_email_check: Set ``True`` to bypass the ``expected_email`` guard of a
+                handoff or deferred claim.
             refresh_token: Explicit opaque refresh token override for redirect/embedded flows.
 
         Returns:
@@ -898,13 +921,7 @@ class AnonSessionServer:
             return principal_id
 
         lookup_started = time.monotonic()
-        try:
-            res = self.resolve_provider_user(provider, user_id)
-        except Exception:
-            stale = self._links.get_stale(cache_key)
-            if stale is not None:
-                return stale
-            raise
+        res = self.resolve_provider_user(provider, user_id)
         if res.found and res.principal_id:
             self._links.store_link(cache_key, res.principal_id)
             return res.principal_id
@@ -1087,6 +1104,9 @@ class AsyncAnonSessionServer:
         Returns:
             Unified :class:`AuthenticatedSession` or :class:`AnonymousSession`, or ``None`` when
             neither is present.
+
+        Raises:
+            AnonSessionError: When the user has no unexpired cache entry and the lookup fails.
         """
         if (
             select_session_kind(
@@ -1231,6 +1251,27 @@ class AsyncAnonSessionServer:
         """
         await self._http.request("POST", f"/v1/principals/{principal_id}/revoke")
 
+    async def delete_principal(self, principal_id: str) -> None:
+        """Permanently delete a principal and everything stored about it.
+
+        This removes its refresh tokens, claim tickets, provider links, and any guests merged into
+        it. Use it for erasure requests such as GDPR. It cannot be undone. Access tokens already
+        issued stay valid until they expire. Other servers running this SDK can keep resolving the
+        user to the deleted principal for up to one minute.
+
+        Args:
+            principal_id: Target principal identifier (``prn_...``).
+
+        Raises:
+            AnonSessionError: ``404 principal_not_found`` when it does not exist or was already
+                deleted.
+        """
+        try:
+            await self._http.request("DELETE", f"/v1/principals/{quote(principal_id, safe='')}")
+        finally:
+            # Also on failure: the delete may have committed before the response was lost.
+            self._links.forget_principal(principal_id)
+
     async def resolve_provider_user(
         self,
         provider: str,
@@ -1311,8 +1352,9 @@ class AsyncAnonSessionServer:
         """Look up a pending Flow C claim code without using or changing it.
 
         Show the signed-in person what they are about to claim, and call :meth:`claim` with the same
-        code only after they confirm. Previews and handoff claims share one rate limit per project
-        and calling IP, so also limit attempts per user in your app.
+        code only after they confirm. Previews and handoff claims of one code share a rate limit,
+        and all codes share a higher limit per project and server IP, so also limit attempts per
+        user in your app.
 
         Args:
             claim_code: Human-entered claim code (``XXXX-YYYY``).
@@ -1369,12 +1411,14 @@ class AsyncAnonSessionServer:
             provider: Auth provider slug (for example ``"workos"``, ``"clerk"``).
             user_id: User identifier assigned by your auth system.
             external_id: Optional canonical ``prn_...`` ID already stored on your provider.
-            email: Optional user email address.
+            email: Optional user email address. Claims started with an ``expected_email`` need it,
+                together with ``email_verified``.
             email_verified: Whether your auth provider verified ownership of ``email``.
             state: Flow A OAuth ``state`` parameter.
             claim_code: Flow C human-entered claim code (``XXXX-YYYY``).
             deferred_token: Flow D deferred claim token (``dct_...``).
-            skip_email_check: Set ``True`` to bypass the deferred ``expected_email`` guard.
+            skip_email_check: Set ``True`` to bypass the ``expected_email`` guard of a
+                handoff or deferred claim.
             refresh_token: Explicit opaque refresh token override for redirect/embedded flows.
 
         Returns:
@@ -1511,13 +1555,7 @@ class AsyncAnonSessionServer:
             return principal_id
 
         lookup_started = time.monotonic()
-        try:
-            res = await self.resolve_provider_user(provider, user_id)
-        except Exception:
-            stale = self._links.get_stale(cache_key)
-            if stale is not None:
-                return stale
-            raise
+        res = await self.resolve_provider_user(provider, user_id)
         if res.found and res.principal_id:
             self._links.store_link(cache_key, res.principal_id)
             return res.principal_id

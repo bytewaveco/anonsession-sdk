@@ -21,7 +21,9 @@ from anonsession import (
     HandoffPreviewResult,
     PrincipalExportResult,
     create_anon_session,
+    create_anon_session_client,
     create_async_anon_session,
+    create_async_anon_session_client,
 )
 from anonsession import server as server_module
 
@@ -162,6 +164,7 @@ async def test_export_principals(connect: Connect) -> None:
                         "identities": [
                             {"provider": "workos", "external_id": "user_1", "linked_at": 2}
                         ],
+                        "context": {"plan": "pro"},
                     },
                     {
                         "id": "prn_2",
@@ -184,7 +187,14 @@ async def test_export_principals(connect: Connect) -> None:
         exported_at=5,
         principals=[
             ExportedPrincipal(
-                "prn_1", "claimed", None, 1, 9, 2, [ExportedIdentity("workos", "user_1", 2)]
+                "prn_1",
+                "claimed",
+                None,
+                1,
+                9,
+                2,
+                [ExportedIdentity("workos", "user_1", 2)],
+                {"plan": "pro"},
             ),
             ExportedPrincipal("prn_2", "merged", "prn_1", 1, 9, None, []),
         ],
@@ -262,6 +272,120 @@ def test_not_found_cache_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
         cache.store_not_found(("workos", str(i)), time.monotonic())
         assert len(cache._not_found) <= 3
     assert cache.get(("workos", "9")) == (True, None)
+
+
+def test_link_cache_drops_the_oldest_link_when_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(server_module, "_MAX_LINK_ENTRIES", 3)
+    cache = server_module._LinkCache(60_000)
+    for user in ["1", "2", "3", "1", "4"]:
+        cache.store_link(("workos", user), f"prn_{user}")
+    assert list(cache._links) == [("workos", "3"), ("workos", "1"), ("workos", "4")]
+
+
+async def test_expired_link_is_not_reused_when_the_lookup_fails(
+    connect: Connect, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    status = 200
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={"found": True, "principal_id": "prn_1"})
+
+    anon = connect(handler)
+    assert (await resolve(anon)).principal_id == "prn_1"
+    status = 503
+    assert (await resolve(anon)).principal_id == "prn_1"
+
+    monkeypatch.setattr(server_module, "_LINK_TTL_SEC", 0)
+    with pytest.raises(AnonSessionError) as exc_info:
+        await resolve(anon)
+    assert exc_info.value.status == 503
+
+
+async def test_delete_principal_forgets_its_links(connect: Connect) -> None:
+    requests: list[tuple[str, str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/principals/resolve":
+            return httpx.Response(200, json={"found": False, "principal_id": None})
+        requests.append(
+            (request.method, request.url.raw_path.decode(), request.headers["authorization"])
+        )
+        if len(requests) > 1:
+            return httpx.Response(404, json={"code": "principal_not_found", "message": "gone"})
+        return httpx.Response(200, json={"deleted": True, "principal_id": "prn_1"})
+
+    anon = connect(handler)
+    anon._links.store_link(("workos", "user_1"), "prn_1")
+    anon._links.store_link(("workos", "user_2"), "prn_2")
+    await done(anon.delete_principal("prn_1"))
+    assert (await resolve(anon)).principal_linked is False
+    assert list(anon._links._links) == [("workos", "user_2")]
+
+    with pytest.raises(AnonSessionError) as exc_info:
+        await done(anon.delete_principal("a/b"))
+    assert (exc_info.value.status, exc_info.value.code) == (404, "principal_not_found")
+    assert requests == [
+        ("DELETE", "/v1/principals/prn_1", "Bearer sk_test"),
+        ("DELETE", "/v1/principals/a%2Fb", "Bearer sk_test"),
+    ]
+
+
+@pytest.mark.parametrize("verified", [True, False])
+async def test_handoff_claim_sends_only_a_verified_email(connect: Connect, verified: bool) -> None:
+    bodies: list[dict[str, Any]] = []
+    api = FakeApi()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return api(request)
+
+    await done(
+        connect(handler).claim(
+            None,
+            provider="workos",
+            user_id="user_1",
+            claim_code="K7M2-9P4Q",
+            email="ada@example.com",
+            email_verified=verified,
+        )
+    )
+    assert bodies[0]["mode"] == "handoff"
+    assert bodies[0].get("verified_email") == ("ada@example.com" if verified else None)
+
+
+async def test_start_handoff_sends_expected_email_only_when_set() -> None:
+    bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/claims/handoff":
+            bodies.append(json.loads(request.content))
+            started = {"handoff_id": "clm_1", "claim_code": "K7M2-9P4Q", "expires_at": 9}
+            return httpx.Response(201, json=started)
+        session = {
+            "principal_id": "prn_1",
+            "access_token": "jwt",
+            "refresh_token": "asr_1",
+            "token_type": "Bearer",
+            "expires_in": 600,
+            "expires_at": int(time.time()) + 600,
+            "alg": "ES256",
+            "deduped": False,
+        }
+        return httpx.Response(201, json=session)
+
+    transport = httpx.MockTransport(handler)
+    for client in (
+        create_anon_session_client(
+            publishable_key="pk_test", http_client=httpx.Client(transport=transport)
+        ),
+        create_async_anon_session_client(
+            publishable_key="pk_test", http_client=httpx.AsyncClient(transport=transport)
+        ),
+    ):
+        bodies.clear()
+        await done(client.start_handoff())
+        await done(client.start_handoff(expected_email="ada@example.com"))
+        assert [b.get("expected_email") for b in bodies] == [None, "ada@example.com"]
 
 
 async def test_jwks_cache_ttl_and_manual_refresh(connect: Connect) -> None:

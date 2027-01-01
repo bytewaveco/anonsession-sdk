@@ -35,6 +35,8 @@ import type {
 } from '../types.js'
 import type { WebhookHandlers } from '../webhook.js'
 
+export * from './proxy.js'
+
 /**
  * Event payload passed to {@link AnonSessionServerOptions.onPromote}.
  */
@@ -322,6 +324,7 @@ export class AnonSessionServer {
   private readonly onPromote?: AnonSessionServerOptions['onPromote']
   private readonly onMerge?: AnonSessionServerOptions['onMerge']
   private readonly runHooksOnReplay: boolean
+  private deletionEpoch = 0
   private readonly resolvedLinkCache = new Map<
     string,
     { principalId: string | null; expiresAt: number }
@@ -550,6 +553,27 @@ export class AnonSessionServer {
   }
 
   /**
+   * Permanently deletes one principal, its sessions, claim tickets and provider links.
+   *
+   * @param principalId - Principal identifier to erase (prn_...).
+   * @returns The deletion acknowledgement and erased principal ID.
+   * @throws TypeError for an invalid principal identifier.
+   * @throws {AnonSessionError} When the principal does not exist or the key lacks access.
+   */
+  async deletePrincipal(principalId: string): Promise<{ deleted: true; principal_id: string }> {
+    if (!/^prn_[\w-]+$/.test(principalId)) throw new TypeError('Invalid principal ID')
+    const { data } = await this.http.request<{ deleted: true; principal_id: string }>(
+      'DELETE',
+      `/v1/principals/${principalId}`,
+    )
+    this.deletionEpoch++
+    for (const [key, link] of this.resolvedLinkCache) {
+      if (link.principalId === principalId) this.resolvedLinkCache.delete(key)
+    }
+    return data
+  }
+
+  /**
    * Revokes a principal and all of its active refresh-token families (`POST /v1/principals/:id/revoke`).
    *
    * @param principalId - Target principal identifier (`prn_...`).
@@ -671,6 +695,7 @@ export class AnonSessionServer {
     } else if (opts.claimCode) {
       body = {
         mode: 'handoff',
+        verified_email: extractVerifiedEmail(opts.email, opts.emailVerified),
         claim_code: opts.claimCode,
         provider: opts.provider,
         provider_user_id: opts.userId,
@@ -696,6 +721,7 @@ export class AnonSessionServer {
       }
     }
 
+    const epoch = this.deletionEpoch
     const { data: outcome, headers } = await this.http.request<ClaimOutcome>(
       'POST',
       '/v1/claims/complete',
@@ -703,7 +729,9 @@ export class AnonSessionServer {
     )
     const context = parseContextJson(outcome.context_json)
 
-    this.cacheLink(JSON.stringify([opts.provider, opts.userId]), outcome.principal_id)
+    const cacheKey = JSON.stringify([opts.provider, opts.userId])
+    if (epoch === this.deletionEpoch) this.cacheLink(cacheKey, outcome.principal_id)
+    else this.resolvedLinkCache.delete(cacheKey)
 
     if (!outcome.idempotent_replay || this.runHooksOnReplay) {
       if (outcome.outcome === 'promoted' && this.onPromote) {
@@ -787,19 +815,27 @@ export class AnonSessionServer {
 
     if (hit && Date.now() < hit.expiresAt) return hit.principalId
 
+    const epoch = this.deletionEpoch
     let res: ResolveProviderResponse
     try {
       res = await this.resolveProviderUser(provider, userId)
     } catch (err) {
-      // Preserve the positive fallback, but never extend a cached miss during an outage.
+      // A concurrent claim can supply a fresh link while this lookup is in flight.
       const cached = this.resolvedLinkCache.get(cacheKey)
-      if (cached?.principalId) return cached.principalId
+      if (cached?.principalId && Date.now() < cached.expiresAt) return cached.principalId
       throw err
+    }
+
+    // Recheck once without caching if a deletion raced this lookup.
+    if (epoch !== this.deletionEpoch) {
+      const fresh = await this.resolveProviderUser(provider, userId)
+      return fresh.found ? fresh.principal_id : null
     }
 
     // A concurrent claim may have replaced the entry while the lookup was in flight.
     const latest = this.resolvedLinkCache.get(cacheKey)
-    if (latest !== hit && latest?.principalId) return latest.principalId
+    if (latest !== hit && latest?.principalId && Date.now() < latest.expiresAt)
+      return latest.principalId
 
     if (res.found && res.principal_id) {
       this.cacheLink(cacheKey, res.principal_id)

@@ -136,6 +136,14 @@ pub struct ActiveAnonSession {
     pub expires_at: i64,
 }
 
+/// Options for [`AnonSessionClient::start_handoff_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StartHandoffOptions {
+    /// Binds the claim code to one person. The app can then complete the claim only for a user whose
+    /// verified email matches, ignoring case. Anyone else gets `403` (`"email_mismatch"`).
+    pub expected_email: Option<String>,
+}
+
 /// Options for [`AnonSessionClient::wait_for_handoff`].
 #[derive(Debug, Clone, Copy)]
 pub struct WaitForHandoffOptions<'a> {
@@ -684,6 +692,19 @@ impl AnonSessionClient {
     /// # Errors
     /// Returns [`AnonSessionError`] if the anonymous session cannot be established or handoff creation fails.
     pub async fn start_handoff(&self) -> Result<ActiveHandoff> {
+        self.start_handoff_with_options(StartHandoffOptions::default())
+            .await
+    }
+
+    /// [`Self::start_handoff`] with options, for example to let only one email address redeem the
+    /// claim code.
+    ///
+    /// # Errors
+    /// Returns [`AnonSessionError`] if the anonymous session cannot be established or handoff creation fails.
+    pub async fn start_handoff_with_options(
+        &self,
+        opts: StartHandoffOptions,
+    ) -> Result<ActiveHandoff> {
         self.ensure_session().await?;
         let start_gen = self.state.read().await.generation;
         let (secret, challenge_hex) = generate_pkce_pair()?;
@@ -692,15 +713,13 @@ impl AnonSessionClient {
         } else {
             None
         };
-        let body = match &refresh_token {
-            Some(rt) => json!({
-                "code_challenge": challenge_hex,
-                "refresh_token": rt,
-            }),
-            None => json!({
-                "code_challenge": challenge_hex,
-            }),
-        };
+        let mut body = json!({ "code_challenge": challenge_hex });
+        if let Some(rt) = refresh_token {
+            body["refresh_token"] = rt.into();
+        }
+        if let Some(email) = opts.expected_email {
+            body["expected_email"] = email.into();
+        }
 
         let resp = self
             .http

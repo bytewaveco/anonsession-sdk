@@ -5,7 +5,7 @@ import { after, before, describe, test } from 'node:test'
 
 import { createAnonSessionClient } from '../dist/client/index.js'
 import { AnonSessionError, JwksVerifier } from '../dist/index.js'
-import { createAnonSession } from '../dist/server/index.js'
+import { createAnonSession, createAnonSessionProxy } from '../dist/server/index.js'
 
 import type { JsonObject, JsonValue } from '../dist/index.js'
 import type { ChildProcess } from 'node:child_process'
@@ -224,6 +224,7 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     const account = rows.find((row) => row.id === s1.principal_id)
     const guestRow = rows.find((row) => row.id === s2.principal_id)
     assert.equal(account?.state, 'claimed')
+    assert.deepEqual(account.context, { orgId: 'org_grace_church' })
     assert.equal(account.identities[0]?.provider, 'workos')
     assert.equal(account.identities[0]?.external_id, 'user_01H_donor')
     assert.equal(guestRow?.state, 'merged')
@@ -266,7 +267,7 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     const verified = await anon.verifyToken(jwt)
     assert.equal(verified.sub, viewerSession.principal_id)
 
-    const handoff = await extClient.startHandoff()
+    const handoff = await extClient.startHandoff({ expectedEmail: 'ada@example.com' })
     assert.equal(handoff.claimCode.length, 9)
 
     const preview = await anon.previewHandoff({ claimCode: handoff.claimCode })
@@ -285,8 +286,20 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
     const before = await extClient.pollHandoff(handoff)
     assert.equal(before.status, 'pending')
 
+    await assert.rejects(
+      anon.claim(null, {
+        claimCode: handoff.claimCode,
+        provider: 'twitch',
+        userId: 'other',
+        email: 'other@example.com',
+        emailVerified: true,
+      }),
+      { status: 403, code: 'email_mismatch' },
+    )
     const claimRes = await anon.claim(null, {
       claimCode: handoff.claimCode,
+      email: 'ada@example.com',
+      emailVerified: true,
       provider: 'twitch',
       userId: 'tw_user_777',
     })
@@ -300,6 +313,52 @@ describe('anonsession provider-free SDK <-> compiled Blood server E2E', () => {
       status: 409,
       code: 'claim_ticket_already_redeemed',
     })
+  })
+
+  test('Cookie proxy rotates the refresh cookie and deletion removes the guest', async () => {
+    const origin = 'https://app.example'
+    const proj = await createProject('proxy-e2e', 'ES256', {
+      allowed_origins: [origin],
+      abuse_mode: 'adaptive',
+    })
+    const proxy = createAnonSessionProxy({
+      baseUrl: BASE_URL,
+      publishableKey: proj.publishable_key,
+      allowedOrigins: origin,
+    })
+    const post = (suffix: string, cookie = '') =>
+      proxy(
+        new Request(origin + '/api/guest/v1/sessions' + suffix, {
+          method: 'POST',
+          headers: { origin, authorization: 'Bearer ' + proj.publishable_key, cookie },
+          body: JSON.stringify({ transport: 'cookie' }),
+        }),
+      )
+    const minted = await post('')
+    assert.equal(minted.status, 201)
+    const session = (await minted.json()) as { principal_id: string; refresh_token?: string | null }
+    assert.ok(!session.refresh_token)
+    const cookie = minted.headers.get('set-cookie')?.split(';')[0]
+    assert.ok(cookie)
+    const rotated = await post('/refresh', '__session=private; ' + cookie)
+    assert.equal(rotated.status, 200)
+    const next = rotated.headers.get('set-cookie')?.split(';')[0]
+    assert.ok(next && next !== cookie)
+    const anon = createAnonSession({
+      baseUrl: BASE_URL,
+      projectId: proj.project_id,
+      secretKey: proj.secret_key,
+    })
+    assert.deepEqual(await anon.deletePrincipal(session.principal_id), {
+      deleted: true,
+      principal_id: session.principal_id,
+    })
+    assert.deepEqual((await anon.exportPrincipals()).principals, [])
+    await assert.rejects(anon.deletePrincipal(session.principal_id), {
+      status: 404,
+      code: 'principal_not_found',
+    })
+    assert.equal((await post('/refresh', next)).ok, false)
   })
 
   test('Embedded modal flow + resolve() with externalId shortcut and provider_links fallback', async () => {

@@ -121,7 +121,7 @@ pub mod webhook;
 
 pub use client::{
     ActiveAnonSession, ActiveHandoff, AnonSessionClient, AnonSessionClientOptions, MemoryStorage,
-    TokenStorage, WaitForHandoffOptions,
+    StartHandoffOptions, TokenStorage, WaitForHandoffOptions,
 };
 pub use error::{AnonSessionError, Result};
 pub use http::{

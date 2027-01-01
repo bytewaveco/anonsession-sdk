@@ -9,6 +9,7 @@
 //     compatible with net/http, Gin, Echo, Chi, Fiber adapters, and any auth library.
 //   - Claim-code previews via [AnonSessionServer.PreviewHandoff] and a full export of principals
 //     and linked users via [AnonSessionServer.ExportPrincipals].
+//   - Erasure of a person's guest record via [AnonSessionServer.DeletePrincipal].
 //   - Resilient client via [NewClient] / [AnonSessionClient] with single-flight refresh
 //     coalescing, transient-error identity preservation, automatic SHA-256 Proof-of-Work
 //     solving, and PKCE human claim handoffs.
@@ -25,4 +26,4 @@
 package anonsession
 
 // Version is the semantic version of the AnonSession Go SDK.
-const Version = "0.3.2"
+const Version = "0.3.3"

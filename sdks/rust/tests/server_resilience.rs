@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anonsession::{
-    base64url_encode, AnonSessionServer, AnonSessionServerOptions, AppSession,
-    AuthenticatedSession, AuthenticatedUserInput, ClaimOptions, ExportPrincipalsOptions,
-    ExportedIdentity, ExportedPrincipal, ExportedPrincipalState, HandoffPreviewResult,
-    HandoffStatus, PrincipalExportFilter,
+    base64url_encode, AnonSessionClient, AnonSessionClientOptions, AnonSessionServer,
+    AnonSessionServerOptions, AppSession, AuthenticatedSession, AuthenticatedUserInput,
+    ClaimOptions, ExportPrincipalsOptions, ExportedIdentity, ExportedPrincipal,
+    ExportedPrincipalState, HandoffPreviewResult, HandoffStatus, PrincipalExportFilter,
+    StartHandoffOptions,
 };
 use common::{start_mock_server, MockResponse};
 use http::HeaderMap;
@@ -198,6 +199,7 @@ async fn export_principals_sends_filters_and_parses_links() {
                         "identities": [
                             {"provider": "workos", "external_id": "user_1", "linked_at": 2}
                         ],
+                        "context": {"plan": "pro"},
                     },
                     {
                         "id": "prn_2", "state": "merged", "merged_into_id": "prn_1",
@@ -236,6 +238,7 @@ async fn export_principals_sends_filters_and_parses_links() {
                     external_id: "user_1".into(),
                     linked_at: 2,
                 }],
+                context: json!({"plan": "pro"}).as_object().unwrap().clone(),
             },
             ExportedPrincipal {
                 id: "prn_2".into(),
@@ -245,6 +248,7 @@ async fn export_principals_sends_filters_and_parses_links() {
                 expires_at: 9,
                 claimed_at: None,
                 identities: vec![],
+                context: Default::default(),
             },
         ]
     );
@@ -309,6 +313,103 @@ async fn failed_claim_clears_not_found() {
     claim(&anon).await.unwrap_err();
     resolve(&anon).await;
     assert_eq!(api.take_calls(), [RESOLVE, CLAIM, RESOLVE]);
+}
+
+#[tokio::test]
+async fn delete_principal_forgets_its_link() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let requests_srv = Arc::clone(&requests);
+    let base_url = start_mock_server(move |req| {
+        let mut seen = requests_srv.lock().unwrap();
+        seen.push(format!("{} {}", req.method, req.path));
+        assert_eq!(req.headers["authorization"], "Bearer sk_test");
+        let linked = seen.len() == 1;
+        match req.path.as_str() {
+            RESOLVE => MockResponse::json(
+                200,
+                json!({"found": linked, "principal_id": linked.then_some("prn_1")}),
+            ),
+            "/v1/principals/prn_1" => {
+                MockResponse::json(200, json!({"deleted": true, "principal_id": "prn_1"}))
+            }
+            _ => MockResponse::json(
+                404,
+                json!({"code": "principal_not_found", "message": "gone"}),
+            ),
+        }
+    })
+    .await;
+    let anon = AnonSessionServer::new(options(&base_url));
+
+    assert_eq!(resolve(&anon).await.principal_id, "prn_1");
+    anon.delete_principal("prn_1").await.unwrap();
+    assert!(!resolve(&anon).await.principal_linked);
+    let err = anon.delete_principal("a/b").await.unwrap_err();
+    assert_eq!(
+        (err.status, err.code.as_str()),
+        (404, "principal_not_found")
+    );
+    assert_eq!(
+        *requests.lock().unwrap(),
+        [
+            "POST /v1/principals/resolve",
+            "DELETE /v1/principals/prn_1",
+            "POST /v1/principals/resolve",
+            "DELETE /v1/principals/a%2Fb",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn handoff_email_binding_reaches_the_api() {
+    let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let bodies_srv = Arc::clone(&bodies);
+    let base_url = start_mock_server(move |req| {
+        if req.path != "/v1/sessions" {
+            let body = serde_json::from_str(&req.body).unwrap();
+            bodies_srv.lock().unwrap().push(body);
+        }
+        MockResponse::json(
+            200,
+            json!({
+                "principal_id": "prn_1", "access_token": "jwt", "refresh_token": "asr_1",
+                "token_type": "Bearer", "expires_in": 600, "expires_at": 4102444800_i64,
+                "alg": "ES256", "deduped": false, "handoff_id": "clm_1", "claim_code": "K7M2-9P4Q",
+                "outcome": "promoted", "merged_from_principal_id": null, "provider": "workos",
+                "provider_user_id": "user_1", "context_json": "{}",
+            }),
+        )
+    })
+    .await;
+    let mut client_opts = AnonSessionClientOptions::new("pk_test");
+    client_opts.base_url = base_url.clone();
+    let client = AnonSessionClient::new(client_opts);
+    client.start_handoff().await.unwrap();
+    client
+        .start_handoff_with_options(StartHandoffOptions {
+            expected_email: Some("ada@example.com".into()),
+        })
+        .await
+        .unwrap();
+
+    let anon = AnonSessionServer::new(options(&base_url));
+    for email_verified in [false, true] {
+        let opts = ClaimOptions {
+            provider: "workos".into(),
+            user_id: "user_1".into(),
+            claim_code: Some("K7M2-9P4Q".into()),
+            email: Some("ada@example.com".into()),
+            email_verified,
+            ..Default::default()
+        };
+        anon.claim(None, opts).await.unwrap();
+    }
+
+    let bodies = bodies.lock().unwrap();
+    assert_eq!(bodies[0].get("expected_email"), None);
+    assert_eq!(bodies[1]["expected_email"], "ada@example.com");
+    assert_eq!(bodies[2].get("verified_email"), None);
+    assert_eq!(bodies[3]["verified_email"], "ada@example.com");
 }
 
 #[tokio::test]

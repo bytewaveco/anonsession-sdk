@@ -356,7 +356,7 @@ func TestExportPrincipals(t *testing.T) {
 		if r.URL.Query().Get("cursor") == "" {
 			_, _ = w.Write([]byte(`{"project_id":"prj_1","exported_at":5,"principals":[
 				{"id":"prn_1","state":"claimed","merged_into_id":null,"created_at":1,"expires_at":9,"claimed_at":2,
-				 "identities":[{"provider":"workos","external_id":"user_1","linked_at":2}]}],
+				 "context":{"plan":"pro"},"identities":[{"provider":"workos","external_id":"user_1","linked_at":2}]}],
 				"next_cursor":"prn_1&x","has_more":true}`))
 			return
 		}
@@ -374,6 +374,7 @@ func TestExportPrincipals(t *testing.T) {
 	p := first.Principals[0]
 	if first.ProjectID != "prj_1" || first.ExportedAt != 5 || !first.HasMore ||
 		p.State != anonsession.ExportedPrincipalClaimed || p.MergedIntoID != nil || *p.ClaimedAt != 2 ||
+		!reflect.DeepEqual(p.Context, anonsession.JsonObject{"plan": "pro"}) ||
 		p.Identities[0] != (anonsession.ExportedIdentity{Provider: "workos", ExternalID: "user_1", LinkedAt: 2}) {
 		t.Fatalf("first page = %+v", first)
 	}

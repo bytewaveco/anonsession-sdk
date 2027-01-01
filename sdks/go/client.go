@@ -108,6 +108,13 @@ type ActiveAnonSession struct {
 	ExpiresAt int64
 }
 
+// StartHandoffOptions configures StartHandoffWithOptions.
+type StartHandoffOptions struct {
+	// ExpectedEmail binds the claim code to one person. The app can then complete the claim only for a user
+	// whose verified email matches, ignoring case. Anyone else gets 403 "email_mismatch".
+	ExpectedEmail string
+}
+
 // WaitForHandoffOptions configures WaitForHandoff polling.
 type WaitForHandoffOptions struct {
 	// Interval is the delay between poll requests (default: 1500ms).
@@ -709,7 +716,14 @@ func generatePKCEPair() (secret, challengeHex string, err error) {
 }
 
 // StartHandoff starts a PKCE cross-context handoff for CLIs, extensions, desktop apps, and AI agents.
+// It is StartHandoffWithOptions with no options.
 func (c *AnonSessionClient) StartHandoff(ctx context.Context) (*ActiveHandoff, error) {
+	return c.StartHandoffWithOptions(ctx, StartHandoffOptions{})
+}
+
+// StartHandoffWithOptions is StartHandoff with options, for example to let only one email address redeem
+// the claim code.
+func (c *AnonSessionClient) StartHandoffWithOptions(ctx context.Context, opts StartHandoffOptions) (*ActiveHandoff, error) {
 	if _, err := c.EnsureSession(ctx); err != nil {
 		return nil, err
 	}
@@ -719,6 +733,9 @@ func (c *AnonSessionClient) StartHandoff(ctx context.Context) (*ActiveHandoff, e
 	}
 
 	body := map[string]any{"code_challenge": challengeHex}
+	if opts.ExpectedEmail != "" {
+		body["expected_email"] = opts.ExpectedEmail
+	}
 	c.mu.Lock()
 	startGen := c.generation
 	if c.transport == TransportBearer {

@@ -282,6 +282,8 @@ export interface ExportedPrincipal {
   expires_at: number
   /** Claim time in Unix seconds, or null for an unclaimed guest. */
   claimed_at: number | null
+  /** Server-controlled JSON metadata stored with the principal. */
+  context: JsonObject
   /** Linked provider accounts, listed on the surviving principal after a merge. */
   identities: ExportedIdentity[]
 }
@@ -449,7 +451,7 @@ export interface AuthenticatedUserInput {
    */
   externalId?: string | null
   /**
-   * Optional user email address (used for deferred claim receipt verification when `emailVerified === true`).
+   * Optional user email address (used for bound handoff and deferred claims when `emailVerified === true`).
    */
   email?: string | null
   /**

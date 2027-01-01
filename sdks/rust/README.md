@@ -110,7 +110,21 @@ match anon.preview_handoff(&code).await {
 }
 ```
 
-Previews and handoff claims share one rate limit per project and server IP. Limit attempts per signed-in user in your app too.
+Each code allows 20 attempts per minute (burst of 10), counting previews and claims together. All codes share a higher limit per project and server IP. Limit attempts per signed-in user in your app too.
+
+### Bind a code to one person
+
+If you know who should claim the work, start the handoff with their email:
+
+```rust
+let handoff = client
+    .start_handoff_with_options(StartHandoffOptions {
+        expected_email: Some("ada@example.com".into()),
+    })
+    .await?;
+```
+
+The match ignores case. For claims started this way, pass the signed-in user's `email` and `email_verified` to `claim`. A missing, unverified or different email returns 403 `email_mismatch` and leaves the code unused.
 
 ### Guest tokens outlive the claim
 
@@ -141,6 +155,7 @@ loop {
     let page = anon.export_principals(opts.clone()).await?;
     for principal in &page.principals {
         // principal.identities links provider users to principal.id.
+        // principal.context is the JSON context your server attached.
         // principal.merged_into_id is the surviving principal of a merged guest.
         save(principal)?;
     }
@@ -150,6 +165,16 @@ loop {
     opts.cursor = page.next_cursor;
 }
 ```
+
+## Delete a person's data
+
+`delete_principal` permanently deletes a principal with its sessions, claim codes and provider links, plus any guests merged into it. Use it for erasure requests such as GDPR, and delete your own rows too:
+
+```rust
+anon.delete_principal(&principal_id).await?; // 404 principal_not_found if it is already gone
+```
+
+Access tokens already issued stay valid until they expire, and other servers can resolve the user to the deleted principal for up to one minute.
 
 ## Caching options
 
@@ -163,6 +188,8 @@ Set these fields on `AnonSessionServerOptions`:
 | `resolve_not_found_cache_ttl` | 5 seconds | How long `resolve` remembers that a user has no linked guest. `Duration::ZERO` turns it off |
 
 Call `anon.refresh_jwks().await?` to load the keys at startup or after a key rotation.
+
+Linked users are remembered for one minute. After that, `resolve` returns an error if the lookup fails, so it never keeps using an old link.
 
 `claim` clears the not-found entry on the server that ran it. With several instances, the others can treat the user as unlinked until the TTL passes. Shorten or disable it if you write rows under `actor.principal_id()` right after a claim.
 
