@@ -34,6 +34,13 @@ export type SigningAlg = 'ES256' | 'ML-DSA-44' | 'ML-DSA-65' | 'RS256'
 export type SessionTransport = 'cookie' | 'bearer'
 
 /**
+ * Self-reported or inferred session type label (`'human'` or `'agent'`).
+ *
+ * Treat this as a display/analytics label rather than an authorization signal.
+ */
+export type SessionType = 'human' | 'agent'
+
+/**
  * Per-project abuse-protection policy enforced on public (`pk_...`) `POST /v1/sessions` requests.
  *
  * - `'adaptive'` (default): allows public `pk_...` minting with per-IP GCRA rate limiting (default 30/min, burst 10).
@@ -172,6 +179,10 @@ export interface MintSessionResponse {
    * `true` when an existing active principal was returned via `dedupe_key`.
    */
   deduped: boolean
+  /**
+   * Recorded session type (`'human'` or `'agent'`), or `null` when neither provided nor inferred at mint time.
+   */
+  session_type?: SessionType | null
 }
 
 /**
@@ -284,6 +295,8 @@ export interface ExportedPrincipal {
   claimed_at: number | null
   /** Server-controlled JSON metadata stored with the principal. */
   context: JsonObject
+  /** Recorded session type (`'human'` or `'agent'`), or `null` when unknown. */
+  session_type?: SessionType | null
   /** Linked provider accounts, listed on the surviving principal after a merge. */
   identities: ExportedIdentity[]
 }
@@ -412,6 +425,10 @@ export interface PrincipalInfo {
    * Claim Unix timestamp in seconds, or `null` if unclaimed.
    */
   claimed_at: number | null
+  /**
+   * Recorded session type (`'human'` or `'agent'`), or `null` when unknown.
+   */
+  session_type?: SessionType | null
 }
 
 /**

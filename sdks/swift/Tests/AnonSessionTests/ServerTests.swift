@@ -384,6 +384,67 @@ final class ServerTests: XCTestCase {
         let skippedHooks = await replayHookLog.values()
         XCTAssertTrue(skippedHooks.isEmpty, "Hooks must be skipped on replay when runHooksOnReplay is false")
     }
+
+    func testMintSessionAndGetPrincipalPreserveSessionType() async throws {
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/sessions" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                let rawType = body["session_type"]?.stringValue
+                let sessionType = rawType.flatMap { SessionType(rawValue: $0) }
+                return MockHTTPTransport.encodableResponse(
+                    value: MintSessionResponse(
+                        principalId: "prn_st_srv",
+                        accessToken: "jwt_st_srv",
+                        refreshToken: "asr_st_srv",
+                        expiresIn: 600,
+                        expiresAt: 1_900_000_000,
+                        alg: .es256,
+                        sessionType: sessionType
+                    )
+                )
+            }
+            if request.url.path == "/v1/principals/prn_st_srv" {
+                return MockHTTPTransport.encodableResponse(
+                    value: PrincipalInfo(
+                        id: "prn_st_srv",
+                        projectId: "prj_srv",
+                        status: .active,
+                        createdAt: 1000,
+                        lastSeenAt: 1000,
+                        expiresAt: 2000,
+                        sessionType: .agent
+                    )
+                )
+            }
+            if request.url.path == "/v1/principals/prn_st_future" {
+                let raw = #"{"id":"prn_st_future","project_id":"prj_srv","status":"active","context_json":"{}","created_at":1000,"last_seen_at":1000,"expires_at":2000,"session_type":"future_label"}"#
+                return AnonSessionHTTPResponse(statusCode: 200, body: Data(raw.utf8))
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let server = AnonSessionServer(
+            options: AnonSessionServerOptions(projectId: "prj_srv", secretKey: "sk_test", transport: transport)
+        )
+
+        let minted = try await server.mintSession(ServerMintSessionOptions(sessionType: .human))
+        XCTAssertEqual(minted.session.sessionType, .human)
+
+        let mintedUnset = try await server.mintSession()
+        XCTAssertNil(mintedUnset.session.sessionType)
+
+        let info = try await server.getPrincipal("prn_st_srv")
+        XCTAssertEqual(info.sessionType, .agent)
+
+        let futureInfo = try await server.getPrincipal("prn_st_future")
+        XCTAssertNil(futureInfo.sessionType)
+
+        let requests = await transport.recordedRequests()
+        let firstBody = try TestJWTBuilder.decodeRequestJSON(requests[0])
+        let secondBody = try TestJWTBuilder.decodeRequestJSON(requests[1])
+        XCTAssertEqual(firstBody["session_type"]?.stringValue, "human")
+        XCTAssertNil(secondBody["session_type"])
+    }
 }
 
 private actor AsyncFlag {

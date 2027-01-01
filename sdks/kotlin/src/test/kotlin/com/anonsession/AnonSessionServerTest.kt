@@ -331,4 +331,62 @@ class AnonSessionServerTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `mintSession and getPrincipal preserve sessionType`() = runBlocking {
+        val bodies = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/sessions") { ex ->
+            val raw = ex.requestBody.readBytes().toString(Charsets.UTF_8)
+            val obj = AnonJson.parseToJsonElement(raw).jsonObject
+            bodies.add(obj)
+            val st = obj["session_type"]?.jsonPrimitive?.contentOrNull
+            val stJson = if (st != null) """"$st"""" else "null"
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_st_srv","access_token":"jwt_st_srv","refresh_token":"asr_st_srv","token_type":"Bearer","expires_in":900,"expires_at":1900000000,"alg":"ES256","deduped":false,"session_type":$stJson}""",
+            )
+        }
+        server.createContext("/v1/principals/prn_st_srv") { ex ->
+            respondJson(
+                ex,
+                200,
+                """{"id":"prn_st_srv","project_id":"prj_st","status":"active","context_json":"{}","created_at":100,"last_seen_at":200,"expires_at":300,"session_type":"agent"}""",
+            )
+        }
+        server.createContext("/v1/principals/prn_st_future") { ex ->
+            respondJson(
+                ex,
+                200,
+                """{"id":"prn_st_future","project_id":"prj_st","status":"active","context_json":"{}","created_at":100,"last_seen_at":200,"expires_at":300,"session_type":"future_label"}""",
+            )
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val anonServer = AnonSessionServer(
+                ServerOptions(baseUrl = baseUrl, projectId = "prj_st", secretKey = "sk_st"),
+            )
+
+            val minted = anonServer.mintSession(ServerMintSessionOptions(sessionType = SessionType.HUMAN))
+            assertEquals(SessionType.HUMAN, minted.session.sessionType)
+
+            val mintedUnset = anonServer.mintSession()
+            assertNull(mintedUnset.session.sessionType)
+
+            val info = anonServer.getPrincipal("prn_st_srv")
+            assertEquals(SessionType.AGENT, info.sessionType)
+
+            val futureInfo = anonServer.getPrincipal("prn_st_future")
+            assertNull(futureInfo.sessionType)
+
+            assertEquals("human", bodies[0]["session_type"]?.jsonPrimitive?.contentOrNull)
+            assertNull(bodies[1]["session_type"])
+        } finally {
+            server.stop(0)
+        }
+    }
 }

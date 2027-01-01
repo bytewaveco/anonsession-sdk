@@ -711,4 +711,75 @@ class ClientTest < Minitest::Test
       assert_equal "asr_hydrated_early", storage2.get_item(AnonSession::Client::DEFAULT_STORAGE_KEY)
     end
   end
+
+  def test_session_type_sent_on_mint_pow_retry_and_mint_endpoint
+    mu = Mutex.new
+    seen_bodies = []
+    pow_required = true
+
+    handler = lambda do |req, res|
+      body = req.body && !req.body.empty? ? JSON.parse(req.body) : {}
+      res["Content-Type"] = "application/json"
+
+      case req.path
+      when "/v1/challenges/pow"
+        res.body = JSON.generate(
+          challenge: "rb-st-pow",
+          difficulty: 4,
+          algorithm: "sha256-leading-zero-bits",
+          expires_at: Time.now.to_i + 120
+        )
+      when "/v1/sessions", "/api/proxy-mint"
+        mu.synchronize { seen_bodies << [req.path, body] }
+        if req.path == "/v1/sessions" && body["session_type"] == "agent" && body["pow_nonce"].nil?
+          need_pow = mu.synchronize do
+            flag = pow_required
+            pow_required = false
+            flag
+          end
+          if need_pow
+            res.status = 403
+            res.body = JSON.generate(error: { code: "pow_required", message: "PoW required" })
+            next
+          end
+        end
+        res.body = JSON.generate(
+          principal_id: "prn_st_1",
+          access_token: "jwt_st_1",
+          refresh_token: "asr_st_1",
+          expires_at: Time.now.to_i + 600,
+          session_type: body["session_type"]
+        )
+      else
+        res.status = 404
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      agent_client = AnonSession::Client.new(
+        base_url: base_url,
+        publishable_key: "pk_test",
+        session_type: "agent"
+      )
+      agent_client.ensure_session
+
+      proxy_client = AnonSession::Client.new(
+        base_url: base_url,
+        publishable_key: "pk_test",
+        mint_endpoint: "#{base_url}/api/proxy-mint",
+        session_type: "human"
+      )
+      proxy_client.ensure_session
+
+      assert_raises(ArgumentError) do
+        AnonSession::Client.new(base_url: base_url, publishable_key: "pk_test", session_type: "bot")
+      end
+    end
+
+    assert_equal 3, seen_bodies.length
+    assert_equal "agent", seen_bodies[0][1]["session_type"]
+    assert_equal "agent", seen_bodies[1][1]["session_type"]
+    refute_nil seen_bodies[1][1]["pow_nonce"]
+    assert_equal ["/api/proxy-mint", { "transport" => "bearer", "session_type" => "human" }], seen_bodies[2]
+  end
 end

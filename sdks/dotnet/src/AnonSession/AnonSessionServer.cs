@@ -162,6 +162,11 @@ public sealed record ServerMintSessionOptions
     /// Optional deterministic deduplication key returning the same active principal across reconnects.
     /// </summary>
     public string? DedupeKey { get; init; }
+
+    /// <summary>
+    /// Optional session type (<see cref="SessionType.Human"/> or <see cref="SessionType.Agent"/>) recorded on the minted principal.
+    /// </summary>
+    public string? SessionType { get; init; }
 }
 
 /// <summary>
@@ -575,6 +580,11 @@ public sealed class AnonSessionServer : IDisposable
         {
             ["transport"] = transport,
         };
+
+        if (!string.IsNullOrEmpty(options?.SessionType))
+        {
+            body["session_type"] = options.SessionType;
+        }
 
         if (options?.Context is not null)
         {

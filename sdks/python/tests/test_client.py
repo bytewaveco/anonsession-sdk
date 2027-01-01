@@ -373,3 +373,177 @@ async def test_async_client_reset_during_inflight_and_stale_handoff_isolation() 
         )
     )
     assert storage.get_item("anonsession.refresh_token") is None
+
+
+def test_sync_client_sends_session_type_on_mint_pow_retry_and_endpoint() -> None:
+    seen_session_bodies: list[dict[str, Any]] = []
+    seen_endpoint_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+
+        if path == "/api/anon/session":
+            seen_endpoint_bodies.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_ep_human",
+                    "access_token": "jwt_ep_human",
+                    "refresh_token": "asr_ep_human",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": "human",
+                },
+            )
+
+        if path == "/v1/challenges/pow":
+            return httpx.Response(
+                200,
+                json={
+                    "challenge": "pow_st_py",
+                    "difficulty": 4,
+                    "algorithm": "sha256-leading-zero-bits",
+                    "expires_at": int(time.time()) + 120,
+                },
+            )
+
+        if path == "/v1/sessions":
+            seen_session_bodies.append(body)
+            if "pow_nonce" not in body and body.get("session_type") == "agent":
+                return httpx.Response(
+                    403,
+                    json={"code": "pow_required", "message": "PoW required"},
+                )
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_st_1",
+                    "access_token": "jwt_st_1",
+                    "refresh_token": "asr_st_1",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": body.get("session_type"),
+                },
+            )
+
+        return httpx.Response(404)
+
+    agent_client = create_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        session_type="agent",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    agent_client.ensure_session()
+    assert len(seen_session_bodies) == 2
+    assert seen_session_bodies[0]["session_type"] == "agent"
+    assert seen_session_bodies[1]["session_type"] == "agent"
+    assert "pow_nonce" in seen_session_bodies[1]
+
+    unset_client = create_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    unset_client.ensure_session()
+    assert "session_type" not in seen_session_bodies[2]
+
+    proxied = create_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        mint_endpoint="https://app.local/api/anon/session",
+        session_type="human",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    proxied.ensure_session()
+    assert seen_endpoint_bodies == [{"transport": "bearer", "session_type": "human"}]
+
+
+async def test_async_client_sends_session_type_on_mint_pow_retry_and_endpoint() -> None:
+    seen_session_bodies: list[dict[str, Any]] = []
+    seen_endpoint_bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+
+        if path == "/api/anon/session":
+            seen_endpoint_bodies.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_async_ep",
+                    "access_token": "jwt_async_ep",
+                    "refresh_token": "asr_async_ep",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": "human",
+                },
+            )
+
+        if path == "/v1/challenges/pow":
+            return httpx.Response(
+                200,
+                json={
+                    "challenge": "pow_st_async_py",
+                    "difficulty": 4,
+                    "algorithm": "sha256-leading-zero-bits",
+                    "expires_at": int(time.time()) + 120,
+                },
+            )
+
+        if path == "/v1/sessions":
+            seen_session_bodies.append(body)
+            if "pow_nonce" not in body and body.get("session_type") == "agent":
+                return httpx.Response(
+                    403,
+                    json={"code": "pow_required", "message": "PoW required"},
+                )
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_async_st",
+                    "access_token": "jwt_async_st",
+                    "refresh_token": "asr_async_st",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": body.get("session_type"),
+                },
+            )
+
+        return httpx.Response(404)
+
+    agent_client = create_async_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        session_type="agent",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    await agent_client.ensure_session()
+    assert len(seen_session_bodies) == 2
+    assert seen_session_bodies[0]["session_type"] == "agent"
+    assert seen_session_bodies[1]["session_type"] == "agent"
+    assert "pow_nonce" in seen_session_bodies[1]
+
+    proxied = create_async_anon_session_client(
+        base_url="https://anon.mock",
+        publishable_key="pk_test",
+        mint_endpoint="https://app.local/api/anon/session",
+        session_type="human",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    await proxied.ensure_session()
+    assert seen_endpoint_bodies == [{"transport": "bearer", "session_type": "human"}]

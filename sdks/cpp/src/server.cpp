@@ -151,6 +151,9 @@ MintedSession AnonSessionServer::mint_session(const ServerMintSessionOptions& op
   if (opts.dedupe_key.has_value() && !opts.dedupe_key->empty()) {
     body["dedupe_key"] = *opts.dedupe_key;
   }
+  if (opts.session_type.has_value()) {
+    body["session_type"] = to_string(*opts.session_type);
+  }
 
   auto res = http_.request_json("POST", "/v1/sessions", body);
   return MintedSession{

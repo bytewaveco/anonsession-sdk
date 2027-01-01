@@ -1147,6 +1147,100 @@ TEST_CASE(delayed_revoke_does_not_clear_newer_session_and_stale_refresh_does_not
   }
 }
 
+TEST_CASE(session_type_sent_on_mint_pow_retry_and_mint_endpoint) {
+  const std::int64_t exp = now_unix_sec() + 900;
+  std::vector<JsonValue> session_bodies;
+  std::vector<JsonValue> proxy_bodies;
+  bool require_pow = true;
+
+  auto transport = std::make_shared<MockHttpTransport>([&](const HttpRequest& req) -> HttpResponse {
+    if (req.url.ends_with("/v1/challenges/pow")) {
+      return HttpResponse{
+          .status = 200,
+          .headers = {},
+          .body = JsonValue{
+              {"challenge", "cpp_st_pow"},
+              {"difficulty", 4},
+              {"algorithm", "sha256-leading-zero-bits"},
+              {"expires_at", exp},
+          }.dump(),
+      };
+    }
+    if (req.url.ends_with("/v1/sessions")) {
+      auto body = JsonValue::parse(req.body);
+      session_bodies.push_back(body);
+      if (body.contains("session_type") && body["session_type"] == "agent" &&
+          !body.contains("pow_nonce") && require_pow) {
+        require_pow = false;
+        return HttpResponse{
+            .status = 403,
+            .headers = {},
+            .body = R"({"error":{"code":"pow_required","message":"PoW required"}})",
+        };
+      }
+      return HttpResponse{
+          .status = 200,
+          .headers = {},
+          .body = JsonValue{
+              {"principal_id", "prn_st_cpp"},
+              {"access_token", "jwt_st_cpp"},
+              {"refresh_token", "asr_st_cpp"},
+              {"token_type", "Bearer"},
+              {"expires_in", 900},
+              {"expires_at", exp},
+              {"alg", "ES256"},
+              {"deduped", false},
+              {"session_type", body.contains("session_type") ? body["session_type"] : JsonValue(nullptr)},
+          }.dump(),
+      };
+    }
+    if (req.url == "https://app.example.com/api/proxy-st") {
+      auto body = JsonValue::parse(req.body);
+      proxy_bodies.push_back(body);
+      return HttpResponse{
+          .status = 200,
+          .headers = {},
+          .body = JsonValue{
+              {"principal_id", "prn_proxy_cpp"},
+              {"access_token", "jwt_proxy_cpp"},
+              {"refresh_token", "asr_proxy_cpp"},
+              {"token_type", "Bearer"},
+              {"expires_in", 900},
+              {"expires_at", exp},
+              {"alg", "ES256"},
+              {"deduped", false},
+              {"session_type", "human"},
+          }.dump(),
+      };
+    }
+    return HttpResponse{.status = 404, .headers = {}, .body = "{}"};
+  });
+
+  AnonSessionClient agent_client({
+      .base_url = "https://api.example.com",
+      .publishable_key = "pk_test",
+      .http_transport = transport,
+      .session_type = SessionType::Agent,
+  });
+  (void)agent_client.ensure_session();
+
+  AnonSessionClient proxy_client({
+      .base_url = "https://api.example.com",
+      .publishable_key = "pk_test",
+      .mint_endpoint = "https://app.example.com/api/proxy-st",
+      .http_transport = transport,
+      .session_type = SessionType::Human,
+  });
+  (void)proxy_client.ensure_session();
+
+  REQUIRE_EQ(session_bodies.size(), 2U);
+  REQUIRE_EQ(session_bodies[0]["session_type"].get<std::string>(), "agent");
+  REQUIRE_EQ(session_bodies[1]["session_type"].get<std::string>(), "agent");
+  REQUIRE(session_bodies[1].contains("pow_nonce"));
+  REQUIRE_EQ(proxy_bodies.size(), 1U);
+  REQUIRE_EQ(proxy_bodies[0]["session_type"].get<std::string>(), "human");
+}
+
 int main() {
   return anonsession::test::run_all_tests("client");
 }

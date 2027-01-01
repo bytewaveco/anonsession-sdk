@@ -84,6 +84,9 @@ struct ServerMintSessionOptions {
   std::optional<JsonObject> context;
   /// @brief Optional deterministic deduplication key returning the same active principal across reconnects.
   std::optional<std::string> dedupe_key;
+  /// @brief Optional self-reported session type label (`"human"` or `"agent"`).
+  /// Display metadata only; not an authorization check.
+  std::optional<SessionType> session_type;
 };
 
 /// @brief Server-minted anonymous session paired with any `Set-Cookie` header to forward to the browser.

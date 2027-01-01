@@ -459,6 +459,70 @@ TEST_CASE(server_webhook_verification_and_dispatch) {
   REQUIRE(handled);
 }
 
+TEST_CASE(server_mint_session_and_get_principal_preserve_session_type) {
+  std::vector<JsonValue> seen_bodies;
+  auto transport = std::make_shared<MockHttpTransport>([&](const HttpRequest& req) -> HttpResponse {
+    if (req.url.ends_with("/v1/sessions")) {
+      auto body = JsonValue::parse(req.body);
+      seen_bodies.push_back(body);
+      return HttpResponse{
+          .status = 200,
+          .headers = {},
+          .body = JsonValue{
+              {"principal_id", "prn_st_srv"},
+              {"access_token", "jwt_st_srv"},
+              {"refresh_token", "asr_st_srv"},
+              {"token_type", "Bearer"},
+              {"expires_in", 900},
+              {"expires_at", 1900000000},
+              {"alg", "ES256"},
+              {"deduped", false},
+              {"session_type", body.contains("session_type") ? body["session_type"] : JsonValue(nullptr)},
+          }.dump(),
+      };
+    }
+    if (req.url.ends_with("/v1/principals/prn_st_srv")) {
+      return HttpResponse{
+          .status = 200,
+          .headers = {},
+          .body = JsonValue{
+              {"id", "prn_st_srv"},
+              {"project_id", "prj_st"},
+              {"status", "active"},
+              {"context_json", "{}"},
+              {"created_at", 1000},
+              {"last_seen_at", 1000},
+              {"expires_at", 2000},
+              {"session_type", "agent"},
+          }.dump(),
+      };
+    }
+    return HttpResponse{.status = 404, .headers = {}, .body = "{}"};
+  });
+
+  AnonSessionServer server({
+      .base_url = "https://api.example.com",
+      .project_id = "prj_st",
+      .secret_key = "sk_st",
+      .http_transport = transport,
+  });
+
+  auto minted = server.mint_session({.session_type = SessionType::Human});
+  REQUIRE(minted.session.session_type.has_value());
+  REQUIRE_EQ(*minted.session.session_type, SessionType::Human);
+
+  auto minted_unset = server.mint_session();
+  REQUIRE(!minted_unset.session.session_type.has_value());
+
+  auto info = server.get_principal("prn_st_srv");
+  REQUIRE(info.session_type.has_value());
+  REQUIRE_EQ(*info.session_type, SessionType::Agent);
+
+  REQUIRE_EQ(seen_bodies.size(), 2U);
+  REQUIRE_EQ(seen_bodies[0]["session_type"].get<std::string>(), "human");
+  REQUIRE(!seen_bodies[1].contains("session_type"));
+}
+
 int main() {
   return anonsession::test::run_all_tests("server");
 }

@@ -511,5 +511,66 @@ void main() {
       );
       expect(handled, isTrue);
     });
+
+    test('mintSession and getPrincipal preserve sessionType', () async {
+      final seenBodies = <Map<String, Object?>>[];
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/sessions') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          seenBodies.add(body);
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'principal_id': 'prn_st_srv',
+              'access_token': 'jwt_st_srv',
+              'refresh_token': 'asr_st_srv',
+              'token_type': 'Bearer',
+              'expires_in': 900,
+              'expires_at': 2000,
+              'alg': 'ES256',
+              'deduped': false,
+              'session_type': body['session_type'],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/principals/prn_st_srv') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'id': 'prn_st_srv',
+              'project_id': projectId,
+              'status': 'active',
+              'merged_into_id': null,
+              'context_json': '{}',
+              'created_at': 1000,
+              'last_seen_at': 1100,
+              'expires_at': 5000,
+              'claimed_at': null,
+              'session_type': 'agent',
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final server = AnonSessionServer(
+        baseUrl: baseUrl,
+        projectId: projectId,
+        secretKey: 'sk_test',
+        httpClient: mock,
+      );
+
+      final minted = await server.mintSession(sessionType: SessionType.human);
+      expect(minted.session.sessionType, SessionType.human);
+
+      final mintedUnset = await server.mintSession();
+      expect(mintedUnset.session.sessionType, isNull);
+
+      final info = await server.getPrincipal('prn_st_srv');
+      expect(info.sessionType, SessionType.agent);
+
+      expect(seenBodies[0]['session_type'], 'human');
+      expect(seenBodies[1].containsKey('session_type'), isFalse);
+    });
   });
 }

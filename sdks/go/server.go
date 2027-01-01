@@ -115,6 +115,8 @@ type ExportPrincipalsOptions struct {
 type ServerMintSessionOptions struct {
 	// Transport selects refresh-token transport (default: TransportBearer).
 	Transport SessionTransport
+	// SessionType is an optional session type ("human" or "agent") recorded on the minted principal.
+	SessionType SessionType
 	// Context is trusted server-controlled JSON context stamped into the signed JWT ctx claim (max 512 bytes serialized).
 	Context JsonObject
 	// DedupeKey is an optional deterministic deduplication key returning the same active principal across reconnects.
@@ -450,6 +452,9 @@ func (s *AnonSessionServer) MintSession(ctx context.Context, opts ServerMintSess
 		transport = TransportBearer
 	}
 	body := map[string]any{"transport": transport}
+	if opts.SessionType != "" {
+		body["session_type"] = opts.SessionType
+	}
 	if opts.Context != nil {
 		serialized, err := json.Marshal(opts.Context)
 		if err != nil {

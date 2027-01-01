@@ -120,6 +120,10 @@ final class AnonSessionClient {
   /// `sk_...` and returns a `MintSessionResponse` JSON body.
   final String? mintEndpoint;
 
+  /// Optional self-reported session type label (`'human'` or `'agent'`) sent
+  /// on `POST /v1/sessions`. Display metadata only; not an authorization check.
+  final SessionType? sessionType;
+
   final AnonHttpClient _http;
   final SessionStorage _storage;
   final FutureOr<String?> Function()? _getTurnstileToken;
@@ -148,6 +152,7 @@ final class AnonSessionClient {
     FutureOr<String?> Function()? getTurnstileToken,
     this.autoPow = true,
     this.mintEndpoint,
+    this.sessionType,
     http.Client? httpClient,
     Duration timeout = defaultHttpTimeout,
     DateTime Function()? now,
@@ -345,6 +350,7 @@ final class AnonSessionClient {
       ..headers['content-type'] = 'application/json'
       ..body = jsonEncode(<String, Object?>{
         'transport': transport.wireValue,
+        if (sessionType != null) 'session_type': sessionType!.wireValue,
       });
 
     final cookieHeaders = _cookieHeaders();
@@ -424,6 +430,7 @@ final class AnonSessionClient {
     final body = <String, Object?>{
       'transport': transport.wireValue,
       if (hasTurnstile) 'turnstile_token': turnstileToken,
+      if (sessionType != null) 'session_type': sessionType!.wireValue,
     };
 
     try {
@@ -455,6 +462,7 @@ final class AnonSessionClient {
             'transport': transport.wireValue,
             'pow_challenge': pow.challenge,
             'pow_nonce': nonce,
+            if (sessionType != null) 'session_type': sessionType!.wireValue,
           },
           extraHeaders: _cookieHeaders(),
         );

@@ -59,6 +59,26 @@ enum class SessionTransport {
 [[nodiscard]] std::optional<SessionTransport> parse_session_transport(
     std::string_view value) noexcept;
 
+/// @brief Self-reported or inferred session type label (`"human"` or `"agent"`).
+///
+/// Display metadata only; must not be used for authorization decisions.
+enum class SessionType {
+  /// @brief Interactive human session (`"human"`).
+  Human,
+  /// @brief Autonomous AI agent or script session (`"agent"`).
+  Agent,
+};
+
+/// @brief Converts a SessionType enum value to its lowercase wire string.
+/// @param session_type Session type label.
+/// @return `"human"` or `"agent"`.
+[[nodiscard]] std::string_view to_string(SessionType session_type) noexcept;
+
+/// @brief Parses a lowercase session-type wire string into SessionType.
+/// @param value Wire session type string.
+/// @return Parsed SessionType, or std::nullopt if unrecognized.
+[[nodiscard]] std::optional<SessionType> parse_session_type(std::string_view value) noexcept;
+
 /// @brief Per-project abuse-protection policy enforced on public (`pk_...`) `POST /v1/sessions` requests.
 enum class AbuseMode {
   /// @brief No mint challenge required (`"none"`).
@@ -257,6 +277,9 @@ struct MintSessionResponse {
   std::string alg;
   /// @brief `true` when an existing active principal was returned via `dedupe_key`.
   bool deduped = false;
+  /// @brief Self-reported or inferred session type label (`"human"` or `"agent"`), or std::nullopt if unset.
+  /// Display metadata only; not an authorization check.
+  std::optional<SessionType> session_type;
 };
 
 /// @brief Response payload returned by `POST /v1/sessions/refresh`.
@@ -355,6 +378,9 @@ struct PrincipalInfo {
   std::int64_t expires_at = 0;
   /// @brief Claim Unix timestamp in seconds, or std::nullopt if unclaimed.
   std::optional<std::int64_t> claimed_at;
+  /// @brief Self-reported or inferred session type label (`"human"` or `"agent"`), or std::nullopt if unset.
+  /// Display metadata only; not an authorization check.
+  std::optional<SessionType> session_type;
 };
 
 /// @brief Response payload returned by `POST /v1/principals/resolve`.

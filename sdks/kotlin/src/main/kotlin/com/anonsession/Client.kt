@@ -85,6 +85,7 @@ public class MemoryStorage : TokenStorage {
  * @property mintEndpoint Optional host-backend proxy URL that mints sessions server-side with `sk_...` and returns a [MintSessionResponse] JSON body.
  * @property httpClient Optional custom JDK [HttpClient]. Must not attach a `CookieHandler`; cookie-mode `as_refresh` tokens are managed explicitly inside [AnonSessionClient].
  * @property requestTimeout Per-request HTTP timeout (default: `30` seconds).
+ * @property sessionType Optional self-reported session type label ([SessionType.HUMAN] or [SessionType.AGENT]) sent on `POST /v1/sessions`. Display metadata only; not an authorization check.
  */
 public data class ClientOptions(
     val publishableKey: String,
@@ -98,6 +99,7 @@ public data class ClientOptions(
     val mintEndpoint: String? = null,
     val httpClient: HttpClient? = null,
     val requestTimeout: Duration = DEFAULT_REQUEST_TIMEOUT,
+    val sessionType: SessionType? = null,
 )
 
 /**
@@ -158,6 +160,7 @@ public class AnonSessionClient(
         requestTimeout = options.requestTimeout,
     )
     private val transport: SessionTransport = options.transport
+    private val sessionType: SessionType? = options.sessionType
     private val storage: TokenStorage = options.storage
     private val storageKey: String = options.storageKey.ifEmpty { "anonsession.refresh_token" }
     private val refreshLeewaySec: Long = options.refreshLeewaySec
@@ -341,7 +344,12 @@ public class AnonSessionClient(
             }
             val payload = AnonJson.encodeToString(
                 JsonElement.serializer(),
-                buildJsonObject { put("transport", transport.wireName) },
+                buildJsonObject {
+                    put("transport", transport.wireName)
+                    if (sessionType != null) {
+                        put("session_type", sessionType.wireName)
+                    }
+                },
             )
             val request = HttpRequest.newBuilder(uri)
                 .timeout(requestTimeout)
@@ -391,6 +399,9 @@ public class AnonSessionClient(
         val turnstileToken = getTurnstileToken?.invoke()?.takeIf { it.isNotEmpty() }
         val body = buildJsonObject {
             put("transport", transport.wireName)
+            if (sessionType != null) {
+                put("session_type", sessionType.wireName)
+            }
             if (turnstileToken != null) {
                 put("turnstile_token", turnstileToken)
             }
@@ -419,6 +430,9 @@ public class AnonSessionClient(
                 val nonce = ProofOfWork.solveChallenge(pow.challenge, pow.difficulty)
                 val retryBody = buildJsonObject {
                     put("transport", transport.wireName)
+                    if (sessionType != null) {
+                        put("session_type", sessionType.wireName)
+                    }
                     put("pow_challenge", pow.challenge)
                     put("pow_nonce", nonce)
                 }

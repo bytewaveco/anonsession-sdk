@@ -233,6 +233,7 @@ async fn export_principals_sends_filters_and_parses_links() {
                 created_at: 1,
                 expires_at: 9,
                 claimed_at: Some(2),
+                session_type: None,
                 identities: vec![ExportedIdentity {
                     provider: "workos".into(),
                     external_id: "user_1".into(),
@@ -247,6 +248,7 @@ async fn export_principals_sends_filters_and_parses_links() {
                 created_at: 1,
                 expires_at: 9,
                 claimed_at: None,
+                session_type: None,
                 identities: vec![],
                 context: Default::default(),
             },

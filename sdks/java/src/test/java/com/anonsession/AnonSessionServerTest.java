@@ -6,6 +6,7 @@ import java.net.CookieManager;
 import java.net.http.HttpClient;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -352,6 +353,67 @@ class AnonSessionServerTest {
             server.revokePrincipal("prn_m1");
             PrincipalInfo fetched = server.getPrincipal("prn_m1");
             assertEquals(PrincipalStatus.REVOKED, fetched.status());
+        }
+    }
+
+    @Test
+    void mintSessionAndGetPrincipalPreserveSessionType() throws Exception {
+        List<Map<String, Object>> bodies = Collections.synchronizedList(new ArrayList<>());
+        try (var mock = new TestFixtures.MockServer()) {
+            mock.handle("/v1/sessions", ex -> {
+                Map<String, Object> body = TestFixtures.readJsonBody(ex);
+                bodies.add(body);
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("principal_id", "prn_st_srv");
+                resp.put("access_token", "jwt_st_srv");
+                resp.put("refresh_token", "asr_st_srv");
+                resp.put("token_type", "Bearer");
+                resp.put("expires_in", 600);
+                resp.put("expires_at", 1_800_000_000L);
+                resp.put("alg", "ES256");
+                resp.put("deduped", false);
+                resp.put("session_type", body.get("session_type"));
+                TestFixtures.sendJson(ex, 200, resp);
+            });
+            mock.handle("/v1/principals/prn_st_srv", ex -> TestFixtures.sendJson(ex, 200, Map.of(
+                    "id", "prn_st_srv",
+                    "project_id", "prj_mgmt",
+                    "status", "active",
+                    "context_json", "{}",
+                    "created_at", 100L,
+                    "last_seen_at", 200L,
+                    "expires_at", 300L,
+                    "session_type", "agent")));
+            mock.handle("/v1/principals/prn_st_future", ex -> TestFixtures.sendJson(ex, 200, Map.of(
+                    "id", "prn_st_future",
+                    "project_id", "prj_mgmt",
+                    "status", "active",
+                    "context_json", "{}",
+                    "created_at", 100L,
+                    "last_seen_at", 200L,
+                    "expires_at", 300L,
+                    "session_type", "future_label")));
+
+            AnonSessionServer server = AnonSessionServer.builder("prj_mgmt", "sk_mgmt")
+                    .baseUrl(mock.baseUrl())
+                    .build();
+
+            MintedSession minted = server.mintSession(new AnonSessionServer.MintSessionOptions(
+                    SessionTransport.BEARER, null, null, SessionType.HUMAN));
+            assertEquals(SessionType.HUMAN, minted.session().sessionType());
+
+            MintedSession mintedUnset = server.mintSession(new AnonSessionServer.MintSessionOptions(
+                    SessionTransport.BEARER, null, null));
+            assertNull(mintedUnset.session().sessionType());
+
+            PrincipalInfo fetched = server.getPrincipal("prn_st_srv");
+            assertEquals(SessionType.AGENT, fetched.sessionType());
+
+            PrincipalInfo futureFetched = server.getPrincipal("prn_st_future");
+            assertNull(futureFetched.sessionType());
+
+            assertEquals("human", bodies.get(0).get("session_type"));
+            assertFalse(bodies.get(1).containsKey("session_type"));
         }
     }
 }

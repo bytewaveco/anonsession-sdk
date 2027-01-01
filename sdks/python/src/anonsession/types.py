@@ -24,6 +24,19 @@ SigningAlg: TypeAlias = Literal["ES256", "ML-DSA-44", "ML-DSA-65", "RS256"]
 #: Refresh token transport mode for anonymous sessions (``"cookie"`` or ``"bearer"``).
 SessionTransport: TypeAlias = Literal["cookie", "bearer"]
 
+#: Self-reported or inferred session type label (``"human"`` or ``"agent"``).
+#: Treat this as a display/analytics label rather than an authorization signal.
+SessionType: TypeAlias = Literal["human", "agent"]
+
+
+def _parse_session_type(value: Any) -> SessionType | None:
+    if value == "human":
+        return "human"
+    if value == "agent":
+        return "agent"
+    return None
+
+
 #: Per-project abuse-protection policy enforced on public ``POST /v1/sessions`` requests.
 AbuseMode: TypeAlias = Literal["none", "adaptive", "turnstile", "pow", "challenge"]
 
@@ -151,6 +164,7 @@ class MintSessionResponse:
         expires_at: Access token expiry Unix timestamp in seconds.
         alg: Algorithm used to sign ``access_token``.
         deduped: ``True`` when an existing active principal was returned via ``dedupe_key``.
+        session_type: Recorded session type (``"human"`` or ``"agent"``), or ``None`` when unknown.
     """
 
     principal_id: str
@@ -161,6 +175,7 @@ class MintSessionResponse:
     expires_at: int
     alg: SigningAlg
     deduped: bool
+    session_type: SessionType | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> MintSessionResponse:
@@ -182,6 +197,7 @@ class MintSessionResponse:
             expires_at=int(data["expires_at"]),
             alg=data["alg"],
             deduped=bool(data.get("deduped", False)),
+            session_type=_parse_session_type(data.get("session_type")),
         )
 
 
@@ -464,6 +480,7 @@ class PrincipalInfo:
         last_seen_at: Last-seen Unix timestamp in seconds.
         expires_at: Expiry Unix timestamp in seconds for unclaimed anonymous principals.
         claimed_at: Claim Unix timestamp in seconds, or ``None`` if unclaimed.
+        session_type: Recorded session type (``"human"`` or ``"agent"``), or ``None`` when unknown.
     """
 
     id: str
@@ -475,6 +492,7 @@ class PrincipalInfo:
     last_seen_at: int
     expires_at: int
     claimed_at: int | None
+    session_type: SessionType | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> PrincipalInfo:
@@ -498,6 +516,7 @@ class PrincipalInfo:
             last_seen_at=int(data["last_seen_at"]),
             expires_at=int(data["expires_at"]),
             claimed_at=int(claimed_at) if claimed_at is not None else None,
+            session_type=_parse_session_type(data.get("session_type")),
         )
 
 
@@ -548,6 +567,7 @@ class ExportedPrincipal:
         claimed_at: Claim Unix timestamp in seconds, or ``None`` if never claimed.
         identities: Provider users linked to this principal.
         context: Server-controlled JSON context attached to the principal.
+        session_type: Recorded session type (``"human"`` or ``"agent"``), or ``None`` when unknown.
     """
 
     id: str
@@ -558,6 +578,7 @@ class ExportedPrincipal:
     claimed_at: int | None
     identities: list[ExportedIdentity]
     context: JsonObject = field(default_factory=dict)
+    session_type: SessionType | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ExportedPrincipal:
@@ -580,6 +601,7 @@ class ExportedPrincipal:
             claimed_at=int(claimed_at) if claimed_at is not None else None,
             identities=[ExportedIdentity.from_dict(i) for i in data["identities"]],
             context=dict(data.get("context") or {}),
+            session_type=_parse_session_type(data.get("session_type")),
         )
 
 

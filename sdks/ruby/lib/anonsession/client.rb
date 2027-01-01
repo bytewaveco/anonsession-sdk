@@ -95,11 +95,17 @@ module AnonSession
     # @return [String]
     attr_reader :transport
 
+    # Optional session type label (`"human"` or `"agent"`), or `nil`.
+    #
+    # @return [String, nil]
+    attr_reader :session_type
+
     # Creates a configured {AnonSession::Client}.
     #
     # @param publishable_key [String] Project publishable key (`pk_...`).
     # @param base_url [String] AnonSession API base URL (default: {DEFAULT_BASE_URL}).
     # @param transport [String] Refresh token transport: `"bearer"` (default) or `"cookie"`.
+    # @param session_type [String, nil] Optional session type (`"human"` or `"agent"`) sent on `POST /v1/sessions`.
     # @param storage [#get_item, #set_item, #remove_item, nil] Bearer refresh token storage (defaults to {MemoryStorage}).
     # @param storage_key [String] Storage key name for the opaque refresh token (default: `"anonsession.refresh_token"`).
     # @param refresh_leeway_sec [Integer] Refresh access tokens this many seconds before expiry (default: `45`).
@@ -113,6 +119,7 @@ module AnonSession
       publishable_key:,
       base_url: DEFAULT_BASE_URL,
       transport: "bearer",
+      session_type: nil,
       storage: nil,
       storage_key: DEFAULT_STORAGE_KEY,
       refresh_leeway_sec: DEFAULT_REFRESH_LEEWAY_SEC,
@@ -128,6 +135,11 @@ module AnonSession
       end
 
       @transport = transport_str
+      @session_type = session_type&.to_s
+      if !@session_type.nil? && !SESSION_TYPES.include?(@session_type)
+        raise ArgumentError, "Unsupported session_type: #{session_type.inspect} (expected 'human' or 'agent')"
+      end
+
       @storage = storage || MemoryStorage.new
       @storage_key = storage_key.to_s
       @refresh_leeway_sec = refresh_leeway_sec.to_i
@@ -703,7 +715,9 @@ module AnonSession
     def mint_fresh_session
       if @mint_endpoint && !@mint_endpoint.empty?
         begin
-          res = @http.request_url("POST", @mint_endpoint, body: { "transport" => @transport })
+          ep_body = { "transport" => @transport }
+          ep_body["session_type"] = @session_type unless @session_type.nil?
+          res = @http.request_url("POST", @mint_endpoint, body: ep_body)
           return [
             MintSessionResponse.from_hash(res[:data] || {}),
             res[:refresh_cookie_present] == true,
@@ -722,6 +736,7 @@ module AnonSession
 
       turnstile_token = @get_turnstile_token&.call
       body = { "transport" => @transport }
+      body["session_type"] = @session_type unless @session_type.nil?
       body["turnstile_token"] = turnstile_token if turnstile_token && !turnstile_token.empty?
 
       begin
@@ -740,14 +755,16 @@ module AnonSession
         )
           pow = request_pow_challenge
           nonce = Pow.solve_pow_challenge(pow.challenge, pow.difficulty)
+          retry_body = {
+            "transport" => @transport,
+            "pow_challenge" => pow.challenge,
+            "pow_nonce" => nonce
+          }
+          retry_body["session_type"] = @session_type unless @session_type.nil?
           retry_res = @http.request(
             "POST",
             "/v1/sessions",
-            body: {
-              "transport" => @transport,
-              "pow_challenge" => pow.challenge,
-              "pow_nonce" => nonce
-            }
+            body: retry_body
           )
           return [
             MintSessionResponse.from_hash(retry_res[:data] || {}),

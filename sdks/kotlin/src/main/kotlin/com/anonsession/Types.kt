@@ -5,6 +5,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.nullable
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.encoding.Decoder
@@ -62,6 +63,48 @@ public enum class SessionTransport(public val wireName: String) {
     /** Stores the 32-byte opaque refresh token exclusively in an `HttpOnly` `as_refresh` cookie. */
     @SerialName("cookie")
     COOKIE("cookie"),
+}
+
+/**
+ * Self-reported or inferred session type label (`"human"` or `"agent"`).
+ *
+ * Treat this as a display/analytics label rather than an authorization signal.
+ *
+ * @property wireName Lowercase wire identifier (`"human"` or `"agent"`).
+ */
+@Serializable
+public enum class SessionType(public val wireName: String) {
+    /** Human visitor session (`"human"`). */
+    @SerialName("human")
+    HUMAN("human"),
+
+    /** Autonomous AI agent session (`"agent"`). */
+    @SerialName("agent")
+    AGENT("agent"),
+}
+
+/**
+ * Forward-compatible serializer for nullable [SessionType] response fields that maps
+ * unrecognized wire labels and `null` to `null` instead of failing deserialization.
+ */
+public object TolerantSessionTypeSerializer : KSerializer<SessionType?> {
+    private val delegate: KSerializer<String?> = String.serializer().nullable
+
+    override val descriptor: SerialDescriptor = delegate.descriptor
+
+    override fun serialize(encoder: Encoder, value: SessionType?) {
+        delegate.serialize(encoder, value?.wireName)
+    }
+
+    override fun deserialize(decoder: Decoder): SessionType? {
+        val raw = if (decoder is JsonDecoder) {
+            val element = decoder.decodeJsonElement()
+            if (element is JsonPrimitive && element.isString) element.content else null
+        } else {
+            delegate.deserialize(decoder)
+        }
+        return SessionType.entries.firstOrNull { it.wireName == raw }
+    }
 }
 
 /**
@@ -291,6 +334,7 @@ public data class AnonJwtClaims(
  * @property expiresAt Access token expiry Unix timestamp in seconds.
  * @property alg Algorithm used to sign [accessToken].
  * @property deduped `true` when an existing active principal was returned via `dedupe_key`.
+ * @property sessionType Recorded session type ([SessionType.HUMAN] or [SessionType.AGENT]), or `null` when unknown.
  */
 @Serializable
 public data class MintSessionResponse(
@@ -308,6 +352,9 @@ public data class MintSessionResponse(
     val expiresAt: Long,
     val alg: SigningAlg,
     val deduped: Boolean = false,
+    @SerialName("session_type")
+    @Serializable(with = TolerantSessionTypeSerializer::class)
+    val sessionType: SessionType? = null,
 )
 
 /**
@@ -442,6 +489,7 @@ public data class DeferredClaimCreated(
  * @property lastSeenAt Last-seen Unix timestamp in seconds.
  * @property expiresAt Expiry Unix timestamp in seconds for unclaimed anonymous principals.
  * @property claimedAt Claim Unix timestamp in seconds, or `null` if unclaimed.
+ * @property sessionType Recorded session type ([SessionType.HUMAN] or [SessionType.AGENT]), or `null` when unknown.
  */
 @Serializable
 public data class PrincipalInfo(
@@ -461,6 +509,9 @@ public data class PrincipalInfo(
     val expiresAt: Long,
     @SerialName("claimed_at")
     val claimedAt: Long? = null,
+    @SerialName("session_type")
+    @Serializable(with = TolerantSessionTypeSerializer::class)
+    val sessionType: SessionType? = null,
 )
 
 /**

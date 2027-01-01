@@ -920,4 +920,94 @@ final class AnonSessionClientTest extends TestCase
         self::assertSame('prn_new_2', $client->getPrincipalId());
         self::assertSame('asr_new_2', $inner->getItem(AnonSessionClient::DEFAULT_STORAGE_KEY));
     }
+
+    public function testSessionTypeSentOnMintPowRetryAndMintEndpoint(): void
+    {
+        $now = 1_700_000_000;
+        $sessionBodies = [];
+        $proxyBodies = [];
+        $requirePow = true;
+
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $req) use ($now, &$sessionBodies, &$proxyBodies, &$requirePow): HttpResponse {
+                if (str_ends_with($req->url, '/v1/challenges/pow')) {
+                    return MockHttpTransport::jsonResponse([
+                        'challenge' => 'php_st_pow',
+                        'difficulty' => 4,
+                        'algorithm' => 'sha256-leading-zero-bits',
+                        'expires_at' => $now + 120,
+                    ]);
+                }
+                if (str_ends_with($req->url, '/v1/sessions')) {
+                    $body = $req->jsonBody();
+                    $sessionBodies[] = $body;
+                    if (($body['session_type'] ?? null) === 'agent' && !isset($body['pow_nonce']) && $requirePow) {
+                        $requirePow = false;
+
+                        return MockHttpTransport::jsonResponse(
+                            ['error' => ['code' => 'pow_required', 'message' => 'PoW required']],
+                            403,
+                        );
+                    }
+
+                    return MockHttpTransport::jsonResponse([
+                        'principal_id' => 'prn_st_1',
+                        'access_token' => 'jwt_st_1',
+                        'refresh_token' => 'asr_st_1',
+                        'token_type' => 'Bearer',
+                        'expires_in' => 900,
+                        'expires_at' => $now + 900,
+                        'alg' => 'ES256',
+                        'deduped' => false,
+                        'session_type' => $body['session_type'] ?? null,
+                    ]);
+                }
+                if (str_ends_with($req->url, '/api/proxy-st')) {
+                    $body = $req->jsonBody();
+                    $proxyBodies[] = $body;
+
+                    return MockHttpTransport::jsonResponse([
+                        'principal_id' => 'prn_proxy_st',
+                        'access_token' => 'jwt_proxy_st',
+                        'refresh_token' => 'asr_proxy_st',
+                        'token_type' => 'Bearer',
+                        'expires_in' => 900,
+                        'expires_at' => $now + 900,
+                        'alg' => 'ES256',
+                        'deduped' => false,
+                        'session_type' => 'human',
+                    ]);
+                }
+
+                return new HttpResponse(404, [], '');
+            },
+        );
+
+        $agentClient = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            httpTransport: $transport,
+            clock: static fn (): int => $now,
+            sessionType: AnonSession::SESSION_TYPE_AGENT,
+        );
+        $agentSession = $agentClient->ensureSession();
+        self::assertSame('agent', $agentSession->sessionType);
+
+        $proxyClient = new AnonSessionClient(
+            publishableKey: 'pk_test',
+            baseUrl: 'https://api.example.test',
+            mintEndpoint: 'https://app.example.test/api/proxy-st',
+            httpTransport: $transport,
+            clock: static fn (): int => $now,
+            sessionType: AnonSession::SESSION_TYPE_HUMAN,
+        );
+        $proxySession = $proxyClient->ensureSession();
+        self::assertSame('human', $proxySession->sessionType);
+
+        self::assertCount(2, $sessionBodies);
+        self::assertSame('agent', $sessionBodies[0]['session_type']);
+        self::assertSame('agent', $sessionBodies[1]['session_type']);
+        self::assertArrayHasKey('pow_nonce', $sessionBodies[1]);
+        self::assertSame([['transport' => 'bearer', 'session_type' => 'human']], $proxyBodies);
+    }
 }

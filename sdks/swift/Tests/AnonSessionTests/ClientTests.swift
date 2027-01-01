@@ -1350,6 +1350,84 @@ final class ClientTests: XCTestCase {
         let finalStored = await storage.getItem("anonsession.refresh_token")
         XCTAssertEqual(finalStored, "asr_fresh")
     }
+
+    func testSessionTypeSentOnMintPowRetryAndMintEndpoint() async throws {
+        let powCounter = PollCounter()
+        let transport = MockHTTPTransport { request, _ in
+            if request.url.path == "/v1/challenges/pow" {
+                return MockHTTPTransport.encodableResponse(
+                    value: PowChallengeResponse(
+                        challenge: "swift_st_pow",
+                        difficulty: 4,
+                        algorithm: "sha256-leading-zero-bits",
+                        expiresAt: 1_900_000_000
+                    )
+                )
+            }
+            if request.url.path == "/v1/sessions" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                let attempt = await powCounter.increment()
+                if attempt == 1 {
+                    XCTAssertEqual(body["session_type"]?.stringValue, "agent")
+                    return MockHTTPTransport.errorResponse(
+                        statusCode: 403,
+                        code: "pow_required",
+                        message: "PoW required"
+                    )
+                }
+                XCTAssertEqual(body["session_type"]?.stringValue, "agent")
+                XCTAssertNotNil(body["pow_nonce"]?.stringValue)
+                return MockHTTPTransport.encodableResponse(
+                    value: MintSessionResponse(
+                        principalId: "prn_st_agent",
+                        accessToken: "jwt_st_agent",
+                        refreshToken: "asr_st_agent",
+                        expiresIn: 600,
+                        expiresAt: 1_900_000_000,
+                        alg: .es256,
+                        sessionType: .agent
+                    )
+                )
+            }
+            if request.url.absoluteString == "https://app.example.com/api/proxy-st" {
+                let body = try TestJWTBuilder.decodeRequestJSON(request)
+                XCTAssertEqual(body["session_type"]?.stringValue, "human")
+                return MockHTTPTransport.encodableResponse(
+                    value: MintSessionResponse(
+                        principalId: "prn_st_human",
+                        accessToken: "jwt_st_human",
+                        refreshToken: "asr_st_human",
+                        expiresIn: 600,
+                        expiresAt: 1_900_000_000,
+                        alg: .es256,
+                        sessionType: .human
+                    )
+                )
+            }
+            return MockHTTPTransport.errorResponse(statusCode: 404, code: "not_found", message: "not found")
+        }
+
+        let agentClient = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                transportLayer: transport,
+                sessionType: .agent
+            )
+        )
+        let agentSession = try await agentClient.ensureSession()
+        XCTAssertEqual(agentSession.principalId, "prn_st_agent")
+
+        let proxyClient = AnonSessionClient(
+            options: AnonSessionClientOptions(
+                publishableKey: "pk_test",
+                mintEndpoint: "https://app.example.com/api/proxy-st",
+                transportLayer: transport,
+                sessionType: .human
+            )
+        )
+        let proxySession = try await proxyClient.ensureSession()
+        XCTAssertEqual(proxySession.principalId, "prn_st_human")
+    }
 }
 
 private actor PollCounter {

@@ -21,6 +21,7 @@ final readonly class SessionResult
      * @param ?string $alg Signing algorithm used for $accessToken, if returned by the endpoint.
      * @param bool $deduped True when an existing active principal was returned via dedupe_key.
      * @param ?string $setCookie Optional Set-Cookie header returned by the API (for server-side cookie-mode forwarding).
+     * @param ?string $sessionType Optional self-reported or inferred session type label ('human' or 'agent'), or null. Display metadata only; not an authorization check.
      */
     public function __construct(
         public string $principalId,
@@ -32,6 +33,7 @@ final readonly class SessionResult
         public ?string $alg = null,
         public bool $deduped = false,
         public ?string $setCookie = null,
+        public ?string $sessionType = null,
     ) {
     }
 
@@ -60,6 +62,13 @@ final readonly class SessionResult
         $expiresIn = is_int($data['expires_in'] ?? null) ? $data['expires_in'] : null;
         $alg = is_string($data['alg'] ?? null) ? $data['alg'] : null;
         $deduped = ($data['deduped'] ?? false) === true;
+        $rawSessionType = $data['session_type'] ?? null;
+        $sessionType = (
+            $rawSessionType === AnonSession::SESSION_TYPE_HUMAN
+            || $rawSessionType === AnonSession::SESSION_TYPE_AGENT
+        )
+            ? $rawSessionType
+            : null;
 
         return new self(
             principalId: $principalId,
@@ -71,6 +80,7 @@ final readonly class SessionResult
             alg: $alg,
             deduped: $deduped,
             setCookie: $setCookie,
+            sessionType: $sessionType,
         );
     }
 }

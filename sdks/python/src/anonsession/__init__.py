@@ -102,6 +102,7 @@ from .types import (
     RefreshSessionResponse,
     ResolveProviderResponse,
     SessionTransport,
+    SessionType,
     SigningAlg,
     WebhookEventType,
 )
@@ -176,6 +177,7 @@ __all__ = [
     "RefreshSessionResponse",
     "ResolveProviderResponse",
     "SessionTransport",
+    "SessionType",
     "SigningAlg",
     "TokenStorage",
     "UnverifiedJwtPeek",

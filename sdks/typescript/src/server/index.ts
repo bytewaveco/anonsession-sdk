@@ -31,9 +31,17 @@ import type {
   RedirectClaimStarted,
   ResolveProviderResponse,
   SessionTransport,
+  SessionType,
   VerifyRequestResult,
 } from '../types.js'
 import type { WebhookHandlers } from '../webhook.js'
+
+function normalizeSessionTypeField<T extends { session_type?: SessionType | null }>(item: T): T {
+  if (item.session_type === undefined) return item
+  const st =
+    item.session_type === 'human' || item.session_type === 'agent' ? item.session_type : null
+  return st === item.session_type ? item : { ...item, session_type: st }
+}
 
 export * from './proxy.js'
 
@@ -157,6 +165,10 @@ export interface ServerMintSessionOptions {
    * Refresh token transport mode (default: `'bearer'`).
    */
   transport?: SessionTransport
+  /**
+   * Optional session type (`'human'` or `'agent'`) recorded on the minted principal.
+   */
+  sessionType?: SessionType
   /**
    * Trusted server-controlled context stamped into the signed JWT `ctx` claim (max 512 bytes serialized).
    */
@@ -490,6 +502,7 @@ export class AnonSessionServer {
   ): Promise<{ session: MintSessionResponse; setCookie: string | null }> {
     const body: JsonObject = {
       transport: opts?.transport ?? 'bearer',
+      session_type: opts?.sessionType,
       context_json: opts?.context ? JSON.stringify(opts.context) : undefined,
       dedupe_key: opts?.dedupeKey,
     }
@@ -498,7 +511,7 @@ export class AnonSessionServer {
       body,
     })
 
-    return { session: data, setCookie: headers.get('set-cookie') }
+    return { session: normalizeSessionTypeField(data), setCookie: headers.get('set-cookie') }
   }
 
   /**
@@ -518,7 +531,7 @@ export class AnonSessionServer {
       },
     )
 
-    return data
+    return normalizeSessionTypeField(data)
   }
 
   /**
@@ -531,7 +544,7 @@ export class AnonSessionServer {
   async getPrincipal(principalId: string): Promise<PrincipalInfo> {
     const { data } = await this.http.request<PrincipalInfo>('GET', `/v1/principals/${principalId}`)
 
-    return data
+    return normalizeSessionTypeField(data)
   }
 
   /**
@@ -549,7 +562,10 @@ export class AnonSessionServer {
       `/v1/principals/export${query.size ? `?${query}` : ''}`,
     )
 
-    return data
+    return {
+      ...data,
+      principals: data.principals.map((principal) => normalizeSessionTypeField(principal)),
+    }
   }
 
   /**

@@ -272,4 +272,54 @@ class ServerTest < Minitest::Test
       assert_equal ["prn_exp_1"], dispatched
     end
   end
+
+  def test_server_mint_session_and_get_principal_session_type
+    seen_bodies = []
+
+    handler = lambda do |req, res|
+      res["Content-Type"] = "application/json"
+      case req.path
+      when "/v1/sessions"
+        body = JSON.parse(req.body)
+        seen_bodies << body
+        res.body = JSON.generate(
+          principal_id: "prn_st_srv",
+          access_token: "jwt_st_srv",
+          refresh_token: "asr_st_srv",
+          expires_at: Time.now.to_i + 600,
+          session_type: body["session_type"]
+        )
+      when "/v1/principals/prn_st_srv"
+        res.body = JSON.generate(
+          id: "prn_st_srv",
+          project_id: "prj_1",
+          status: "active",
+          context_json: "{}",
+          created_at: 1000,
+          last_seen_at: 1000,
+          expires_at: 2000,
+          session_type: "agent"
+        )
+      else
+        res.status = 404
+      end
+    end
+
+    with_mock_server(handler) do |base_url|
+      server = AnonSession::Server.new(base_url: base_url, project_id: "prj_1", secret_key: "sk_test")
+      minted = server.mint_session(session_type: "agent")
+      assert_equal "agent", minted.session.session_type
+
+      minted_unset = server.mint_session
+      assert_nil minted_unset.session.session_type
+
+      info = server.get_principal("prn_st_srv")
+      assert_equal "agent", info.session_type
+
+      assert_raises(ArgumentError) { server.mint_session(session_type: "bot") }
+    end
+
+    assert_equal "agent", seen_bodies[0]["session_type"]
+    refute seen_bodies[1].key?("session_type")
+  end
 end

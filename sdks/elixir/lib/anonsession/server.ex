@@ -185,6 +185,8 @@ defmodule AnonSession.Server do
   - `:transport` — `:bearer` (default) or `:cookie`.
   - `:context` — Optional server-controlled context map stamped into JWT `ctx`.
   - `:dedupe_key` — Optional deterministic deduplication key.
+  - `:session_type` — Optional self-reported session type label (`:human` / `"human"` or
+    `:agent` / `"agent"`). Display metadata only; not an authorization check.
   """
   @spec mint_session(server(), keyword() | map()) ::
           {:ok, SessionResult.t()} | {:error, Error.t()}
@@ -193,11 +195,13 @@ defmodule AnonSession.Server do
     transport = fetch_opt(opts, :transport, :bearer)
     context = fetch_opt(opts, :context, nil)
     dedupe_key = fetch_opt(opts, :dedupe_key, nil)
+    session_type = normalize_session_type(fetch_opt(opts, :session_type, nil))
 
     body =
       %{transport: to_string(transport)}
       |> maybe_put(:context_json, if(is_map(context), do: Jason.encode!(context), else: nil))
       |> maybe_put(:dedupe_key, dedupe_key)
+      |> maybe_put(:session_type, session_type)
 
     case api_request(cfg, :post, "/v1/sessions", body: body) do
       {:ok, %{data: data, headers: resp_headers}} when is_map(data) ->
@@ -693,4 +697,9 @@ defmodule AnonSession.Server do
 
   defp non_empty_or_nil(val) when is_binary(val) and val != "", do: val
   defp non_empty_or_nil(_), do: nil
+
+  defp normalize_session_type(nil), do: nil
+  defp normalize_session_type(""), do: nil
+  defp normalize_session_type(val) when is_atom(val), do: Atom.to_string(val)
+  defp normalize_session_type(val) when is_binary(val), do: val
 end

@@ -153,6 +153,8 @@ pub struct MintedSession {
 pub struct ServerMintSessionOptions {
     /// Refresh token transport mode (default: [`SessionTransport::Bearer`]).
     pub transport: SessionTransport,
+    /// Optional session type (`"human"` or `"agent"`) recorded on the minted principal.
+    pub session_type: Option<crate::types::SessionType>,
     /// Trusted server-controlled context stamped into the signed JWT `ctx` claim.
     pub context: Option<JsonObject>,
     /// Deterministic deduplication key returning the same active principal across reconnects.
@@ -543,6 +545,12 @@ impl AnonSessionServer {
             "transport".to_string(),
             Value::String(opts.transport.as_str().to_string()),
         );
+        if let Some(st) = opts.session_type {
+            body.insert(
+                "session_type".to_string(),
+                Value::String(st.as_str().to_string()),
+            );
+        }
         if let Some(ctx) = opts.context {
             let serialized = serde_json::to_string(&ctx).map_err(|err| {
                 AnonSessionError::new(

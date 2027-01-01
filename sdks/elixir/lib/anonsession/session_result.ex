@@ -12,6 +12,7 @@ defmodule AnonSession.SessionResult do
     :expires_at,
     :alg,
     :set_cookie,
+    :session_type,
     token_type: "Bearer",
     deduped: false
   ]
@@ -25,7 +26,8 @@ defmodule AnonSession.SessionResult do
           expires_at: integer() | nil,
           alg: String.t() | nil,
           deduped: boolean(),
-          set_cookie: String.t() | nil
+          set_cookie: String.t() | nil,
+          session_type: String.t() | nil
         }
 
   @doc """
@@ -42,7 +44,12 @@ defmodule AnonSession.SessionResult do
       expires_at: Map.get(data, "expires_at"),
       alg: Map.get(data, "alg"),
       deduped: Map.get(data, "deduped") == true,
-      set_cookie: set_cookie
+      set_cookie: set_cookie,
+      session_type: parse_session_type(Map.get(data, "session_type"))
     }
   end
+
+  defp parse_session_type("human"), do: "human"
+  defp parse_session_type("agent"), do: "agent"
+  defp parse_session_type(_), do: nil
 end

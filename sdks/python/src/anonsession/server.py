@@ -49,6 +49,7 @@ from .types import (
     RedirectClaimStarted,
     ResolveProviderResponse,
     SessionTransport,
+    SessionType,
 )
 from .webhook import (
     AsyncEventHandler,
@@ -565,6 +566,7 @@ class AnonSessionServer:
         self,
         *,
         transport: SessionTransport = "bearer",
+        session_type: SessionType | None = None,
         context: JsonObject | None = None,
         dedupe_key: str | None = None,
     ) -> MintedSession:
@@ -574,6 +576,8 @@ class AnonSessionServer:
 
         Args:
             transport: Refresh token transport mode (default: ``"bearer"``).
+            session_type: Optional session type (``"human"`` or ``"agent"``) recorded on the
+                minted principal.
             context: Trusted server-controlled context stamped into the JWT ``ctx`` claim (max 512
                 bytes serialized).
             dedupe_key: Deterministic deduplication key returning the same active principal across
@@ -586,6 +590,8 @@ class AnonSessionServer:
             AnonSessionError: When the API rejects the secret key or context payload.
         """
         body: JsonObject = {"transport": transport}
+        if session_type is not None:
+            body["session_type"] = session_type
         if context is not None:
             body["context_json"] = json.dumps(context)
         if dedupe_key is not None:
@@ -1215,6 +1221,7 @@ class AsyncAnonSessionServer:
         self,
         *,
         transport: SessionTransport = "bearer",
+        session_type: SessionType | None = None,
         context: JsonObject | None = None,
         dedupe_key: str | None = None,
     ) -> MintedSession:
@@ -1224,6 +1231,8 @@ class AsyncAnonSessionServer:
 
         Args:
             transport: Refresh token transport mode (default: ``"bearer"``).
+            session_type: Optional session type (``"human"`` or ``"agent"``) recorded on the
+                minted principal.
             context: Trusted server-controlled context stamped into the JWT ``ctx`` claim (max 512
                 bytes serialized).
             dedupe_key: Deterministic deduplication key returning the same active principal across
@@ -1236,6 +1245,8 @@ class AsyncAnonSessionServer:
             AnonSessionError: When the API rejects the secret key or context payload.
         """
         body: JsonObject = {"transport": transport}
+        if session_type is not None:
+            body["session_type"] = session_type
         if context is not None:
             body["context_json"] = json.dumps(context)
         if dedupe_key is not None:

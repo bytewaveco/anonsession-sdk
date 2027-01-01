@@ -222,12 +222,21 @@ module AnonSession
     # and IP rate limits).
     #
     # @param transport [String] Refresh token transport (`"bearer"` default or `"cookie"`).
+    # @param session_type [String, nil] Optional session type (`"human"` or `"agent"`) recorded on the principal.
     # @param context [Hash, nil] Trusted server-controlled JSON context stamped into JWT `ctx` (max 512 bytes).
     # @param dedupe_key [String, nil] Deterministic deduplication key returning the same active principal.
     # @return [MintedSession] Minted session paired with any `Set-Cookie` header to forward to the browser.
     # @raise [AnonSession::Error] When the API rejects the secret key or context payload.
-    def mint_session(transport: "bearer", context: nil, dedupe_key: nil)
+    def mint_session(transport: "bearer", session_type: nil, context: nil, dedupe_key: nil)
       body = { "transport" => transport.to_s }
+      unless session_type.nil?
+        st = session_type.to_s
+        unless SESSION_TYPES.include?(st)
+          raise ArgumentError, "Unsupported session_type: #{session_type.inspect} (expected 'human' or 'agent')"
+        end
+
+        body["session_type"] = st
+      end
       body["context_json"] = JSON.generate(context) unless context.nil?
       body["dedupe_key"] = dedupe_key unless dedupe_key.nil? || dedupe_key.empty?
 

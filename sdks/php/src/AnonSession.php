@@ -42,6 +42,18 @@ final class AnonSession
     public const TRANSPORT_COOKIE = 'cookie';
 
     /**
+     * Self-reported or inferred session type label for human sessions.
+     * Display metadata only; not an authorization check.
+     */
+    public const SESSION_TYPE_HUMAN = 'human';
+
+    /**
+     * Self-reported or inferred session type label for autonomous agent sessions.
+     * Display metadata only; not an authorization check.
+     */
+    public const SESSION_TYPE_AGENT = 'agent';
+
+    /**
      * Claim mode for same-browser OAuth redirect flows.
      */
     public const CLAIM_MODE_REDIRECT = 'redirect';

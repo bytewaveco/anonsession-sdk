@@ -348,3 +348,127 @@ async def test_server_does_not_leak_visitor_cookies_across_requests() -> None:
 
     assert seen_cookies == [("/v1/sessions", None), ("/v1/claims/complete", None)]
     assert "as_refresh" not in shared_http.cookies
+
+
+def test_sync_server_session_type_mint_principal_and_export() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_st_srv",
+                    "access_token": "jwt_st_srv",
+                    "refresh_token": "asr_st_srv",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": body.get("session_type"),
+                },
+            )
+        if path == "/v1/principals/prn_st_srv":
+            return httpx.Response(
+                200,
+                json={
+                    "id": "prn_st_srv",
+                    "project_id": "prj_1",
+                    "status": "active",
+                    "merged_into_id": None,
+                    "context_json": "{}",
+                    "created_at": 1000,
+                    "last_seen_at": 1000,
+                    "expires_at": 2000,
+                    "claimed_at": None,
+                    "session_type": "human",
+                },
+            )
+        if path == "/v1/principals/export":
+            return httpx.Response(
+                200,
+                json={
+                    "project_id": "prj_1",
+                    "exported_at": 1000,
+                    "principals": [
+                        {
+                            "id": "prn_st_srv",
+                            "state": "anonymous",
+                            "merged_into_id": None,
+                            "created_at": 1000,
+                            "expires_at": 2000,
+                            "claimed_at": None,
+                            "session_type": "agent",
+                            "identities": [],
+                            "context": {},
+                        }
+                    ],
+                    "next_cursor": None,
+                    "has_more": False,
+                },
+            )
+        return httpx.Response(404)
+
+    anon = create_anon_session(
+        base_url="https://anon.mock",
+        project_id="prj_1",
+        secret_key="sk_test",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+
+    minted = anon.mint_session(session_type="agent")
+    assert minted.session.session_type == "agent"
+    assert seen_bodies[0]["session_type"] == "agent"
+
+    minted_unset = anon.mint_session()
+    assert minted_unset.session.session_type is None
+    assert "session_type" not in seen_bodies[1]
+
+    principal = anon.get_principal("prn_st_srv")
+    assert principal.session_type == "human"
+
+    exported = anon.export_principals()
+    assert exported.principals[0].session_type == "agent"
+
+
+async def test_async_server_session_type_mint_and_unknown_future_label() -> None:
+    seen_bodies: list[dict[str, Any]] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/sessions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            return httpx.Response(
+                201,
+                json={
+                    "principal_id": "prn_async_srv",
+                    "access_token": "jwt_async_srv",
+                    "refresh_token": "asr_async_srv",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                    "expires_at": int(time.time()) + 600,
+                    "alg": "ES256",
+                    "deduped": False,
+                    "session_type": body.get("session_type", "future_label"),
+                },
+            )
+        return httpx.Response(404)
+
+    anon = create_async_anon_session(
+        base_url="https://anon.mock",
+        project_id="prj_1",
+        secret_key="sk_test",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+    minted = await anon.mint_session(session_type="human")
+    assert minted.session.session_type == "human"
+    assert seen_bodies[0]["session_type"] == "human"
+
+    minted_future = await anon.mint_session()
+    assert minted_future.session.session_type is None
+    assert "session_type" not in seen_bodies[1]

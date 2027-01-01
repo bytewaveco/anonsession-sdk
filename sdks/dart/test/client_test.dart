@@ -1195,6 +1195,99 @@ void main() {
       expect(client.principalId, 'prn_fresh');
       expect(storage.getItem('anonsession.refresh_token'), 'asr_fresh');
     });
+
+    test('sends sessionType on mint, auto-PoW retry, and mintEndpoint',
+        () async {
+      final sessionBodies = <Map<String, Object?>>[];
+      final proxyBodies = <Map<String, Object?>>[];
+      var requirePow = true;
+
+      final mock = MockClient((request) async {
+        if (request.url.path == '/v1/challenges/pow') {
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              'challenge': 'dart_st_pow',
+              'difficulty': 4,
+              'algorithm': 'sha256-leading-zero-bits',
+              'expires_at': 2000,
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/v1/sessions') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          sessionBodies.add(body);
+          if (body['session_type'] == 'agent' &&
+              body['pow_nonce'] == null &&
+              requirePow) {
+            requirePow = false;
+            return http.Response(
+              jsonEncode(<String, Object?>{
+                'code': 'pow_required',
+                'message': 'PoW required',
+              }),
+              403,
+            );
+          }
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              ...sessionJson(
+                principalId: 'prn_st_dart',
+                accessToken: 'jwt_st_dart',
+                refreshToken: 'asr_st_dart',
+                expiresAt: 3000,
+              ),
+              'session_type': body['session_type'],
+            }),
+            200,
+          );
+        }
+        if (request.url.path == '/api/proxy-st') {
+          final body = jsonDecode(request.body) as Map<String, Object?>;
+          proxyBodies.add(body);
+          return http.Response(
+            jsonEncode(<String, Object?>{
+              ...sessionJson(
+                principalId: 'prn_proxy_dart',
+                accessToken: 'jwt_proxy_dart',
+                refreshToken: 'asr_proxy_dart',
+                expiresAt: 3000,
+              ),
+              'session_type': 'human',
+            }),
+            200,
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final agentClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        sessionType: SessionType.agent,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      await agentClient.ensureSession();
+
+      final proxyClient = AnonSessionClient(
+        baseUrl: baseUrl,
+        publishableKey: 'pk_test',
+        mintEndpoint: 'https://app.example.test/api/proxy-st',
+        sessionType: SessionType.human,
+        httpClient: mock,
+        now: () => DateTime.fromMillisecondsSinceEpoch(1000 * 1000),
+      );
+      await proxyClient.ensureSession();
+
+      expect(sessionBodies, hasLength(2));
+      expect(sessionBodies[0]['session_type'], 'agent');
+      expect(sessionBodies[1]['session_type'], 'agent');
+      expect(sessionBodies[1]['pow_nonce'], isNotNull);
+      expect(proxyBodies, <Map<String, Object?>>[
+        <String, Object?>{'transport': 'bearer', 'session_type': 'human'},
+      ]);
+    });
   });
 }
 

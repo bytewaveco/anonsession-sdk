@@ -54,6 +54,42 @@ impl SessionTransport {
     }
 }
 
+/// Self-reported or inferred session type label (`"human"` or `"agent"`).
+///
+/// Treat this as a display/analytics label rather than an authorization signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionType {
+    /// Human visitor session.
+    Human,
+    /// Autonomous AI agent session.
+    Agent,
+}
+
+impl SessionType {
+    /// Returns the lowercase wire string (`"human"` or `"agent"`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+fn deserialize_optional_session_type<'de, D>(
+    deserializer: D,
+) -> Result<Option<SessionType>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match raw.as_ref().and_then(serde_json::Value::as_str) {
+        Some("human") => Some(SessionType::Human),
+        Some("agent") => Some(SessionType::Agent),
+        _ => None,
+    })
+}
+
 /// Per-project abuse-protection policy enforced on public (`pk_...`) `POST /v1/sessions` requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -158,6 +194,9 @@ pub struct MintSessionResponse {
     /// `true` when an existing active principal was returned via `dedupe_key`.
     #[serde(default)]
     pub deduped: bool,
+    /// Recorded session type (`"human"` or `"agent"`), or `None` when unknown.
+    #[serde(default, deserialize_with = "deserialize_optional_session_type")]
+    pub session_type: Option<SessionType>,
 }
 
 /// Response payload returned by `POST /v1/sessions/refresh`.
@@ -313,6 +352,9 @@ pub struct PrincipalInfo {
     /// Claim Unix timestamp in seconds, or `None` if unclaimed.
     #[serde(default)]
     pub claimed_at: Option<i64>,
+    /// Recorded session type (`"human"` or `"agent"`), or `None` when unknown.
+    #[serde(default, deserialize_with = "deserialize_optional_session_type")]
+    pub session_type: Option<SessionType>,
 }
 
 /// Filter for [`crate::server::AnonSessionServer::export_principals`].
@@ -385,6 +427,9 @@ pub struct ExportedPrincipal {
     /// Server-controlled JSON context attached to the principal.
     #[serde(default)]
     pub context: JsonObject,
+    /// Recorded session type (`"human"` or `"agent"`), or `None` when unknown.
+    #[serde(default, deserialize_with = "deserialize_optional_session_type")]
+    pub session_type: Option<SessionType>,
 }
 
 /// One page returned by `GET /v1/principals/export`.

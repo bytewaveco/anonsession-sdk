@@ -438,4 +438,76 @@ public sealed class ServerTests
             HttpMessageHandler = isolatedSocketsHandler,
         });
     }
+
+    [Fact]
+    public async Task MintSessionAndGetPrincipalPreserveSessionType()
+    {
+        var bodies = new List<string>();
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            if (path == "/v1/sessions")
+            {
+                var body = await req.Content!.ReadAsStringAsync(ct);
+                bodies.Add(body);
+                using var doc = JsonDocument.Parse(body);
+                var st = doc.RootElement.TryGetProperty("session_type", out var stProp) ? stProp.GetString() : null;
+                return TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_st_srv",
+                    AccessToken = "jwt_st_srv",
+                    RefreshToken = "asr_st_srv",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = 1_800_000_000,
+                    Alg = SigningAlgorithm.ES256,
+                    SessionType = st,
+                });
+            }
+
+            if (path == "/v1/principals/prn_st_srv")
+            {
+                return TestCrypto.JsonResponse(new PrincipalInfo
+                {
+                    Id = "prn_st_srv",
+                    ProjectId = ProjectId,
+                    Status = PrincipalStatus.Active,
+                    ContextJson = "{}",
+                    SessionType = SessionType.Agent,
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var server = new AnonSessionServer(new AnonSessionServerOptions
+        {
+            BaseUrl = BaseUrl,
+            ProjectId = ProjectId,
+            SecretKey = SecretKey,
+            HttpMessageHandler = handler,
+        });
+
+        var minted = await server.MintSessionAsync(new ServerMintSessionOptions
+        {
+            SessionType = SessionType.Human,
+        });
+        Assert.Equal(SessionType.Human, minted.Session.SessionType);
+
+        var mintedUnset = await server.MintSessionAsync();
+        Assert.Null(mintedUnset.Session.SessionType);
+
+        var info = await server.GetPrincipalAsync("prn_st_srv");
+        Assert.Equal(SessionType.Agent, info.SessionType);
+
+        using (var firstDoc = JsonDocument.Parse(bodies[0]))
+        {
+            Assert.Equal("human", firstDoc.RootElement.GetProperty("session_type").GetString());
+        }
+
+        using (var secondDoc = JsonDocument.Parse(bodies[1]))
+        {
+            Assert.False(secondDoc.RootElement.TryGetProperty("session_type", out _));
+        }
+    }
 }

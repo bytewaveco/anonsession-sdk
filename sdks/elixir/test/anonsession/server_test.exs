@@ -423,4 +423,64 @@ defmodule AnonSession.ServerTest do
     assert {:error, %Error{status: 500, code: "missing_webhook_secret"}} =
              Server.verify_webhook(server_no_wh, headers, body, now_sec: now)
   end
+
+  test "mint_session/2 and get_principal/2 preserve session_type" do
+    {:ok, seen} = Agent.start_link(fn -> [] end)
+
+    http_client = fn %{url: url, body: raw_body} ->
+      path = URI.parse(url).path
+
+      case path do
+        "/v1/sessions" ->
+          body = Jason.decode!(raw_body)
+          Agent.update(seen, fn list -> list ++ [body] end)
+
+          resp =
+            Jason.encode!(%{
+              "principal_id" => "prn_st_srv",
+              "access_token" => "jwt_st_srv",
+              "refresh_token" => "asr_st_srv",
+              "expires_at" => 1_900_000_000,
+              "session_type" => body["session_type"]
+            })
+
+          {:ok, %{status: 200, headers: [], body: resp}}
+
+        "/v1/principals/prn_st_srv" ->
+          resp =
+            Jason.encode!(%{
+              "id" => "prn_st_srv",
+              "project_id" => @project_id,
+              "status" => "active",
+              "context_json" => "{}",
+              "created_at" => 1000,
+              "last_seen_at" => 1000,
+              "expires_at" => 2000,
+              "session_type" => "agent"
+            })
+
+          {:ok, %{status: 200, headers: [], body: resp}}
+      end
+    end
+
+    server_opts = [
+      base_url: @base_url,
+      project_id: @project_id,
+      secret_key: "sk_test",
+      http_client: http_client
+    ]
+
+    {:ok, server} =
+      start_supervised(%{id: :st_server, start: {Server, :start_link, [server_opts]}})
+
+    assert {:ok, %SessionResult{session_type: "human"}} =
+             Server.mint_session(server, session_type: :human)
+
+    assert {:ok, %SessionResult{session_type: nil}} = Server.mint_session(server)
+    assert {:ok, %Principal{session_type: "agent"}} = Server.get_principal(server, "prn_st_srv")
+
+    [first, second] = Agent.get(seen, & &1)
+    assert first["session_type"] == "human"
+    refute Map.has_key?(second, "session_type")
+  end
 end
