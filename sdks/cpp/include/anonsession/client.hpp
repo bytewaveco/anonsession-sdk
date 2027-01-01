@@ -84,6 +84,9 @@ struct ClientOptions {
   std::optional<std::string> mint_endpoint;
   /// @brief Optional custom HTTP transport (defaults to stateless `CurlHttpTransport`).
   std::shared_ptr<HttpTransport> http_transport;
+  /// @brief Optional self-reported session type label (`"human"` or `"agent"`) sent on `POST /v1/sessions`.
+  /// Display metadata only; not an authorization check.
+  std::optional<SessionType> session_type;
 };
 
 /// @brief Active PKCE cross-context handoff returned by `AnonSessionClient::start_handoff`.
@@ -254,6 +257,7 @@ class AnonSessionClient {
   std::function<std::optional<std::string>()> get_turnstile_token_;
   bool auto_pow_;
   std::optional<std::string> mint_endpoint_;
+  std::optional<SessionType> session_type_;
 
   mutable std::mutex mutex_;
   std::optional<std::string> principal_id_;

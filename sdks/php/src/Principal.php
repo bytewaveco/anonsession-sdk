@@ -22,6 +22,7 @@ final readonly class Principal
      * @param int $lastSeenAt Last-seen Unix timestamp in seconds.
      * @param int $expiresAt Expiry Unix timestamp in seconds for unclaimed anonymous principals.
      * @param ?int $claimedAt Claim Unix timestamp in seconds, or null if unclaimed.
+     * @param ?string $sessionType Optional self-reported or inferred session type label ('human' or 'agent'), or null. Display metadata only; not an authorization check.
      */
     public function __construct(
         public string $id,
@@ -34,6 +35,7 @@ final readonly class Principal
         public int $lastSeenAt,
         public int $expiresAt,
         public ?int $claimedAt,
+        public ?string $sessionType = null,
     ) {
     }
 
@@ -67,6 +69,13 @@ final readonly class Principal
         $mergedIntoId = is_string($data['merged_into_id'] ?? null) ? $data['merged_into_id'] : null;
         $contextJson = is_string($data['context_json'] ?? null) ? $data['context_json'] : '{}';
         $claimedAt = is_int($data['claimed_at'] ?? null) ? $data['claimed_at'] : null;
+        $rawSessionType = $data['session_type'] ?? null;
+        $sessionType = (
+            $rawSessionType === AnonSession::SESSION_TYPE_HUMAN
+            || $rawSessionType === AnonSession::SESSION_TYPE_AGENT
+        )
+            ? $rawSessionType
+            : null;
 
         return new self(
             id: $id,
@@ -79,6 +88,7 @@ final readonly class Principal
             lastSeenAt: $lastSeenAt,
             expiresAt: $expiresAt,
             claimedAt: $claimedAt,
+            sessionType: $sessionType,
         );
     }
 }

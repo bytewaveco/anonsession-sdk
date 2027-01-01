@@ -50,6 +50,7 @@ public final class AnonSessionClient {
 
     private final AnonHttpClient http;
     private final SessionTransport transport;
+    private final SessionType sessionType;
     private final TokenStorage storage;
     private final String storageKey;
     private final long refreshLeewaySeconds;
@@ -74,6 +75,7 @@ public final class AnonSessionClient {
 
     private AnonSessionClient(Builder builder) {
         this.transport = builder.transport;
+        this.sessionType = builder.sessionType;
         this.http = new AnonHttpClient(
                 builder.baseUrl,
                 builder.publishableKey,
@@ -106,6 +108,7 @@ public final class AnonSessionClient {
         private final String publishableKey;
         private String baseUrl = AnonHttpClient.DEFAULT_BASE_URL;
         private SessionTransport transport = SessionTransport.BEARER;
+        private SessionType sessionType;
         private TokenStorage storage;
         private String storageKey = DEFAULT_STORAGE_KEY;
         private long refreshLeewaySeconds = DEFAULT_REFRESH_LEEWAY_SECONDS;
@@ -139,6 +142,18 @@ public final class AnonSessionClient {
          */
         public Builder transport(SessionTransport transport) {
             this.transport = Objects.requireNonNull(transport, "transport");
+            return this;
+        }
+
+        /**
+         * Sets an optional session type ({@link SessionType#HUMAN} or {@link SessionType#AGENT})
+         * sent on {@code POST /v1/sessions}.
+         *
+         * @param sessionType session type label, or {@code null} to omit.
+         * @return this builder.
+         */
+        public Builder sessionType(SessionType sessionType) {
+            this.sessionType = sessionType;
             return this;
         }
 
@@ -421,6 +436,9 @@ public final class AnonSessionClient {
         String turnstileToken = turnstileTokenSupplier != null ? turnstileTokenSupplier.get() : null;
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("transport", transport.getValue());
+        if (sessionType != null) {
+            body.put("session_type", sessionType.getValue());
+        }
         if (turnstileToken != null && !turnstileToken.isEmpty()) {
             body.put("turnstile_token", turnstileToken);
         }
@@ -447,6 +465,9 @@ public final class AnonSessionClient {
             String nonce = ProofOfWork.solveChallenge(pow.challenge(), pow.difficulty());
             Map<String, Object> retryBody = new LinkedHashMap<>();
             retryBody.put("transport", transport.getValue());
+            if (sessionType != null) {
+                retryBody.put("session_type", sessionType.getValue());
+            }
             retryBody.put("pow_challenge", pow.challenge());
             retryBody.put("pow_nonce", nonce);
             AnonHttpClient.Response<MintSessionResponse> retryRes =
@@ -461,7 +482,12 @@ public final class AnonSessionClient {
     private MintedResult mintViaEndpoint() {
         byte[] payload;
         try {
-            payload = JsonSupport.MAPPER.writeValueAsBytes(Map.of("transport", transport.getValue()));
+            Map<String, Object> epBody = new LinkedHashMap<>();
+            epBody.put("transport", transport.getValue());
+            if (sessionType != null) {
+                epBody.put("session_type", sessionType.getValue());
+            }
+            payload = JsonSupport.MAPPER.writeValueAsBytes(epBody);
         } catch (IOException e) {
             throw new AnonSessionException(400, "invalid_request", "Failed to serialize mintEndpoint body", e);
         }

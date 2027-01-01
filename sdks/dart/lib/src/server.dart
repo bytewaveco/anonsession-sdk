@@ -375,11 +375,13 @@ final class AnonSessionServer {
     SessionTransport transport = SessionTransport.bearer,
     JsonObject? context,
     String? dedupeKey,
+    SessionType? sessionType,
   }) async {
     final body = <String, Object?>{
       'transport': transport.wireValue,
       if (context != null) 'context_json': jsonEncode(context),
       if (dedupeKey != null && dedupeKey.isNotEmpty) 'dedupe_key': dedupeKey,
+      if (sessionType != null) 'session_type': sessionType.wireValue,
     };
 
     final res = await _http.requestJson('POST', '/v1/sessions', body: body);

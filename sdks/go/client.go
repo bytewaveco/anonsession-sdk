@@ -66,6 +66,8 @@ type ClientOptions struct {
 	PublishableKey string
 	// Transport selects refresh-token transport (default: TransportBearer).
 	Transport SessionTransport
+	// SessionType is an optional session type ("human" or "agent") sent on POST /v1/sessions.
+	SessionType SessionType
 	// Storage persists opaque refresh tokens in bearer mode (defaults to NewMemoryStorage()).
 	Storage TokenStorage
 	// StorageKey is the storage key name for the opaque refresh token (default: "anonsession.refresh_token").
@@ -134,6 +136,7 @@ type inflightSession struct {
 type AnonSessionClient struct {
 	http              *AnonHttpClient
 	transport         SessionTransport
+	sessionType       SessionType
 	storage           TokenStorage
 	storageKey        string
 	refreshLeewaySec  int64
@@ -175,6 +178,7 @@ func NewClient(opts ClientOptions) *AnonSessionClient {
 	return &AnonSessionClient{
 		http:               NewHttpClient(opts.BaseURL, opts.PublishableKey, opts.HTTPClient, transport == TransportCookie),
 		transport:          transport,
+		sessionType:        opts.SessionType,
 		storage:            storage,
 		storageKey:         storageKey,
 		refreshLeewaySec:   leeway,
@@ -338,7 +342,11 @@ func (c *AnonSessionClient) commitIfCurrent(
 
 func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionResponse, string, bool, error) {
 	if c.mintEndpoint != "" {
-		payload, _ := json.Marshal(map[string]any{"transport": c.transport})
+		epBody := map[string]any{"transport": c.transport}
+		if c.sessionType != "" {
+			epBody["session_type"] = c.sessionType
+		}
+		payload, _ := json.Marshal(epBody)
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.mintEndpoint, bytes.NewReader(payload))
 		if err != nil {
 			return nil, "", false, NewError(400, "invalid_request", fmt.Sprintf("Invalid mintEndpoint: %v", err))
@@ -375,6 +383,9 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 	}
 
 	body := map[string]any{"transport": c.transport}
+	if c.sessionType != "" {
+		body["session_type"] = c.sessionType
+	}
 	if turnstileToken != "" {
 		body["turnstile_token"] = turnstileToken
 	}
@@ -405,6 +416,9 @@ func (c *AnonSessionClient) mintFreshSession(ctx context.Context) (*MintSessionR
 			"transport":     c.transport,
 			"pow_challenge": pow.Challenge,
 			"pow_nonce":     nonce,
+		}
+		if c.sessionType != "" {
+			retryBody["session_type"] = c.sessionType
 		}
 		var retryOut MintSessionResponse
 		retryHeaders, err := c.http.Request(ctx, http.MethodPost, "/v1/sessions", retryBody, &retryOut, nil)

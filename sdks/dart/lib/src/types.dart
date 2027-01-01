@@ -79,6 +79,32 @@ enum SessionTransport {
   }
 }
 
+/// Self-reported or inferred session type label (`'human'` or `'agent'`).
+///
+/// Display metadata only; do not use for authorization decisions.
+enum SessionType {
+  /// Interactive human session (`'human'`).
+  human('human'),
+
+  /// Autonomous AI agent or script session (`'agent'`).
+  agent('agent');
+
+  /// Canonical wire value sent to and returned by the AnonSession API.
+  final String wireValue;
+
+  const SessionType(this.wireValue);
+
+  /// Parses [value] into a [SessionType], returning `null` if unknown.
+  static SessionType? tryParse(String? value) {
+    for (final type in values) {
+      if (type.wireValue == value) {
+        return type;
+      }
+    }
+    return null;
+  }
+}
+
 /// Per-project abuse-protection policy enforced on public `POST /v1/sessions`
 /// requests.
 enum AbuseMode {
@@ -499,6 +525,10 @@ final class MintSessionResponse {
   /// `true` when an existing active principal was returned via `dedupe_key`.
   final bool deduped;
 
+  /// Self-reported or inferred session type label (`'human'` or `'agent'`), or
+  /// `null` when unset. Display metadata only; not an authorization check.
+  final SessionType? sessionType;
+
   /// Creates an immutable [MintSessionResponse].
   const MintSessionResponse({
     required this.principalId,
@@ -509,6 +539,7 @@ final class MintSessionResponse {
     required this.expiresAt,
     required this.alg,
     required this.deduped,
+    this.sessionType,
   });
 
   /// Deserializes a [MintSessionResponse] from a decoded JSON object.
@@ -523,6 +554,7 @@ final class MintSessionResponse {
       expiresAt: _requireInt(json, 'expires_at'),
       alg: SigningAlg.tryParse(algStr) ?? SigningAlg.es256,
       deduped: json['deduped'] == true,
+      sessionType: SessionType.tryParse(_optionalString(json, 'session_type')),
     );
   }
 
@@ -536,6 +568,7 @@ final class MintSessionResponse {
         'expires_at': expiresAt,
         'alg': alg.wireValue,
         'deduped': deduped,
+        'session_type': sessionType?.wireValue,
       };
 }
 
@@ -810,6 +843,10 @@ final class PrincipalInfo {
   /// Claim Unix timestamp in seconds, or `null` if unclaimed.
   final int? claimedAt;
 
+  /// Self-reported or inferred session type label (`'human'` or `'agent'`), or
+  /// `null` when unset. Display metadata only; not an authorization check.
+  final SessionType? sessionType;
+
   /// Creates an immutable [PrincipalInfo].
   const PrincipalInfo({
     required this.id,
@@ -821,6 +858,7 @@ final class PrincipalInfo {
     required this.lastSeenAt,
     required this.expiresAt,
     required this.claimedAt,
+    this.sessionType,
   });
 
   /// Deserializes a [PrincipalInfo] from a decoded JSON object.
@@ -840,6 +878,7 @@ final class PrincipalInfo {
       lastSeenAt: _requireInt(json, 'last_seen_at'),
       expiresAt: _requireInt(json, 'expires_at'),
       claimedAt: _optionalInt(json, 'claimed_at'),
+      sessionType: SessionType.tryParse(_optionalString(json, 'session_type')),
     );
   }
 }

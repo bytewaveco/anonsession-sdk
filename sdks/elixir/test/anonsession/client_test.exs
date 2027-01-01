@@ -920,4 +920,105 @@ defmodule AnonSession.ClientTest do
     assert Client.principal_id(client) == "prn_new"
     assert Agent.get(storage_state, & &1.token) == "asr_new"
   end
+
+  test "sends session_type on mint, auto-PoW retry, and mint_endpoint" do
+    {:ok, seen} = Agent.start_link(fn -> %{sessions: [], proxy: [], pow_required: true} end)
+
+    http_client = fn %{url: url, body: raw_body} ->
+      path = URI.parse(url).path
+      body = if is_binary(raw_body) and raw_body != "", do: Jason.decode!(raw_body), else: %{}
+      now = System.system_time(:second)
+
+      case path do
+        "/v1/challenges/pow" ->
+          resp =
+            Jason.encode!(%{
+              "challenge" => "ex_st_pow",
+              "difficulty" => 4,
+              "algorithm" => "sha256-leading-zero-bits",
+              "expires_at" => now + 120
+            })
+
+          {:ok, %{status: 200, headers: [], body: resp}}
+
+        "/v1/sessions" ->
+          need_pow =
+            Agent.get_and_update(seen, fn st ->
+              flag =
+                st.pow_required and body["session_type"] == "agent" and
+                  not Map.has_key?(body, "pow_nonce")
+
+              next_st = %{
+                st
+                | sessions: st.sessions ++ [body],
+                  pow_required: if(flag, do: false, else: st.pow_required)
+              }
+
+              {flag, next_st}
+            end)
+
+          if need_pow do
+            err = Jason.encode!(%{"error" => %{"code" => "pow_required", "message" => "PoW"}})
+            {:ok, %{status: 403, headers: [], body: err}}
+          else
+            resp =
+              Jason.encode!(%{
+                "principal_id" => "prn_st_ex",
+                "access_token" => "jwt_st_ex",
+                "refresh_token" => "asr_st_ex",
+                "expires_at" => now + 600,
+                "session_type" => body["session_type"]
+              })
+
+            {:ok, %{status: 200, headers: [], body: resp}}
+          end
+
+        "/api/proxy-st" ->
+          Agent.update(seen, fn st -> %{st | proxy: st.proxy ++ [body]} end)
+
+          resp =
+            Jason.encode!(%{
+              "principal_id" => "prn_proxy_ex",
+              "access_token" => "jwt_proxy_ex",
+              "refresh_token" => "asr_proxy_ex",
+              "expires_at" => now + 600,
+              "session_type" => "human"
+            })
+
+          {:ok, %{status: 200, headers: [], body: resp}}
+      end
+    end
+
+    agent_opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      session_type: :agent,
+      http_client: http_client
+    ]
+
+    {:ok, agent_client} =
+      start_supervised(%{id: :st_agent_client, start: {Client, :start_link, [agent_opts]}})
+
+    assert {:ok, %SessionResult{session_type: "agent"}} = Client.ensure_session(agent_client)
+
+    proxy_opts = [
+      base_url: @base_url,
+      publishable_key: "pk_test",
+      mint_endpoint: "https://app.example.test/api/proxy-st",
+      session_type: "human",
+      http_client: http_client
+    ]
+
+    {:ok, proxy_client} =
+      start_supervised(%{id: :st_proxy_client, start: {Client, :start_link, [proxy_opts]}})
+
+    assert {:ok, %SessionResult{session_type: "human"}} = Client.ensure_session(proxy_client)
+
+    %{sessions: session_bodies, proxy: proxy_bodies} = Agent.get(seen, & &1)
+    assert length(session_bodies) == 2
+    assert Enum.at(session_bodies, 0)["session_type"] == "agent"
+    assert Enum.at(session_bodies, 1)["session_type"] == "agent"
+    assert is_binary(Enum.at(session_bodies, 1)["pow_nonce"])
+    assert proxy_bodies == [%{"transport" => "bearer", "session_type" => "human"}]
+  end
 end

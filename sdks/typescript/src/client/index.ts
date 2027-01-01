@@ -17,6 +17,7 @@ import type {
   RedirectClaimStarted,
   RefreshSessionResponse,
   SessionTransport,
+  SessionType,
 } from '../types.js'
 
 /**
@@ -86,6 +87,12 @@ export interface AnonSessionClientOptions {
    * - `'cookie'` uses an `HttpOnly` `as_refresh` cookie; pair with a same-site proxy or custom API subdomain (e.g., `auth.yourapp.com`).
    */
   transport?: SessionTransport
+  /**
+   * Optional session type (`'human'` or `'agent'`) sent on `POST /v1/sessions`.
+   *
+   * When omitted, the API infers `'human'` from cookie/Turnstile/redirect and `'agent'` from PoW/handoff.
+   */
+  sessionType?: SessionType
   /**
    * Persistence backend used when `transport === 'bearer'` (e.g., `chrome.storage.local` wrapper or `localStorage`).
    */
@@ -239,6 +246,7 @@ export class AnonSessionClient {
   private readonly http: AnonHttpClient
   private readonly fetchImpl: typeof fetch
   private readonly transport: SessionTransport
+  private readonly sessionType?: SessionType
   private readonly storage: TokenStorage
   private readonly storageKey: string
   private readonly refreshLeewaySec: number
@@ -266,6 +274,7 @@ export class AnonSessionClient {
       fetchImpl: this.fetchImpl,
     })
     this.transport = opts.transport ?? 'bearer'
+    this.sessionType = opts.sessionType
     this.storage = opts.storage ?? resolveFallbackStorage()
     this.storageKey = opts.storageKey ?? 'anonsession.refresh_token'
     this.refreshLeewaySec = opts.refreshLeewaySec ?? 45
@@ -359,7 +368,10 @@ export class AnonSessionClient {
       const res = await this.fetchImpl(this.mintEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ transport: this.transport }),
+        body: JSON.stringify({
+          transport: this.transport,
+          ...(this.sessionType !== undefined ? { session_type: this.sessionType } : {}),
+        }),
         credentials: this.transport === 'cookie' ? 'include' : undefined,
       })
 
@@ -377,9 +389,11 @@ export class AnonSessionClient {
     }
 
     const turnstileToken = this.getTurnstileToken ? await this.getTurnstileToken() : null
-    const baseBody: JsonObject = turnstileToken
-      ? { transport: this.transport, turnstile_token: turnstileToken }
-      : { transport: this.transport }
+    const baseBody: JsonObject = {
+      transport: this.transport,
+      ...(this.sessionType !== undefined ? { session_type: this.sessionType } : {}),
+      ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+    }
 
     try {
       const { data } = await this.http.request<MintSessionResponse>('POST', '/v1/sessions', {
@@ -403,6 +417,7 @@ export class AnonSessionClient {
         const { data } = await this.http.request<MintSessionResponse>('POST', '/v1/sessions', {
           body: {
             transport: this.transport,
+            ...(this.sessionType !== undefined ? { session_type: this.sessionType } : {}),
             pow_challenge: pow.challenge,
             pow_nonce: nonce,
           },

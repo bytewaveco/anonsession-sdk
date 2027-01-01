@@ -20,6 +20,16 @@ public enum SessionTransport: String, Sendable, Equatable, Hashable, Codable {
     case bearer = "bearer"
 }
 
+/// Self-reported or inferred session type label (`"human"` or `"agent"`).
+///
+/// This value is display metadata only and must not be used for authorization decisions.
+public enum SessionType: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    /// Interactive human session (`"human"`).
+    case human = "human"
+    /// Autonomous AI agent or script session (`"agent"`).
+    case agent = "agent"
+}
+
 /// Per-project abuse-protection policy enforced on public (`pk_...`) `POST /v1/sessions` requests.
 public enum AbuseMode: String, Sendable, Equatable, Hashable, Codable {
     /// No challenge required.
@@ -217,6 +227,9 @@ public struct MintSessionResponse: Sendable, Equatable, Codable {
     public let alg: SigningAlg
     /// `true` when an existing active principal was returned via `dedupe_key`.
     public let deduped: Bool
+    /// Self-reported or inferred session type label (`"human"` or `"agent"`), or `nil` when unset.
+    /// Display metadata only; not an authorization check.
+    public let sessionType: SessionType?
 
     /// Creates a `MintSessionResponse`.
     public init(
@@ -227,7 +240,8 @@ public struct MintSessionResponse: Sendable, Equatable, Codable {
         expiresIn: Int64,
         expiresAt: Int64,
         alg: SigningAlg,
-        deduped: Bool = false
+        deduped: Bool = false,
+        sessionType: SessionType? = nil
     ) {
         self.principalId = principalId
         self.accessToken = accessToken
@@ -237,6 +251,7 @@ public struct MintSessionResponse: Sendable, Equatable, Codable {
         self.expiresAt = expiresAt
         self.alg = alg
         self.deduped = deduped
+        self.sessionType = sessionType
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -248,6 +263,22 @@ public struct MintSessionResponse: Sendable, Equatable, Codable {
         case expiresAt = "expires_at"
         case alg
         case deduped
+        case sessionType = "session_type"
+    }
+
+    /// Decodes `MintSessionResponse`, mapping unrecognized future `session_type` labels to `nil`.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.principalId = try container.decode(String.self, forKey: .principalId)
+        self.accessToken = try container.decode(String.self, forKey: .accessToken)
+        self.refreshToken = try container.decodeIfPresent(String.self, forKey: .refreshToken)
+        self.tokenType = try container.decodeIfPresent(String.self, forKey: .tokenType) ?? "Bearer"
+        self.expiresIn = try container.decode(Int64.self, forKey: .expiresIn)
+        self.expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
+        self.alg = try container.decode(SigningAlg.self, forKey: .alg)
+        self.deduped = try container.decodeIfPresent(Bool.self, forKey: .deduped) ?? false
+        let rawSessionType = try? container.decodeIfPresent(String.self, forKey: .sessionType)
+        self.sessionType = rawSessionType.flatMap(SessionType.init(rawValue:))
     }
 }
 
@@ -453,6 +484,9 @@ public struct PrincipalInfo: Sendable, Equatable, Codable {
     public let expiresAt: Int64
     /// Claim Unix timestamp in seconds, or `nil` if unclaimed.
     public let claimedAt: Int64?
+    /// Self-reported or inferred session type label (`"human"` or `"agent"`), or `nil` when unset.
+    /// Display metadata only; not an authorization check.
+    public let sessionType: SessionType?
 
     /// Creates a `PrincipalInfo`.
     public init(
@@ -464,7 +498,8 @@ public struct PrincipalInfo: Sendable, Equatable, Codable {
         createdAt: Int64,
         lastSeenAt: Int64,
         expiresAt: Int64,
-        claimedAt: Int64? = nil
+        claimedAt: Int64? = nil,
+        sessionType: SessionType? = nil
     ) {
         self.id = id
         self.projectId = projectId
@@ -475,6 +510,7 @@ public struct PrincipalInfo: Sendable, Equatable, Codable {
         self.lastSeenAt = lastSeenAt
         self.expiresAt = expiresAt
         self.claimedAt = claimedAt
+        self.sessionType = sessionType
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -487,6 +523,23 @@ public struct PrincipalInfo: Sendable, Equatable, Codable {
         case lastSeenAt = "last_seen_at"
         case expiresAt = "expires_at"
         case claimedAt = "claimed_at"
+        case sessionType = "session_type"
+    }
+
+    /// Decodes `PrincipalInfo`, mapping unrecognized future `session_type` labels to `nil`.
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.projectId = try container.decode(String.self, forKey: .projectId)
+        self.status = try container.decode(PrincipalStatus.self, forKey: .status)
+        self.mergedIntoId = try container.decodeIfPresent(String.self, forKey: .mergedIntoId)
+        self.contextJson = try container.decodeIfPresent(String.self, forKey: .contextJson) ?? "{}"
+        self.createdAt = try container.decode(Int64.self, forKey: .createdAt)
+        self.lastSeenAt = try container.decode(Int64.self, forKey: .lastSeenAt)
+        self.expiresAt = try container.decode(Int64.self, forKey: .expiresAt)
+        self.claimedAt = try container.decodeIfPresent(Int64.self, forKey: .claimedAt)
+        let rawSessionType = try? container.decodeIfPresent(String.self, forKey: .sessionType)
+        self.sessionType = rawSessionType.flatMap(SessionType.init(rawValue:))
     }
 }
 

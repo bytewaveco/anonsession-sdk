@@ -215,6 +215,7 @@ final class AnonSessionServer
      * @param 'bearer'|'cookie' $transport Refresh-token transport mode (default: 'bearer').
      * @param ?array<string, mixed> $context Optional trusted server-controlled context stamped into JWT ctx (max 512 bytes serialized).
      * @param ?string $dedupeKey Optional deterministic deduplication key returning the same active principal across reconnects.
+     * @param 'human'|'agent'|null $sessionType Optional self-reported session type label ('human' or 'agent'). Display metadata only; not an authorization check.
      * @return SessionResult Minted session credentials including any Set-Cookie header to forward to the browser.
      * @throws AnonSessionException When the API rejects the request.
      */
@@ -222,6 +223,7 @@ final class AnonSessionServer
         string $transport = AnonSession::TRANSPORT_BEARER,
         ?array $context = null,
         ?string $dedupeKey = null,
+        ?string $sessionType = null,
     ): SessionResult {
         $body = ['transport' => $transport];
         if ($context !== null) {
@@ -229,6 +231,9 @@ final class AnonSessionServer
         }
         if ($dedupeKey !== null && $dedupeKey !== '') {
             $body['dedupe_key'] = $dedupeKey;
+        }
+        if ($sessionType !== null) {
+            $body['session_type'] = $sessionType;
         }
 
         $res = $this->http->request('POST', '/v1/sessions', $body);

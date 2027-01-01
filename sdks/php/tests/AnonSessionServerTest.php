@@ -453,4 +453,66 @@ final class AnonSessionServerTest extends TestCase
             self::assertSame('missing_webhook_secret', $e->errorCode);
         }
     }
+
+    public function testMintSessionAndGetPrincipalPreserveSessionType(): void
+    {
+        $now = 1_700_000_000;
+        $seenBodies = [];
+
+        $transport = new MockHttpTransport(
+            static function (RecordedRequest $req) use ($now, &$seenBodies): HttpResponse {
+                if ($req->method === 'POST' && str_ends_with($req->url, '/v1/sessions')) {
+                    $body = $req->jsonBody();
+                    $seenBodies[] = $body;
+
+                    return MockHttpTransport::jsonResponse([
+                        'principal_id' => 'prn_st_srv',
+                        'access_token' => 'jwt_st_srv',
+                        'refresh_token' => 'asr_st_srv',
+                        'token_type' => 'Bearer',
+                        'expires_in' => 900,
+                        'expires_at' => $now + 900,
+                        'alg' => 'ES256',
+                        'deduped' => false,
+                        'session_type' => $body['session_type'] ?? null,
+                    ]);
+                }
+                if ($req->method === 'GET' && str_ends_with($req->url, '/v1/principals/prn_st_srv')) {
+                    return MockHttpTransport::jsonResponse([
+                        'id' => 'prn_st_srv',
+                        'project_id' => self::PROJECT_ID,
+                        'status' => 'active',
+                        'merged_into_id' => null,
+                        'context_json' => '{}',
+                        'created_at' => $now - 60,
+                        'last_seen_at' => $now,
+                        'expires_at' => $now + 3600,
+                        'claimed_at' => null,
+                        'session_type' => 'agent',
+                    ]);
+                }
+
+                return new HttpResponse(404, [], '');
+            },
+        );
+
+        $server = new AnonSessionServer(
+            projectId: self::PROJECT_ID,
+            secretKey: 'sk_test_secret',
+            baseUrl: self::BASE_URL,
+            httpTransport: $transport,
+        );
+
+        $minted = $server->mintSession(sessionType: AnonSession::SESSION_TYPE_HUMAN);
+        self::assertSame('human', $minted->sessionType);
+
+        $mintedUnset = $server->mintSession();
+        self::assertNull($mintedUnset->sessionType);
+
+        $principal = $server->getPrincipal('prn_st_srv');
+        self::assertSame('agent', $principal->sessionType);
+
+        self::assertSame('human', $seenBodies[0]['session_type']);
+        self::assertArrayNotHasKey('session_type', $seenBodies[1]);
+    }
 }

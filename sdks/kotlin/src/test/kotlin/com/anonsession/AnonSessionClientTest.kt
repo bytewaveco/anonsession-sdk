@@ -9,6 +9,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -26,6 +27,7 @@ import java.security.MessageDigest
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
@@ -754,6 +756,83 @@ class AnonSessionClientTest {
             assertEquals("asr_cancel_1", storage.getItem("anonsession.refresh_token"))
         } finally {
             mintRelease.countDown()
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `sends sessionType on mint autoPow retry and mintEndpoint`() = runBlocking {
+        val now = System.currentTimeMillis() / 1000L
+        val sessionBodies = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val proxyBodies = java.util.Collections.synchronizedList(mutableListOf<JsonObject>())
+        val requirePow = AtomicBoolean(true)
+
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.executor = Executors.newCachedThreadPool()
+        server.createContext("/v1/challenges/pow") { ex ->
+            respondJson(
+                ex,
+                200,
+                """{"challenge":"kt_st_pow","difficulty":4,"algorithm":"sha256-leading-zero-bits","expires_at":${now + 120}}""",
+            )
+        }
+        server.createContext("/v1/sessions") { ex ->
+            val obj = AnonJson.parseToJsonElement(readBody(ex)).jsonObject
+            sessionBodies.add(obj)
+            if (obj["session_type"]?.jsonPrimitive?.contentOrNull == "agent" &&
+                obj["pow_nonce"] == null &&
+                requirePow.getAndSet(false)
+            ) {
+                respondJson(ex, 403, """{"error":{"code":"pow_required","message":"PoW required"}}""")
+                return@createContext
+            }
+            val st = obj["session_type"]?.jsonPrimitive?.contentOrNull
+            val stJson = if (st != null) """"$st"""" else "null"
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_st_kt","access_token":"jwt_st_kt","refresh_token":"asr_st_kt","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false,"session_type":$stJson}""",
+            )
+        }
+        server.createContext("/api/proxy-st") { ex ->
+            val obj = AnonJson.parseToJsonElement(readBody(ex)).jsonObject
+            proxyBodies.add(obj)
+            respondJson(
+                ex,
+                200,
+                """{"principal_id":"prn_proxy_kt","access_token":"jwt_proxy_kt","refresh_token":"asr_proxy_kt","token_type":"Bearer","expires_in":900,"expires_at":${now + 900},"alg":"ES256","deduped":false,"session_type":"human"}""",
+            )
+        }
+        server.start()
+
+        try {
+            val baseUrl = "http://127.0.0.1:${server.address.port}"
+            val agentClient = AnonSessionClient(
+                ClientOptions(
+                    baseUrl = baseUrl,
+                    publishableKey = "pk_test",
+                    sessionType = SessionType.AGENT,
+                ),
+            )
+            assertEquals("prn_st_kt", agentClient.ensureSession().principalId)
+
+            val proxyClient = AnonSessionClient(
+                ClientOptions(
+                    baseUrl = baseUrl,
+                    publishableKey = "pk_test",
+                    mintEndpoint = "$baseUrl/api/proxy-st",
+                    sessionType = SessionType.HUMAN,
+                ),
+            )
+            assertEquals("prn_proxy_kt", proxyClient.ensureSession().principalId)
+
+            assertEquals(2, sessionBodies.size)
+            assertEquals("agent", sessionBodies[0]["session_type"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("agent", sessionBodies[1]["session_type"]?.jsonPrimitive?.contentOrNull)
+            assertNotNull(sessionBodies[1]["pow_nonce"])
+            assertEquals(1, proxyBodies.size)
+            assertEquals("human", proxyBodies[0]["session_type"]?.jsonPrimitive?.contentOrNull)
+        } finally {
             server.stop(0)
         }
     }

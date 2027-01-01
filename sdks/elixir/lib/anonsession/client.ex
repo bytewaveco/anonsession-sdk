@@ -23,6 +23,7 @@ defmodule AnonSession.Client do
 
   @type client :: GenServer.server()
   @type transport :: :bearer | :cookie
+  @type session_type :: :human | :agent | String.t()
 
   @doc """
   Starts an `AnonSession.Client` GenServer.
@@ -32,6 +33,9 @@ defmodule AnonSession.Client do
   - `:publishable_key` (required) — Project publishable key (`pk_...`).
   - `:base_url` — AnonSession API base URL (default: `"https://api.anonsession.com"`).
   - `:transport` — `:bearer` (default) or `:cookie` (isolated per-client cookie jar).
+  - `:session_type` — Optional self-reported session type label (`:human` / `"human"` or
+    `:agent` / `"agent"`) sent on `POST /v1/sessions`. Display metadata only; not an
+    authorization check.
   - `:refresh_leeway_seconds` — Early-refresh leeway in seconds (default: `45`).
   - `:auto_pow` — Automatically solve PoW challenges on 403 `pow_required` /
     `challenge_required` (default: `true`).
@@ -296,6 +300,7 @@ defmodule AnonSession.Client do
       base_url: Http.normalize_base_url(Keyword.get(opts, :base_url)),
       publishable_key: publishable_key,
       transport: transport,
+      session_type: normalize_session_type(Keyword.get(opts, :session_type)),
       refresh_leeway_seconds:
         Keyword.get(opts, :refresh_leeway_seconds, @default_refresh_leeway_sec),
       auto_pow: Keyword.get(opts, :auto_pow, true),
@@ -772,11 +777,15 @@ defmodule AnonSession.Client do
        when is_binary(endpoint) and endpoint != "" do
     req_headers = [{"content-type", "application/json"}] ++ cookie_headers_for_snapshot(snap)
 
+    endpoint_body =
+      %{transport: Atom.to_string(snap.transport)}
+      |> maybe_put(:session_type, snap.session_type)
+
     req = %{
       method: :post,
       url: endpoint,
       headers: req_headers,
-      body: Jason.encode!(%{transport: Atom.to_string(snap.transport)})
+      body: Jason.encode!(endpoint_body)
     }
 
     case snap.http_client.(req) do
@@ -821,7 +830,9 @@ defmodule AnonSession.Client do
 
   defp do_mint_fresh_session(snap) do
     with {:ok, turnstile_token} <- resolve_turnstile_token(snap.get_turnstile_token) do
-      base_body = %{transport: Atom.to_string(snap.transport)}
+      base_body =
+        %{transport: Atom.to_string(snap.transport)}
+        |> maybe_put(:session_type, snap.session_type)
 
       body =
         if is_binary(turnstile_token) and turnstile_token != "" do
@@ -861,11 +872,13 @@ defmodule AnonSession.Client do
          challenge when is_binary(challenge) <- Map.get(pow, "challenge"),
          difficulty when is_integer(difficulty) <- Map.get(pow, "difficulty"),
          {:ok, nonce} <- Pow.solve_challenge(challenge, difficulty) do
-      retry_body = %{
-        transport: Atom.to_string(snap.transport),
-        pow_challenge: challenge,
-        pow_nonce: nonce
-      }
+      retry_body =
+        %{
+          transport: Atom.to_string(snap.transport),
+          pow_challenge: challenge,
+          pow_nonce: nonce
+        }
+        |> maybe_put(:session_type, snap.session_type)
 
       case api_post(snap, "/v1/sessions", retry_body, headers) do
         {:ok, %{data: data, headers: resp_headers}} when is_map(data) ->
@@ -958,6 +971,7 @@ defmodule AnonSession.Client do
       base_url: state.base_url,
       publishable_key: state.publishable_key,
       transport: state.transport,
+      session_type: state.session_type,
       auto_pow: state.auto_pow,
       mint_endpoint: state.mint_endpoint,
       get_turnstile_token: state.get_turnstile_token,
@@ -1061,4 +1075,12 @@ defmodule AnonSession.Client do
   end
 
   defp delete_storage_token(_transport, _storage), do: :ok
+
+  defp maybe_put(map, _key, nil), do: map
+  defp maybe_put(map, key, val), do: Map.put(map, key, val)
+
+  defp normalize_session_type(nil), do: nil
+  defp normalize_session_type(""), do: nil
+  defp normalize_session_type(val) when is_atom(val), do: Atom.to_string(val)
+  defp normalize_session_type(val) when is_binary(val), do: val
 end

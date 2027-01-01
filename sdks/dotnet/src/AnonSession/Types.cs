@@ -46,6 +46,23 @@ public static class SessionTransport
 }
 
 /// <summary>
+/// Self-reported or inferred session type labels (<c>"human"</c> or <c>"agent"</c>).
+/// Treat this as a display/analytics label rather than an authorization signal.
+/// </summary>
+public static class SessionType
+{
+    /// <summary>
+    /// Human visitor session.
+    /// </summary>
+    public const string Human = "human";
+
+    /// <summary>
+    /// Autonomous AI agent session.
+    /// </summary>
+    public const string Agent = "agent";
+}
+
+/// <summary>
 /// Per-project abuse-protection policy modes enforced on public (<c>pk_...</c>) <c>POST /v1/sessions</c> requests.
 /// </summary>
 public static class AbuseMode
@@ -360,6 +377,12 @@ public sealed record MintSessionResponse
     /// </summary>
     [JsonPropertyName("deduped")]
     public bool Deduped { get; init; }
+
+    /// <summary>
+    /// Recorded session type (<see cref="SessionType.Human"/> or <see cref="SessionType.Agent"/>), or <c>null</c> when unknown.
+    /// </summary>
+    [JsonPropertyName("session_type")]
+    public string? SessionType { get; init; }
 }
 
 /// <summary>
@@ -613,6 +636,12 @@ public sealed record PrincipalInfo
     /// </summary>
     [JsonPropertyName("claimed_at")]
     public long? ClaimedAt { get; init; }
+
+    /// <summary>
+    /// Recorded session type (<see cref="SessionType.Human"/> or <see cref="SessionType.Agent"/>), or <c>null</c> when unknown.
+    /// </summary>
+    [JsonPropertyName("session_type")]
+    public string? SessionType { get; init; }
 }
 
 /// <summary>

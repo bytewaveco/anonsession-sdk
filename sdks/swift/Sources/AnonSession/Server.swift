@@ -127,16 +127,21 @@ public struct ServerMintSessionOptions: Sendable, Equatable {
     public let context: JSONObject?
     /// Optional deterministic deduplication key returning the same active principal across reconnects.
     public let dedupeKey: String?
+    /// Optional self-reported session type label (`"human"` or `"agent"`).
+    /// Display metadata only; not an authorization check.
+    public let sessionType: SessionType?
 
     /// Creates a `ServerMintSessionOptions` configuration.
     public init(
         transport: SessionTransport = .bearer,
         context: JSONObject? = nil,
-        dedupeKey: String? = nil
+        dedupeKey: String? = nil,
+        sessionType: SessionType? = nil
     ) {
         self.transport = transport
         self.context = context
         self.dedupeKey = dedupeKey
+        self.sessionType = sessionType
     }
 }
 
@@ -460,6 +465,9 @@ public actor AnonSessionServer {
         }
         if let dedupeKey = options.dedupeKey, !dedupeKey.isEmpty {
             body["dedupe_key"] = .string(dedupeKey)
+        }
+        if let sessionType = options.sessionType {
+            body["session_type"] = .string(sessionType.rawValue)
         }
 
         let (session, response) = try await http.request(

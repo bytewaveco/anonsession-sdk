@@ -1140,6 +1140,115 @@ public sealed class ClientTests
         Assert.Equal("asr_b", await storage.GetItemAsync("anonsession.refresh_token"));
     }
 
+    [Fact]
+    public async Task SendsSessionTypeOnMintPowRetryAndMintEndpoint()
+    {
+        var now = new DateTimeOffset(2026, 6, 1, 0, 0, 0, TimeSpan.Zero);
+        var time = new FakeTimeProvider(now);
+        var sessionBodies = new List<string>();
+        var proxyBodies = new List<string>();
+        var requirePow = true;
+
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var path = req.RequestUri!.AbsolutePath;
+            var body = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : "{}";
+            if (path == "/v1/challenges/pow")
+            {
+                return TestCrypto.JsonResponse(new PowChallengeResponse
+                {
+                    Challenge = "dotnet_st_pow",
+                    Difficulty = 4,
+                    Algorithm = "sha256-leading-zero-bits",
+                    ExpiresAt = now.AddSeconds(120).ToUnixTimeSeconds(),
+                });
+            }
+
+            if (path == "/v1/sessions")
+            {
+                sessionBodies.Add(body);
+                using var doc = JsonDocument.Parse(body);
+                var st = doc.RootElement.TryGetProperty("session_type", out var stProp) ? stProp.GetString() : null;
+                if (st == SessionType.Agent && !doc.RootElement.TryGetProperty("pow_nonce", out _) && requirePow)
+                {
+                    requirePow = false;
+                    return TestCrypto.JsonResponse(
+                        new { error = new { code = "pow_required", message = "PoW required" } },
+                        HttpStatusCode.Forbidden);
+                }
+
+                return TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_st_1",
+                    AccessToken = "jwt_st_1",
+                    RefreshToken = "asr_st_1",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                    SessionType = st,
+                });
+            }
+
+            if (path == "/api/proxy-st")
+            {
+                proxyBodies.Add(body);
+                return TestCrypto.JsonResponse(new MintSessionResponse
+                {
+                    PrincipalId = "prn_proxy_st",
+                    AccessToken = "jwt_proxy_st",
+                    RefreshToken = "asr_proxy_st",
+                    TokenType = "Bearer",
+                    ExpiresIn = 300,
+                    ExpiresAt = now.AddSeconds(300).ToUnixTimeSeconds(),
+                    Alg = SigningAlgorithm.ES256,
+                    SessionType = SessionType.Human,
+                });
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        using var agentClient = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            SessionType = SessionType.Agent,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+        await agentClient.EnsureSessionAsync();
+
+        using var proxyClient = new AnonSessionClient(new AnonSessionClientOptions
+        {
+            BaseUrl = BaseUrl,
+            PublishableKey = "pk_test",
+            MintEndpoint = "https://app.example.test/api/proxy-st",
+            SessionType = SessionType.Human,
+            HttpMessageHandler = handler,
+            TimeProvider = time,
+        });
+        await proxyClient.EnsureSessionAsync();
+
+        Assert.Equal(2, sessionBodies.Count);
+        using (var firstDoc = JsonDocument.Parse(sessionBodies[0]))
+        {
+            Assert.Equal("agent", firstDoc.RootElement.GetProperty("session_type").GetString());
+        }
+
+        using (var retryDoc = JsonDocument.Parse(sessionBodies[1]))
+        {
+            Assert.Equal("agent", retryDoc.RootElement.GetProperty("session_type").GetString());
+            Assert.True(retryDoc.RootElement.TryGetProperty("pow_nonce", out _));
+        }
+
+        Assert.Single(proxyBodies);
+        using (var proxyDoc = JsonDocument.Parse(proxyBodies[0]))
+        {
+            Assert.Equal("human", proxyDoc.RootElement.GetProperty("session_type").GetString());
+        }
+    }
+
     private sealed class PassthroughDelegatingHandler : DelegatingHandler
     {
         public PassthroughDelegatingHandler(HttpMessageHandler inner)

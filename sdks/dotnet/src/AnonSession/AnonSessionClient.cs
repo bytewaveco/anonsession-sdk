@@ -83,6 +83,11 @@ public sealed record AnonSessionClientOptions
     public string Transport { get; init; } = SessionTransport.Bearer;
 
     /// <summary>
+    /// Optional session type (<see cref="SessionType.Human"/> or <see cref="SessionType.Agent"/>) sent on <c>POST /v1/sessions</c>.
+    /// </summary>
+    public string? SessionType { get; init; }
+
+    /// <summary>
     /// Persistence backend used when <see cref="Transport"/> is <see cref="SessionTransport.Bearer"/> (defaults to <see cref="MemoryTokenStorage"/>).
     /// </summary>
     public ITokenStorage? Storage { get; init; }
@@ -196,6 +201,7 @@ public sealed class AnonSessionClient : IDisposable
 {
     private readonly AnonHttpClient _http;
     private readonly string _transport;
+    private readonly string? _sessionType;
     private readonly ITokenStorage _storage;
     private readonly string _storageKey;
     private readonly long _refreshLeewaySeconds;
@@ -226,6 +232,7 @@ public sealed class AnonSessionClient : IDisposable
         ArgumentNullException.ThrowIfNull(options.PublishableKey);
 
         _transport = string.IsNullOrEmpty(options.Transport) ? SessionTransport.Bearer : options.Transport;
+        _sessionType = string.IsNullOrEmpty(options.SessionType) ? null : options.SessionType;
         _http = new AnonHttpClient(
             options.BaseUrl,
             options.PublishableKey,
@@ -1062,9 +1069,13 @@ public sealed class AnonSessionClient : IDisposable
         if (!string.IsNullOrEmpty(_mintEndpoint))
         {
             using var req = new HttpRequestMessage(HttpMethod.Post, _mintEndpoint);
-            var json = JsonSerializer.Serialize(
-                new Dictionary<string, object?> { ["transport"] = _transport },
-                AnonHttpClient.JsonOptions);
+            var epBody = new Dictionary<string, object?> { ["transport"] = _transport };
+            if (!string.IsNullOrEmpty(_sessionType))
+            {
+                epBody["session_type"] = _sessionType;
+            }
+
+            var json = JsonSerializer.Serialize(epBody, AnonHttpClient.JsonOptions);
             req.Content = new StringContent(json, Encoding.UTF8, "application/json");
 
             HttpResponseMessage res;
@@ -1125,6 +1136,10 @@ public sealed class AnonSessionClient : IDisposable
         {
             ["transport"] = _transport,
         };
+        if (!string.IsNullOrEmpty(_sessionType))
+        {
+            body["session_type"] = _sessionType;
+        }
         if (!string.IsNullOrEmpty(turnstileToken))
         {
             body["turnstile_token"] = turnstileToken;
@@ -1163,6 +1178,10 @@ public sealed class AnonSessionClient : IDisposable
                 ["pow_challenge"] = pow.Challenge,
                 ["pow_nonce"] = nonce,
             };
+            if (!string.IsNullOrEmpty(_sessionType))
+            {
+                retryBody["session_type"] = _sessionType;
+            }
 
             var retryResult = await _http.RequestAsync<MintSessionResponse>(
                     HttpMethod.Post,

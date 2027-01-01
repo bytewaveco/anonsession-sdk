@@ -106,6 +106,22 @@ std::optional<SessionTransport> parse_session_transport(std::string_view value) 
   return std::nullopt;
 }
 
+std::string_view to_string(SessionType session_type) noexcept {
+  switch (session_type) {
+    case SessionType::Human:
+      return "human";
+    case SessionType::Agent:
+      return "agent";
+  }
+  return "human";
+}
+
+std::optional<SessionType> parse_session_type(std::string_view value) noexcept {
+  if (value == "human") return SessionType::Human;
+  if (value == "agent") return SessionType::Agent;
+  return std::nullopt;
+}
+
 std::string_view to_string(AbuseMode mode) noexcept {
   switch (mode) {
     case AbuseMode::None:
@@ -301,6 +317,9 @@ MintSessionResponse parse_mint_session_response(const JsonValue& j) {
   out.expires_at = req_i64(j, "expires_at", "MintSessionResponse");
   out.alg = opt_string(j, "alg").value_or("ES256");
   out.deduped = opt_bool(j, "deduped", false);
+  if (auto raw_st = opt_string(j, "session_type"); raw_st.has_value()) {
+    out.session_type = parse_session_type(*raw_st);
+  }
   return out;
 }
 
@@ -398,6 +417,9 @@ PrincipalInfo parse_principal_info(const JsonValue& j) {
   out.last_seen_at = opt_i64(j, "last_seen_at").value_or(0);
   out.expires_at = opt_i64(j, "expires_at").value_or(0);
   out.claimed_at = opt_i64(j, "claimed_at");
+  if (auto raw_st = opt_string(j, "session_type"); raw_st.has_value()) {
+    out.session_type = parse_session_type(*raw_st);
+  }
   return out;
 }
 

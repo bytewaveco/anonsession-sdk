@@ -1280,3 +1280,158 @@ func TestClientLeaderCancelDoesNotFailWaitingCaller(t *testing.T) {
 		t.Fatalf("expected exactly 1 /v1/sessions call, got %d", mintCalls.Load())
 	}
 }
+
+func TestSessionTypeClientPowRetryServerPrincipalAndExport(t *testing.T) {
+	var mu sync.Mutex
+	var seenBodies []map[string]any
+	var powRequired atomic.Bool
+	powRequired.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.URL.Path {
+		case "/v1/challenges/pow":
+			_ = json.NewEncoder(w).Encode(anonsession.PowChallengeResponse{
+				Challenge:  "go-st-pow",
+				Difficulty: 4,
+				ExpiresAt:  time.Now().Unix() + 120,
+			})
+		case "/v1/sessions":
+			mu.Lock()
+			seenBodies = append(seenBodies, body)
+			mu.Unlock()
+			if body["session_type"] == "agent" && body["pow_nonce"] == nil && powRequired.Swap(false) {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": "pow_required", "message": "PoW required"},
+				})
+				return
+			}
+			var stPtr *anonsession.SessionType
+			if raw, ok := body["session_type"].(string); ok {
+				st := anonsession.SessionType(raw)
+				stPtr = &st
+			}
+			rt := "asr_st_1"
+			_ = json.NewEncoder(w).Encode(anonsession.MintSessionResponse{
+				PrincipalID:  "prn_st_1",
+				AccessToken:  "jwt_st_1",
+				RefreshToken: &rt,
+				ExpiresAt:    time.Now().Unix() + 600,
+				SessionType:  stPtr,
+			})
+		case "/v1/principals/prn_st_1":
+			st := anonsession.SessionTypeHuman
+			_ = json.NewEncoder(w).Encode(anonsession.PrincipalInfo{
+				ID:          "prn_st_1",
+				ProjectID:   "prj_1",
+				Status:      anonsession.PrincipalStatusActive,
+				ContextJSON: "{}",
+				SessionType: &st,
+			})
+		case "/v1/principals/export":
+			st := anonsession.SessionTypeAgent
+			_ = json.NewEncoder(w).Encode(anonsession.PrincipalExportResult{
+				ProjectID:  "prj_1",
+				ExportedAt: 1000,
+				Principals: []anonsession.ExportedPrincipal{{
+					ID:          "prn_st_1",
+					State:       anonsession.ExportedPrincipalAnonymous,
+					Context:     anonsession.JsonObject{},
+					SessionType: &st,
+					Identities:  []anonsession.ExportedIdentity{},
+				}},
+			})
+		case "/api/proxy-st":
+			mu.Lock()
+			seenBodies = append(seenBodies, body)
+			mu.Unlock()
+			st := anonsession.SessionTypeHuman
+			rt := "asr_proxy_1"
+			_ = json.NewEncoder(w).Encode(anonsession.MintSessionResponse{
+				PrincipalID:  "prn_proxy_st",
+				AccessToken:  "jwt_proxy_st",
+				RefreshToken: &rt,
+				ExpiresAt:    time.Now().Unix() + 600,
+				SessionType:  &st,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+		SessionType:    anonsession.SessionTypeAgent,
+	})
+	if _, err := client.EnsureSession(context.Background()); err != nil {
+		t.Fatalf("client EnsureSession failed: %v", err)
+	}
+
+	proxyClient := anonsession.NewClient(anonsession.ClientOptions{
+		BaseURL:        srv.URL,
+		PublishableKey: "pk_test",
+		MintEndpoint:   srv.URL + "/api/proxy-st",
+		SessionType:    anonsession.SessionTypeHuman,
+	})
+	if sess, err := proxyClient.EnsureSession(context.Background()); err != nil || sess.PrincipalID != "prn_proxy_st" {
+		t.Fatalf("proxyClient EnsureSession failed: sess=%+v err=%v", sess, err)
+	}
+
+	server := anonsession.NewServer(anonsession.ServerOptions{
+		BaseURL:   srv.URL,
+		ProjectID: "prj_1",
+		SecretKey: "sk_test",
+	})
+	minted, err := server.MintSession(context.Background(), anonsession.ServerMintSessionOptions{
+		SessionType: anonsession.SessionTypeHuman,
+	})
+	if err != nil {
+		t.Fatalf("server MintSession failed: %v", err)
+	}
+	if minted.Session.SessionType == nil || *minted.Session.SessionType != anonsession.SessionTypeHuman {
+		t.Fatalf("expected human session_type, got %+v", minted.Session.SessionType)
+	}
+
+	mintedUnset, err := server.MintSession(context.Background(), anonsession.ServerMintSessionOptions{})
+	if err != nil {
+		t.Fatalf("server MintSession unset failed: %v", err)
+	}
+	if mintedUnset.Session.SessionType != nil {
+		t.Fatalf("expected nil session_type, got %+v", mintedUnset.Session.SessionType)
+	}
+
+	info, err := server.GetPrincipal(context.Background(), "prn_st_1")
+	if err != nil || info.SessionType == nil || *info.SessionType != anonsession.SessionTypeHuman {
+		t.Fatalf("unexpected GetPrincipal session_type: %+v err=%v", info, err)
+	}
+
+	exp, err := server.ExportPrincipals(context.Background(), anonsession.ExportPrincipalsOptions{})
+	if err != nil || len(exp.Principals) != 1 || exp.Principals[0].SessionType == nil || *exp.Principals[0].SessionType != anonsession.SessionTypeAgent {
+		t.Fatalf("unexpected ExportPrincipals session_type: %+v err=%v", exp, err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenBodies) != 5 {
+		t.Fatalf("expected 5 mint calls, got %d", len(seenBodies))
+	}
+	if seenBodies[0]["session_type"] != "agent" || seenBodies[1]["session_type"] != "agent" {
+		t.Fatalf("expected agent on initial + PoW retry mint: %+v", seenBodies[:2])
+	}
+	if seenBodies[1]["pow_nonce"] == nil {
+		t.Fatalf("expected pow_nonce on retry: %+v", seenBodies[1])
+	}
+	if seenBodies[2]["session_type"] != "human" {
+		t.Fatalf("expected human on mintEndpoint: %+v", seenBodies[2])
+	}
+	if seenBodies[3]["session_type"] != "human" {
+		t.Fatalf("expected human on server mint: %+v", seenBodies[3])
+	}
+	if _, present := seenBodies[4]["session_type"]; present {
+		t.Fatalf("expected session_type omitted when unset: %+v", seenBodies[4])
+	}
+}

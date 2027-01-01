@@ -104,7 +104,8 @@ AnonSessionClient::AnonSessionClient(ClientOptions opts)
       refresh_leeway_seconds_(opts.refresh_leeway_seconds == 0 ? 45 : opts.refresh_leeway_seconds),
       get_turnstile_token_(std::move(opts.get_turnstile_token)),
       auto_pow_(opts.auto_pow),
-      mint_endpoint_(std::move(opts.mint_endpoint)) {}
+      mint_endpoint_(std::move(opts.mint_endpoint)),
+      session_type_(opts.session_type) {}
 
 HttpHeaders AnonSessionClient::build_cookie_headers(
     const std::optional<std::string>& cookie_token) const {
@@ -231,7 +232,11 @@ AnonSessionClient::MintOutcome AnonSessionClient::mint_fresh_session(
     req.headers = cookie_headers;
     req.headers.emplace_back("Content-Type", "application/json");
     req.headers.emplace_back("Accept", "application/json");
-    req.body = JsonValue{{"transport", to_string(transport_)}}.dump();
+    JsonValue endpoint_body = {{"transport", to_string(transport_)}};
+    if (session_type_.has_value()) {
+      endpoint_body["session_type"] = to_string(*session_type_);
+    }
+    req.body = endpoint_body.dump();
 
     HttpResponse res = http_.send_raw(std::move(req));
     if (res.status < 200 || res.status >= 300) {
@@ -267,6 +272,9 @@ AnonSessionClient::MintOutcome AnonSessionClient::mint_fresh_session(
   if (has_turnstile) {
     body["turnstile_token"] = *turnstile_token;
   }
+  if (session_type_.has_value()) {
+    body["session_type"] = to_string(*session_type_);
+  }
 
   try {
     auto res = http_.request_json("POST", "/v1/sessions", body, cookie_headers);
@@ -290,6 +298,9 @@ AnonSessionClient::MintOutcome AnonSessionClient::mint_fresh_session(
           {"pow_challenge", challenge.challenge},
           {"pow_nonce", nonce},
       };
+      if (session_type_.has_value()) {
+        retry_body["session_type"] = to_string(*session_type_);
+      }
       auto retry_res = http_.request_json("POST", "/v1/sessions", retry_body, cookie_headers);
       SetCookieUpdate cookie_update = transport_ == SessionTransport::Cookie
                                           ? std::move(retry_res.refresh_cookie)

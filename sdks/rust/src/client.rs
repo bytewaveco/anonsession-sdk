@@ -22,6 +22,7 @@ use crate::pow::solve_pow_challenge;
 use crate::types::{
     ClaimOutcome, HandoffClaimStarted, HandoffPollResponse, HandoffStatus, MintSessionResponse,
     PowChallengeResponse, RedirectClaimStarted, RefreshSessionResponse, SessionTransport,
+    SessionType,
 };
 use crate::webhook::BoxFuture;
 
@@ -78,6 +79,8 @@ pub struct AnonSessionClientOptions {
     pub publishable_key: String,
     /// Refresh token transport (default: [`SessionTransport::Bearer`]).
     pub transport: SessionTransport,
+    /// Optional session type (`"human"` or `"agent"`) sent on `POST /v1/sessions`.
+    pub session_type: Option<SessionType>,
     /// Persistence backend used in `bearer` mode (default: [`MemoryStorage`]).
     pub storage: Option<Arc<dyn TokenStorage>>,
     /// Storage key name for the opaque refresh token (default: `"anonsession.refresh_token"`).
@@ -101,6 +104,7 @@ impl AnonSessionClientOptions {
             base_url: DEFAULT_ANONSESSION_BASE_URL.to_string(),
             publishable_key: publishable_key.into(),
             transport: SessionTransport::Bearer,
+            session_type: None,
             storage: None,
             storage_key: "anonsession.refresh_token".to_string(),
             refresh_leeway_sec: 45,
@@ -195,6 +199,7 @@ fn generate_pkce_pair() -> Result<(String, String)> {
 pub struct AnonSessionClient {
     http: AnonHttpClient,
     transport: SessionTransport,
+    session_type: Option<SessionType>,
     storage: Arc<dyn TokenStorage>,
     storage_key: String,
     refresh_leeway_sec: i64,
@@ -218,6 +223,7 @@ impl AnonSessionClient {
         Self {
             http,
             transport: opts.transport,
+            session_type: opts.session_type,
             storage,
             storage_key: opts.storage_key,
             refresh_leeway_sec: opts.refresh_leeway_sec,
@@ -343,11 +349,22 @@ impl AnonSessionClient {
 
     async fn mint_fresh_session(&self) -> Result<MintSessionResponse> {
         if let Some(endpoint) = &self.mint_endpoint {
+            let mut ep_body = serde_json::Map::new();
+            ep_body.insert(
+                "transport".to_string(),
+                Value::String(self.transport.as_str().to_string()),
+            );
+            if let Some(st) = self.session_type {
+                ep_body.insert(
+                    "session_type".to_string(),
+                    Value::String(st.as_str().to_string()),
+                );
+            }
             let res = self
                 .http
                 .raw_client()
                 .post(endpoint)
-                .json(&json!({ "transport": self.transport.as_str() }))
+                .json(&Value::Object(ep_body))
                 .send()
                 .await
                 .map_err(|err| {
@@ -383,15 +400,21 @@ impl AnonSessionClient {
             None => None,
         };
 
-        let body = match &turnstile_token {
-            Some(token) => json!({
-                "transport": self.transport.as_str(),
-                "turnstile_token": token,
-            }),
-            None => json!({
-                "transport": self.transport.as_str(),
-            }),
-        };
+        let mut body_map = serde_json::Map::new();
+        body_map.insert(
+            "transport".to_string(),
+            Value::String(self.transport.as_str().to_string()),
+        );
+        if let Some(st) = self.session_type {
+            body_map.insert(
+                "session_type".to_string(),
+                Value::String(st.as_str().to_string()),
+            );
+        }
+        if let Some(token) = &turnstile_token {
+            body_map.insert("turnstile_token".to_string(), Value::String(token.clone()));
+        }
+        let body = Value::Object(body_map);
 
         match self
             .http
@@ -418,11 +441,20 @@ impl AnonSessionClient {
                     AnonSessionError::new(500, "pow_error", format!("PoW task failed: {join_err}"))
                 })??;
 
-                let retry_body = json!({
-                    "transport": self.transport.as_str(),
-                    "pow_challenge": pow.challenge,
-                    "pow_nonce": nonce,
-                });
+                let mut retry_map = serde_json::Map::new();
+                retry_map.insert(
+                    "transport".to_string(),
+                    Value::String(self.transport.as_str().to_string()),
+                );
+                if let Some(st) = self.session_type {
+                    retry_map.insert(
+                        "session_type".to_string(),
+                        Value::String(st.as_str().to_string()),
+                    );
+                }
+                retry_map.insert("pow_challenge".to_string(), Value::String(pow.challenge));
+                retry_map.insert("pow_nonce".to_string(), Value::String(nonce));
+                let retry_body = Value::Object(retry_map);
                 let resp = self
                     .http
                     .request::<Value, MintSessionResponse>(

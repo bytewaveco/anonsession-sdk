@@ -508,3 +508,159 @@ test('failed deletePrincipal still invalidates local links and preserves the err
   assert.equal((await anon.resolve(req, user))?.principalId, user.userId)
   assert.equal(lookups, 2)
 })
+
+test('sessionType flows through client mint, auto-PoW retry, mintEndpoint, server mint, principal, and export', async () => {
+  const seenMintBodies: Array<Record<string, unknown>> = []
+  let powRequired = true
+
+  const client = createAnonSessionClient({
+    baseUrl: 'https://api.test',
+    publishableKey: 'pk_test',
+    sessionType: 'agent',
+    fetchImpl: async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {}
+      if (url.endsWith('/v1/challenges/pow')) {
+        return Response.json({
+          challenge: 'pow_st_1',
+          difficulty: 4,
+          algorithm: 'sha256-leading-zero-bits',
+          expires_at: 4_000_000_000,
+        })
+      }
+      if (url.endsWith('/v1/sessions')) {
+        seenMintBodies.push(body)
+        if (powRequired) {
+          powRequired = false
+          return Response.json({ code: 'pow_required', message: 'PoW required' }, { status: 403 })
+        }
+        return Response.json({
+          principal_id: 'prn_agent_1',
+          access_token: 'jwt_agent_1',
+          refresh_token: 'asr_agent_1',
+          token_type: 'Bearer',
+          expires_in: 600,
+          expires_at: 4_000_000_000,
+          alg: 'ES256',
+          deduped: false,
+          session_type: 'agent',
+        })
+      }
+      return new Response('not found', { status: 404 })
+    },
+  })
+
+  const active = await client.ensureSession()
+  assert.equal(active.principalId, 'prn_agent_1')
+  assert.equal(seenMintBodies.length, 2)
+  assert.equal(seenMintBodies[0]?.session_type, 'agent')
+  assert.equal(seenMintBodies[1]?.session_type, 'agent')
+  assert.ok(seenMintBodies[1]?.pow_nonce)
+
+  const seenEndpointBodies: Array<Record<string, unknown>> = []
+  const proxied = createAnonSessionClient({
+    publishableKey: 'pk_test',
+    mintEndpoint: 'https://app.test/api/anon',
+    sessionType: 'human',
+    fetchImpl: async (_, init) => {
+      seenEndpointBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+      return Response.json({
+        principal_id: 'prn_human_1',
+        access_token: 'jwt_human_1',
+        refresh_token: 'asr_human_1',
+        token_type: 'Bearer',
+        expires_in: 600,
+        expires_at: 4_000_000_000,
+        alg: 'ES256',
+        deduped: false,
+        session_type: 'human',
+      })
+    },
+  })
+  await proxied.ensureSession()
+  assert.deepEqual(seenEndpointBodies, [{ transport: 'bearer', session_type: 'human' }])
+
+  const serverBodies: Array<Record<string, unknown>> = []
+  const anon = createAnonSession({
+    ...options,
+    fetchImpl: async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url.endsWith('/v1/sessions')) {
+        serverBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>)
+        return Response.json({
+          principal_id: 'prn_srv_1',
+          access_token: 'jwt_srv_1',
+          refresh_token: 'asr_srv_1',
+          token_type: 'Bearer',
+          expires_in: 600,
+          expires_at: 4_000_000_000,
+          alg: 'ES256',
+          deduped: false,
+          session_type: serverBodies.at(-1)?.session_type ?? null,
+        })
+      }
+      if (url.endsWith('/v1/principals/prn_srv_1')) {
+        return Response.json({
+          id: 'prn_srv_1',
+          project_id: 'prj_1',
+          status: 'active',
+          merged_into_id: null,
+          context_json: '{}',
+          created_at: 1000,
+          last_seen_at: 1000,
+          expires_at: 2000,
+          claimed_at: null,
+          session_type: 'agent',
+        })
+      }
+      if (url.includes('/v1/principals/export')) {
+        return Response.json({
+          project_id: 'prj_1',
+          exported_at: 1000,
+          principals: [
+            {
+              id: 'prn_srv_1',
+              state: 'anonymous',
+              merged_into_id: null,
+              created_at: 1000,
+              expires_at: 2000,
+              claimed_at: null,
+              context: {},
+              session_type: 'agent',
+              identities: [],
+            },
+            {
+              id: 'prn_srv_future',
+              state: 'anonymous',
+              merged_into_id: null,
+              created_at: 1000,
+              expires_at: 2000,
+              claimed_at: null,
+              context: {},
+              session_type: 'future_label',
+              identities: [],
+            },
+          ],
+          next_cursor: null,
+          has_more: false,
+        })
+      }
+      return new Response('not found', { status: 404 })
+    },
+  })
+
+  const mintedAgent = await anon.mintSession({ sessionType: 'agent' })
+  assert.equal(mintedAgent.session.session_type, 'agent')
+  assert.equal(serverBodies[0]?.session_type, 'agent')
+
+  const mintedUnset = await anon.mintSession()
+  assert.equal(mintedUnset.session.session_type, null)
+  assert.equal('session_type' in (serverBodies[1] ?? {}), false)
+
+  const principal = await anon.getPrincipal('prn_srv_1')
+  assert.equal(principal.session_type, 'agent')
+
+  const exported = await anon.exportPrincipals()
+  assert.equal(exported.principals[0]?.session_type, 'agent')
+  assert.equal(exported.principals[1]?.session_type, null)
+})

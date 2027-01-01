@@ -86,6 +86,17 @@ const (
 	TransportCookie SessionTransport = "cookie"
 )
 
+// SessionType identifies whether a guest session is a human visitor or an autonomous AI agent.
+// Treat this as a self-reported/inferred display label rather than an authorization signal.
+type SessionType string
+
+const (
+	// SessionTypeHuman identifies a human guest session.
+	SessionTypeHuman SessionType = "human"
+	// SessionTypeAgent identifies an AI agent guest session.
+	SessionTypeAgent SessionType = "agent"
+)
+
 // AbuseMode describes the per-project abuse-protection policy enforced on public POST /v1/sessions requests.
 type AbuseMode string
 
@@ -184,6 +195,8 @@ type MintSessionResponse struct {
 	Alg SigningAlg `json:"alg"`
 	// Deduped is true when an existing active principal was returned via dedupe_key.
 	Deduped bool `json:"deduped"`
+	// SessionType is the recorded session type ("human" or "agent"), or nil when unknown.
+	SessionType *SessionType `json:"session_type"`
 }
 
 // RefreshSessionResponse is the response payload returned by POST /v1/sessions/refresh.
@@ -318,6 +331,8 @@ type PrincipalInfo struct {
 	ExpiresAt int64 `json:"expires_at"`
 	// ClaimedAt is the claim Unix timestamp in seconds, or nil if unclaimed.
 	ClaimedAt *int64 `json:"claimed_at"`
+	// SessionType is the recorded session type ("human" or "agent"), or nil when unknown.
+	SessionType *SessionType `json:"session_type"`
 }
 
 // PrincipalExportFilter selects which principals AnonSessionServer.ExportPrincipals returns.
@@ -375,6 +390,8 @@ type ExportedPrincipal struct {
 	ClaimedAt *int64 `json:"claimed_at"`
 	// Context is the server-controlled JSON context attached to the principal.
 	Context JsonObject `json:"context"`
+	// SessionType is the recorded session type ("human" or "agent"), or nil when unknown.
+	SessionType *SessionType `json:"session_type"`
 	// Identities lists the provider users linked to this principal.
 	Identities []ExportedIdentity `json:"identities"`
 }

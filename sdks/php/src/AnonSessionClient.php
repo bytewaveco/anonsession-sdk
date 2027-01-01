@@ -42,6 +42,8 @@ final class AnonSessionClient
 
     private readonly ?string $mintEndpoint;
 
+    private readonly ?string $sessionType;
+
     /**
      * @var \Closure(): int
      */
@@ -80,6 +82,7 @@ final class AnonSessionClient
      * @param ?string $mintEndpoint Optional host-backend proxy URL minting sessions server-side with sk_...
      * @param ?HttpTransportInterface $httpTransport Optional HTTP transport implementation (defaults to CurlHttpTransport).
      * @param ?callable(): int $clock Optional wall-clock Unix timestamp provider in seconds (defaults to time()).
+     * @param 'human'|'agent'|null $sessionType Optional self-reported session type label sent on POST /v1/sessions. Display metadata only; not an authorization check.
      */
     public function __construct(
         string $publishableKey,
@@ -93,6 +96,7 @@ final class AnonSessionClient
         ?string $mintEndpoint = null,
         ?HttpTransportInterface $httpTransport = null,
         ?callable $clock = null,
+        ?string $sessionType = null,
     ) {
         $this->transport = $transport;
         $this->http = new AnonHttpClient(
@@ -107,6 +111,7 @@ final class AnonSessionClient
         $this->getTurnstileToken = $getTurnstileToken !== null ? $getTurnstileToken(...) : null;
         $this->autoPow = $autoPow;
         $this->mintEndpoint = $mintEndpoint;
+        $this->sessionType = $sessionType;
         $this->clock = $clock !== null ? $clock(...) : static fn (): int => time();
     }
 
@@ -686,11 +691,16 @@ final class AnonSessionClient
     private function mintFreshSession(): array
     {
         if ($this->mintEndpoint !== null && $this->mintEndpoint !== '') {
+            $endpointBody = ['transport' => $this->transport];
+            if ($this->sessionType !== null) {
+                $endpointBody['session_type'] = $this->sessionType;
+            }
+
             try {
                 $res = $this->http->requestUrl(
                     'POST',
                     $this->mintEndpoint,
-                    ['transport' => $this->transport],
+                    $endpointBody,
                     sendAuth: false,
                     nowSec: ($this->clock)(),
                 );
@@ -727,6 +737,9 @@ final class AnonSessionClient
         if ($hasTurnstile) {
             $body['turnstile_token'] = $turnstileToken;
         }
+        if ($this->sessionType !== null) {
+            $body['session_type'] = $this->sessionType;
+        }
 
         try {
             $res = $this->http->request('POST', '/v1/sessions', $body, nowSec: ($this->clock)());
@@ -734,14 +747,18 @@ final class AnonSessionClient
             if (Policy::shouldRetryWithPow($this->autoPow, $hasTurnstile, $err->status, $err->errorCode)) {
                 $pow = $this->requestPowChallenge();
                 $nonce = Pow::solvePowChallenge($pow->challenge, $pow->difficulty);
+                $retryBody = [
+                    'transport' => $this->transport,
+                    'pow_challenge' => $pow->challenge,
+                    'pow_nonce' => $nonce,
+                ];
+                if ($this->sessionType !== null) {
+                    $retryBody['session_type'] = $this->sessionType;
+                }
                 $retryRes = $this->http->request(
                     'POST',
                     '/v1/sessions',
-                    [
-                        'transport' => $this->transport,
-                        'pow_challenge' => $pow->challenge,
-                        'pow_nonce' => $nonce,
-                    ],
+                    $retryBody,
                     nowSec: ($this->clock)(),
                 );
                 if ($retryRes['data'] === null) {

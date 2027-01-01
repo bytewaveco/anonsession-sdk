@@ -158,7 +158,7 @@ pub use types::{
     MintSessionResponse, PowChallengeResponse, PrincipalExpiredWebhookEvent, PrincipalExportFilter,
     PrincipalExportResult, PrincipalInfo, PrincipalMergedWebhookEvent,
     PrincipalPromotedWebhookEvent, PrincipalStatus, RedirectClaimStarted, RefreshSessionResponse,
-    ResolveProviderResponse, SessionTransport, SigningAlg,
+    ResolveProviderResponse, SessionTransport, SessionType, SigningAlg,
 };
 pub use webhook::{
     handle_webhook, verify_webhook_request, verify_webhook_signature, AnyWebhookHandler, BoxFuture,

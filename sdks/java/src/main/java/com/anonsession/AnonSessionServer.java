@@ -233,16 +233,29 @@ public final class AnonSessionServer {
      * @param transport refresh-token transport mode (defaults to {@link SessionTransport#BEARER} when {@code null}).
      * @param context optional trusted server-controlled context stamped into the signed JWT {@code ctx} claim (max 512 bytes serialized).
      * @param dedupeKey optional deterministic deduplication key returning the same active principal across reconnects.
+     * @param sessionType optional session type ({@link SessionType#HUMAN} or {@link SessionType#AGENT}) recorded on the minted principal.
      */
     public record MintSessionOptions(
             SessionTransport transport,
             Map<String, Object> context,
-            String dedupeKey) {
+            String dedupeKey,
+            SessionType sessionType) {
 
         /**
-         * Default mint options ({@link SessionTransport#BEARER}, no context, no dedupe key).
+         * Backward-compatible constructor defaulting {@code sessionType} to {@code null}.
+         *
+         * @param transport refresh-token transport mode.
+         * @param context optional trusted server-controlled context.
+         * @param dedupeKey optional deterministic deduplication key.
          */
-        public static final MintSessionOptions DEFAULT = new MintSessionOptions(SessionTransport.BEARER, null, null);
+        public MintSessionOptions(SessionTransport transport, Map<String, Object> context, String dedupeKey) {
+            this(transport, context, dedupeKey, null);
+        }
+
+        /**
+         * Default mint options ({@link SessionTransport#BEARER}, no context, no dedupe key, no session type).
+         */
+        public static final MintSessionOptions DEFAULT = new MintSessionOptions(SessionTransport.BEARER, null, null, null);
     }
 
     /**
@@ -677,6 +690,9 @@ public final class AnonSessionServer {
 
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("transport", transport.getValue());
+        if (opts.sessionType() != null) {
+            body.put("session_type", opts.sessionType().getValue());
+        }
         if (opts.context() != null) {
             body.put("context_json", serializeContext(opts.context()));
         }

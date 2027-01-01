@@ -69,6 +69,9 @@ public struct AnonSessionClientOptions: Sendable {
     public let transportLayer: (any AnonSessionHTTPTransport)?
     /// Optional wall-clock override returning current Unix time in seconds (primarily for deterministic tests).
     public let nowSec: (@Sendable () -> Int64)?
+    /// Optional self-reported session type label (`"human"` or `"agent"`) sent on `POST /v1/sessions`.
+    /// Display metadata only; not an authorization check.
+    public let sessionType: SessionType?
 
     /// Creates an `AnonSessionClientOptions` configuration.
     public init(
@@ -82,7 +85,8 @@ public struct AnonSessionClientOptions: Sendable {
         autoPow: Bool = true,
         mintEndpoint: String? = nil,
         transportLayer: (any AnonSessionHTTPTransport)? = nil,
-        nowSec: (@Sendable () -> Int64)? = nil
+        nowSec: (@Sendable () -> Int64)? = nil,
+        sessionType: SessionType? = nil
     ) {
         self.baseURL = baseURL
         self.publishableKey = publishableKey
@@ -95,6 +99,7 @@ public struct AnonSessionClientOptions: Sendable {
         self.mintEndpoint = mintEndpoint
         self.transportLayer = transportLayer
         self.nowSec = nowSec
+        self.sessionType = sessionType
     }
 }
 
@@ -165,6 +170,7 @@ public actor AnonSessionClient {
     private let getTurnstileToken: (@Sendable () async throws -> String?)?
     private let autoPow: Bool
     private let mintEndpoint: String?
+    private let sessionType: SessionType?
     private let clockSec: @Sendable () -> Int64
 
     private var principalId: String?
@@ -197,6 +203,7 @@ public actor AnonSessionClient {
         self.getTurnstileToken = options.getTurnstileToken
         self.autoPow = options.autoPow
         self.mintEndpoint = options.mintEndpoint
+        self.sessionType = options.sessionType
         self.clockSec = options.nowSec ?? { Int64(Date().timeIntervalSince1970) }
     }
 
@@ -411,9 +418,13 @@ public actor AnonSessionClient {
         refreshCookieUpdate: RefreshCookieUpdate
     ) {
         if let mintEndpoint = mintEndpoint, !mintEndpoint.isEmpty {
+            var endpointBody: JSONObject = ["transport": .string(transport.rawValue)]
+            if let sessionType = sessionType {
+                endpointBody["session_type"] = .string(sessionType.rawValue)
+            }
             let (data, response) = try await http.sendExternalPost(
                 urlString: mintEndpoint,
-                body: ["transport": .string(transport.rawValue)],
+                body: endpointBody,
                 extraHeaders: cookieHeaders(),
                 as: MintSessionResponse.self
             )
@@ -429,6 +440,9 @@ public actor AnonSessionClient {
         var body: JSONObject = ["transport": .string(transport.rawValue)]
         if let token = turnstileToken, !token.isEmpty {
             body["turnstile_token"] = .string(token)
+        }
+        if let sessionType = sessionType {
+            body["session_type"] = .string(sessionType.rawValue)
         }
 
         do {
@@ -451,11 +465,14 @@ public actor AnonSessionClient {
             ) {
                 let pow = try await requestPowChallenge()
                 let nonce = try ProofOfWork.solveChallenge(pow.challenge, difficulty: pow.difficulty)
-                let retryBody: JSONObject = [
+                var retryBody: JSONObject = [
                     "transport": .string(transport.rawValue),
                     "pow_challenge": .string(pow.challenge),
                     "pow_nonce": .string(nonce),
                 ]
+                if let sessionType = sessionType {
+                    retryBody["session_type"] = .string(sessionType.rawValue)
+                }
                 let (retryData, retryResponse) = try await http.request(
                     method: "POST",
                     path: "/v1/sessions",

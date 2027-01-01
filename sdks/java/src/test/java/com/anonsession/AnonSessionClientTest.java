@@ -8,6 +8,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +17,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Test;
@@ -751,6 +753,83 @@ class AnonSessionClientTest {
             assertEquals(0, mintCalls.get(), "Stale ensureSession must NOT fall back to /v1/sessions");
             assertEquals("prn_fresh_hydrated", staleClient.getPrincipalId());
             assertEquals("asr_fresh_hydrated", backingStorage.getItem(AnonSessionClient.DEFAULT_STORAGE_KEY));
+        }
+    }
+
+    @Test
+    void sendsSessionTypeOnMintPowRetryAndMintEndpoint() throws Exception {
+        long nowSec = 1_750_000_000L;
+        var clock = new TestFixtures.MutableClock(nowSec * 1000L);
+        List<Map<String, Object>> sessionBodies = Collections.synchronizedList(new ArrayList<>());
+        List<Map<String, Object>> proxyBodies = Collections.synchronizedList(new ArrayList<>());
+        AtomicBoolean requirePow = new AtomicBoolean(true);
+
+        try (var server = new TestFixtures.MockServer()) {
+            server.handle("/v1/challenges/pow", ex -> TestFixtures.sendJson(ex, 200, Map.of(
+                    "challenge", "java_st_pow",
+                    "difficulty", 4,
+                    "algorithm", "sha256-leading-zero-bits",
+                    "expires_at", nowSec + 120)));
+
+            server.handle("/v1/sessions", ex -> {
+                Map<String, Object> body = TestFixtures.readJsonBody(ex);
+                sessionBodies.add(body);
+                if ("agent".equals(body.get("session_type"))
+                        && !body.containsKey("pow_nonce")
+                        && requirePow.getAndSet(false)) {
+                    TestFixtures.sendJson(ex, 403,
+                            Map.of("error", Map.of("code", "pow_required", "message", "PoW required")));
+                    return;
+                }
+                Map<String, Object> resp = new LinkedHashMap<>();
+                resp.put("principal_id", "prn_st_1");
+                resp.put("access_token", "jwt_st_1");
+                resp.put("refresh_token", "asr_st_1");
+                resp.put("token_type", "Bearer");
+                resp.put("expires_in", 600);
+                resp.put("expires_at", nowSec + 600);
+                resp.put("alg", "ES256");
+                resp.put("deduped", false);
+                resp.put("session_type", body.get("session_type"));
+                TestFixtures.sendJson(ex, 200, resp);
+            });
+
+            server.handle("/api/proxy-st", ex -> {
+                Map<String, Object> body = TestFixtures.readJsonBody(ex);
+                proxyBodies.add(body);
+                TestFixtures.sendJson(ex, 200, Map.of(
+                        "principal_id", "prn_proxy_st",
+                        "access_token", "jwt_proxy_st",
+                        "refresh_token", "asr_proxy_st",
+                        "token_type", "Bearer",
+                        "expires_in", 600,
+                        "expires_at", nowSec + 600,
+                        "alg", "ES256",
+                        "deduped", false,
+                        "session_type", "human"));
+            });
+
+            AnonSessionClient agentClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .sessionType(SessionType.AGENT)
+                    .clock(clock)
+                    .build();
+            assertEquals("prn_st_1", agentClient.ensureSession().principalId());
+
+            AnonSessionClient proxyClient = AnonSessionClient.builder("pk_test")
+                    .baseUrl(server.baseUrl())
+                    .mintEndpoint(server.baseUrl() + "/api/proxy-st")
+                    .sessionType(SessionType.HUMAN)
+                    .clock(clock)
+                    .build();
+            assertEquals("prn_proxy_st", proxyClient.ensureSession().principalId());
+
+            assertEquals(2, sessionBodies.size());
+            assertEquals("agent", sessionBodies.get(0).get("session_type"));
+            assertEquals("agent", sessionBodies.get(1).get("session_type"));
+            assertNotNull(sessionBodies.get(1).get("pow_nonce"));
+            assertEquals(1, proxyBodies.size());
+            assertEquals("human", proxyBodies.get(0).get("session_type"));
         }
     }
 }

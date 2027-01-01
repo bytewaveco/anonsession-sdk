@@ -14,6 +14,11 @@ module AnonSession
   # @return [Array<String>]
   SESSION_TRANSPORTS = %w[bearer cookie].freeze
 
+  # Self-reported or inferred session type labels (`"human"` or `"agent"`).
+  #
+  # @return [Array<String>]
+  SESSION_TYPES = %w[human agent].freeze
+
   # Per-project abuse-protection policies enforced on public (`pk_...`) `POST /v1/sessions` requests.
   #
   # @return [Array<String>]
@@ -155,8 +160,10 @@ module AnonSession
   #   @return [String, nil] Signing algorithm used for `access_token`.
   # @!attribute [r] deduped
   #   @return [Boolean] `true` when an existing active principal was returned via `dedupe_key`.
+  # @!attribute [r] session_type
+  #   @return [String, nil] Recorded session type (`"human"` or `"agent"`), or `nil` when unknown.
   MintSessionResponse = Struct.new(
-    :principal_id, :access_token, :refresh_token, :token_type, :expires_in, :expires_at, :alg, :deduped,
+    :principal_id, :access_token, :refresh_token, :token_type, :expires_in, :expires_at, :alg, :deduped, :session_type,
     keyword_init: true
   ) do
     include ImmutableValue
@@ -166,6 +173,7 @@ module AnonSession
     # @param data [Hash] Parsed JSON object.
     # @return [MintSessionResponse]
     def self.from_hash(data)
+      st = data["session_type"]
       new(
         principal_id: data["principal_id"].to_s,
         access_token: data["access_token"].to_s,
@@ -174,7 +182,8 @@ module AnonSession
         expires_in: data["expires_in"].to_i,
         expires_at: data["expires_at"].to_i,
         alg: data["alg"],
-        deduped: data["deduped"] == true
+        deduped: data["deduped"] == true,
+        session_type: SESSION_TYPES.include?(st) ? st : nil
       )
     end
   end
@@ -403,9 +412,11 @@ module AnonSession
   #   @return [Integer] Expiry Unix timestamp in seconds for unclaimed anonymous principals.
   # @!attribute [r] claimed_at
   #   @return [Integer, nil] Claim Unix timestamp in seconds, or `nil` if unclaimed.
+  # @!attribute [r] session_type
+  #   @return [String, nil] Recorded session type (`"human"` or `"agent"`), or `nil` when unknown.
   PrincipalInfo = Struct.new(
     :id, :project_id, :status, :merged_into_id, :context_json,
-    :created_at, :last_seen_at, :expires_at, :claimed_at,
+    :created_at, :last_seen_at, :expires_at, :claimed_at, :session_type,
     keyword_init: true
   ) do
     include ImmutableValue
@@ -415,6 +426,7 @@ module AnonSession
     # @param data [Hash] Parsed JSON object.
     # @return [PrincipalInfo]
     def self.from_hash(data)
+      st = data["session_type"]
       new(
         id: data["id"].to_s,
         project_id: data["project_id"].to_s,
@@ -424,7 +436,8 @@ module AnonSession
         created_at: data["created_at"].to_i,
         last_seen_at: data["last_seen_at"].to_i,
         expires_at: data["expires_at"].to_i,
-        claimed_at: data["claimed_at"]&.to_i
+        claimed_at: data["claimed_at"]&.to_i,
+        session_type: SESSION_TYPES.include?(st) ? st : nil
       )
     end
   end

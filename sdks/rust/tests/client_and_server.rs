@@ -8,7 +8,7 @@ use anonsession::{
     base64url_encode, AnonSessionClient, AnonSessionClientOptions, AnonSessionError,
     AnonSessionServer, AnonSessionServerOptions, AppSession, AuthenticatedUserInput, ClaimOptions,
     ClaimOutcomeKind, HandoffStatus, MemoryStorage, ServerMintSessionOptions, SessionTransport,
-    StartRedirectClaimOptions, TokenStorage,
+    SessionType, StartRedirectClaimOptions, TokenStorage,
 };
 use common::{start_mock_server, start_mock_server_async, CapturedRequest, MockResponse};
 use http::{HeaderMap, HeaderValue};
@@ -679,4 +679,175 @@ async fn server_verify_resolve_claims_hooks_and_cookie_isolation() {
         minted.set_cookie.as_deref(),
         Some("as_refresh=asr_cookie_1; HttpOnly")
     );
+}
+
+#[tokio::test]
+async fn session_type_client_pow_retry_server_principal_and_export() {
+    let seen_client_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_client_srv = Arc::clone(&seen_client_bodies);
+    let pow_required = Arc::new(AtomicBool::new(true));
+    let pow_required_srv = Arc::clone(&pow_required);
+
+    let base_url = start_mock_server(move |req| {
+        let body: Value = serde_json::from_str(&req.body).unwrap_or(Value::Null);
+        let now = now_sec();
+        match req.path.as_str() {
+            "/v1/challenges/pow" => MockResponse::json(
+                200,
+                json!({
+                    "challenge": "pow_rust_st",
+                    "difficulty": 4,
+                    "algorithm": "sha256-leading-zero-bits",
+                    "expires_at": now + 120
+                }),
+            ),
+            "/v1/sessions" => {
+                seen_client_srv.lock().unwrap().push(body.clone());
+                if body.get("session_type").and_then(Value::as_str) == Some("agent")
+                    && body.get("pow_nonce").is_none()
+                    && pow_required_srv.swap(false, Ordering::SeqCst)
+                {
+                    return MockResponse::json(
+                        403,
+                        json!({"code": "pow_required", "message": "PoW required"}),
+                    );
+                }
+                MockResponse::json(
+                    201,
+                    json!({
+                        "principal_id": "prn_st_1",
+                        "access_token": "jwt_st_1",
+                        "refresh_token": "asr_st_1",
+                        "token_type": "Bearer",
+                        "expires_in": 600,
+                        "expires_at": now + 600,
+                        "alg": "ES256",
+                        "deduped": false,
+                        "session_type": body.get("session_type").cloned().unwrap_or(Value::Null)
+                    }),
+                )
+            }
+            "/v1/principals/prn_st_1" => MockResponse::json(
+                200,
+                json!({
+                    "id": "prn_st_1",
+                    "project_id": "prj_1",
+                    "status": "active",
+                    "merged_into_id": null,
+                    "context_json": "{}",
+                    "created_at": 1000,
+                    "last_seen_at": 1000,
+                    "expires_at": 2000,
+                    "claimed_at": null,
+                    "session_type": "human"
+                }),
+            ),
+            p if p.starts_with("/v1/principals/export") => MockResponse::json(
+                200,
+                json!({
+                    "project_id": "prj_1",
+                    "exported_at": 1000,
+                    "principals": [
+                        {
+                            "id": "prn_st_1",
+                            "state": "anonymous",
+                            "merged_into_id": null,
+                            "created_at": 1000,
+                            "expires_at": 2000,
+                            "claimed_at": null,
+                            "session_type": "agent",
+                            "identities": [],
+                            "context": {}
+                        },
+                        {
+                            "id": "prn_st_future",
+                            "state": "anonymous",
+                            "merged_into_id": null,
+                            "created_at": 1000,
+                            "expires_at": 2000,
+                            "claimed_at": null,
+                            "session_type": "future_label",
+                            "identities": [],
+                            "context": {}
+                        }
+                    ],
+                    "next_cursor": null,
+                    "has_more": false
+                }),
+            ),
+            "/api/proxy-st" => {
+                seen_client_srv.lock().unwrap().push(body.clone());
+                MockResponse::json(
+                    201,
+                    json!({
+                        "principal_id": "prn_proxy_st",
+                        "access_token": "jwt_proxy_st",
+                        "refresh_token": "asr_proxy_st",
+                        "token_type": "Bearer",
+                        "expires_in": 600,
+                        "expires_at": now + 600,
+                        "alg": "ES256",
+                        "deduped": false,
+                        "session_type": "future_label"
+                    }),
+                )
+            }
+            _ => MockResponse::json(404, json!({"code": "not_found"})),
+        }
+    })
+    .await;
+
+    let mut opts = AnonSessionClientOptions::new("pk_test");
+    opts.base_url = base_url.clone();
+    opts.session_type = Some(SessionType::Agent);
+    let client = AnonSessionClient::new(opts);
+    client.ensure_session().await.unwrap();
+
+    let mut proxy_opts = AnonSessionClientOptions::new("pk_test");
+    proxy_opts.base_url = base_url.clone();
+    proxy_opts.mint_endpoint = Some(format!("{base_url}/api/proxy-st"));
+    proxy_opts.session_type = Some(SessionType::Human);
+    let proxy_client = AnonSessionClient::new(proxy_opts);
+    assert_eq!(
+        proxy_client.ensure_session().await.unwrap().principal_id,
+        "prn_proxy_st"
+    );
+
+    let mut srv_opts = AnonSessionServerOptions::new("prj_1", "sk_test");
+    srv_opts.base_url = base_url;
+    let server = AnonSessionServer::new(srv_opts);
+
+    let minted = server
+        .mint_session(ServerMintSessionOptions {
+            session_type: Some(SessionType::Human),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(minted.session.session_type, Some(SessionType::Human));
+
+    let minted_unset = server
+        .mint_session(ServerMintSessionOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(minted_unset.session.session_type, None);
+
+    let principal = server.get_principal("prn_st_1").await.unwrap();
+    assert_eq!(principal.session_type, Some(SessionType::Human));
+
+    let exported = server.export_principals(Default::default()).await.unwrap();
+    assert_eq!(
+        exported.principals[0].session_type,
+        Some(SessionType::Agent)
+    );
+    assert_eq!(exported.principals[1].session_type, None);
+
+    let bodies = seen_client_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 5);
+    assert_eq!(bodies[0]["session_type"], "agent");
+    assert_eq!(bodies[1]["session_type"], "agent");
+    assert!(bodies[1].get("pow_nonce").is_some());
+    assert_eq!(bodies[2]["session_type"], "human");
+    assert_eq!(bodies[3]["session_type"], "human");
+    assert!(bodies[4].get("session_type").is_none());
 }

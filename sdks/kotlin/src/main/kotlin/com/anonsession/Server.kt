@@ -82,11 +82,13 @@ public data class ServerOptions(
  * @property transport Refresh-token transport mode (default: [SessionTransport.BEARER]).
  * @property context Trusted server-controlled JSON context stamped into the signed JWT `ctx` claim (max 512 bytes serialized).
  * @property dedupeKey Optional deterministic deduplication key returning the same active principal across reconnects.
+ * @property sessionType Optional session type ([SessionType.HUMAN] or [SessionType.AGENT]) recorded on the minted principal.
  */
 public data class ServerMintSessionOptions(
     val transport: SessionTransport = SessionTransport.BEARER,
     val context: JsonObject? = null,
     val dedupeKey: String? = null,
+    val sessionType: SessionType? = null,
 )
 
 /**
@@ -365,6 +367,9 @@ public class AnonSessionServer(
     ): MintedSession {
         val body = buildJsonObject {
             put("transport", options.transport.wireName)
+            if (options.sessionType != null) {
+                put("session_type", options.sessionType.wireName)
+            }
             if (options.context != null) {
                 put("context_json", AnonJson.encodeToString(JsonElement.serializer(), options.context))
             }

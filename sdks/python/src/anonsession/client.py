@@ -39,6 +39,7 @@ from .types import (
     RedirectClaimStarted,
     RefreshSessionResponse,
     SessionTransport,
+    SessionType,
 )
 
 
@@ -201,6 +202,7 @@ class AnonSessionClient:
         publishable_key: str,
         base_url: str = DEFAULT_ANONSESSION_BASE_URL,
         transport: SessionTransport = "bearer",
+        session_type: SessionType | None = None,
         storage: TokenStorage | None = None,
         storage_key: str = "anonsession.refresh_token",
         refresh_leeway_sec: int = 45,
@@ -215,6 +217,8 @@ class AnonSessionClient:
             publishable_key: Project publishable key (``pk_...``).
             base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
             transport: Refresh token transport (``"bearer"`` default, or ``"cookie"``).
+            session_type: Optional self-reported session type label (``"human"`` or ``"agent"``)
+                sent on ``POST /v1/sessions``. Display metadata only; not an authorization check.
             storage: Persistence backend used when ``transport == "bearer"`` (defaults to
                 :class:`MemoryStorage`).
             storage_key: Storage key name for the opaque refresh token (default:
@@ -241,6 +245,7 @@ class AnonSessionClient:
             persist_cookies=(transport == "cookie"),
         )
         self._transport: SessionTransport = transport
+        self._session_type: SessionType | None = session_type
         self._storage: TokenStorage = storage if storage is not None else MemoryStorage()
         self._storage_key = storage_key
         self._refresh_leeway_sec = refresh_leeway_sec
@@ -362,9 +367,12 @@ class AnonSessionClient:
 
     def _mint_fresh_session(self) -> MintSessionResponse:
         if self._mint_endpoint:
+            ep_body: JsonObject = {"transport": self._transport}
+            if self._session_type is not None:
+                ep_body["session_type"] = self._session_type
             res = self._raw_client.post(
                 self._mint_endpoint,
-                json={"transport": self._transport},
+                json=ep_body,
             )
             if not res.is_success:
                 raise AnonSessionError(
@@ -375,11 +383,11 @@ class AnonSessionClient:
             return MintSessionResponse.from_dict(res.json())
 
         turnstile_token = self._get_turnstile_token() if self._get_turnstile_token else None
-        base_body: JsonObject = (
-            {"transport": self._transport, "turnstile_token": turnstile_token}
-            if turnstile_token
-            else {"transport": self._transport}
-        )
+        base_body: JsonObject = {"transport": self._transport}
+        if self._session_type is not None:
+            base_body["session_type"] = self._session_type
+        if turnstile_token:
+            base_body["turnstile_token"] = turnstile_token
 
         try:
             resp = self._http.request("POST", "/v1/sessions", body=base_body)
@@ -395,14 +403,17 @@ class AnonSessionClient:
             ):
                 pow_challenge = self.request_pow_challenge()
                 nonce = solve_pow_challenge(pow_challenge.challenge, pow_challenge.difficulty)
+                retry_body: JsonObject = {
+                    "transport": self._transport,
+                    "pow_challenge": pow_challenge.challenge,
+                    "pow_nonce": nonce,
+                }
+                if self._session_type is not None:
+                    retry_body["session_type"] = self._session_type
                 retry_resp = self._http.request(
                     "POST",
                     "/v1/sessions",
-                    body={
-                        "transport": self._transport,
-                        "pow_challenge": pow_challenge.challenge,
-                        "pow_nonce": nonce,
-                    },
+                    body=retry_body,
                 )
                 return MintSessionResponse.from_dict(retry_resp.data)
             raise
@@ -677,6 +688,7 @@ class AsyncAnonSessionClient:
         publishable_key: str,
         base_url: str = DEFAULT_ANONSESSION_BASE_URL,
         transport: SessionTransport = "bearer",
+        session_type: SessionType | None = None,
         storage: AsyncTokenStorage | TokenStorage | None = None,
         storage_key: str = "anonsession.refresh_token",
         refresh_leeway_sec: int = 45,
@@ -691,6 +703,8 @@ class AsyncAnonSessionClient:
             publishable_key: Project publishable key (``pk_...``).
             base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
             transport: Refresh token transport (``"bearer"`` default, or ``"cookie"``).
+            session_type: Optional self-reported session type label (``"human"`` or ``"agent"``)
+                sent on ``POST /v1/sessions``. Display metadata only; not an authorization check.
             storage: Sync or async persistence backend used in ``bearer`` mode (defaults to
                 :class:`MemoryStorage`).
             storage_key: Storage key name for the opaque refresh token (default:
@@ -717,6 +731,7 @@ class AsyncAnonSessionClient:
             persist_cookies=(transport == "cookie"),
         )
         self._transport: SessionTransport = transport
+        self._session_type: SessionType | None = session_type
         self._storage: AsyncTokenStorage | TokenStorage = (
             storage if storage is not None else MemoryStorage()
         )
@@ -826,9 +841,12 @@ class AsyncAnonSessionClient:
 
     async def _mint_fresh_session(self) -> MintSessionResponse:
         if self._mint_endpoint:
+            ep_body: JsonObject = {"transport": self._transport}
+            if self._session_type is not None:
+                ep_body["session_type"] = self._session_type
             res = await self._raw_client.post(
                 self._mint_endpoint,
-                json={"transport": self._transport},
+                json=ep_body,
             )
             if not res.is_success:
                 raise AnonSessionError(
@@ -843,11 +861,11 @@ class AsyncAnonSessionClient:
             if self._get_turnstile_token is not None
             else None
         )
-        base_body: JsonObject = (
-            {"transport": self._transport, "turnstile_token": turnstile_token}
-            if turnstile_token
-            else {"transport": self._transport}
-        )
+        base_body: JsonObject = {"transport": self._transport}
+        if self._session_type is not None:
+            base_body["session_type"] = self._session_type
+        if turnstile_token:
+            base_body["turnstile_token"] = turnstile_token
 
         try:
             resp = await self._http.request("POST", "/v1/sessions", body=base_body)
@@ -867,14 +885,17 @@ class AsyncAnonSessionClient:
                     pow_challenge.challenge,
                     pow_challenge.difficulty,
                 )
+                retry_body: JsonObject = {
+                    "transport": self._transport,
+                    "pow_challenge": pow_challenge.challenge,
+                    "pow_nonce": nonce,
+                }
+                if self._session_type is not None:
+                    retry_body["session_type"] = self._session_type
                 retry_resp = await self._http.request(
                     "POST",
                     "/v1/sessions",
-                    body={
-                        "transport": self._transport,
-                        "pow_challenge": pow_challenge.challenge,
-                        "pow_nonce": nonce,
-                    },
+                    body=retry_body,
                 )
                 return MintSessionResponse.from_dict(retry_resp.data)
             raise
@@ -1155,6 +1176,7 @@ def create_anon_session_client(
     publishable_key: str,
     base_url: str = DEFAULT_ANONSESSION_BASE_URL,
     transport: SessionTransport = "bearer",
+    session_type: SessionType | None = None,
     storage: TokenStorage | None = None,
     storage_key: str = "anonsession.refresh_token",
     refresh_leeway_sec: int = 45,
@@ -1169,6 +1191,8 @@ def create_anon_session_client(
         publishable_key: Project publishable key (``pk_...``).
         base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
         transport: Refresh token transport (``"bearer"`` default, or ``"cookie"``).
+        session_type: Optional session type (``"human"`` or ``"agent"``) sent on
+            ``POST /v1/sessions``.
         storage: Persistence backend used in ``bearer`` mode.
         storage_key: Storage key name for the opaque refresh token.
         refresh_leeway_sec: Refresh access tokens this many seconds before expiry.
@@ -1184,6 +1208,7 @@ def create_anon_session_client(
         publishable_key=publishable_key,
         base_url=base_url,
         transport=transport,
+        session_type=session_type,
         storage=storage,
         storage_key=storage_key,
         refresh_leeway_sec=refresh_leeway_sec,
@@ -1199,6 +1224,7 @@ def create_async_anon_session_client(
     publishable_key: str,
     base_url: str = DEFAULT_ANONSESSION_BASE_URL,
     transport: SessionTransport = "bearer",
+    session_type: SessionType | None = None,
     storage: AsyncTokenStorage | TokenStorage | None = None,
     storage_key: str = "anonsession.refresh_token",
     refresh_leeway_sec: int = 45,
@@ -1213,6 +1239,8 @@ def create_async_anon_session_client(
         publishable_key: Project publishable key (``pk_...``).
         base_url: Base URL of the AnonSession API (default: ``https://api.anonsession.com``).
         transport: Refresh token transport (``"bearer"`` default, or ``"cookie"``).
+        session_type: Optional session type (``"human"`` or ``"agent"``) sent on
+            ``POST /v1/sessions``.
         storage: Sync or async persistence backend used in ``bearer`` mode.
         storage_key: Storage key name for the opaque refresh token.
         refresh_leeway_sec: Refresh access tokens this many seconds before expiry.
@@ -1228,6 +1256,7 @@ def create_async_anon_session_client(
         publishable_key=publishable_key,
         base_url=base_url,
         transport=transport,
+        session_type=session_type,
         storage=storage,
         storage_key=storage_key,
         refresh_leeway_sec=refresh_leeway_sec,
